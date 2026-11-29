@@ -1,14 +1,19 @@
-"""JsonScoreStore: save() validates both files before writing, and lookups on valid data."""
+"""JsonScoreStore: save() validates both files before writing, writes atomically keeping file modes, and lookups."""
 
 # pylint: disable=missing-function-docstring
 
 from __future__ import annotations
 
 import json
+import os
+import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+from src.services.evaluation import score_store_json
 from src.services.evaluation.models import EvaluationResult
 from src.services.evaluation.score_store_json import JsonScoreStore, ScoreStoreCorruptedError
 from src.services.text_to_speech import GeneratedAudio
@@ -169,3 +174,81 @@ async def test_lookup_methods_on_valid_data(tmp_path: Path) -> None:
 
     await store.clear()
     assert await store.get_scores_by_provider("alpha") == []
+
+
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+@pytest.mark.parametrize("mode", [0o600, 0o640, 0o664], ids=oct)
+async def test_save_preserves_permissions_of_existing_files(tmp_path: Path, mode: int) -> None:
+    (tmp_path / HISTORY).write_bytes(VALID_HISTORY)
+    (tmp_path / AGGREGATES).write_bytes(VALID_AGGREGATES)
+    os.chmod(tmp_path / HISTORY, mode)
+    os.chmod(tmp_path / AGGREGATES, mode)
+
+    await JsonScoreStore(tmp_path).save(_audio(tmp_path), _result(0.9))
+
+    assert _mode(tmp_path / HISTORY) == mode
+    assert _mode(tmp_path / AGGREGATES) == mode
+    assert len(json.loads((tmp_path / HISTORY).read_text(encoding="utf-8"))) == 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+async def test_new_files_get_the_same_mode_as_path_write_text(tmp_path: Path) -> None:
+    reference = tmp_path / "reference.json"
+    reference.write_text("[]", encoding="utf-8")  # 0666 & ~umask, the pre-atomic-write behaviour
+    store_dir = tmp_path / "store"
+
+    await JsonScoreStore(store_dir).save(_audio(tmp_path), _result(0.9))
+
+    assert _mode(store_dir / HISTORY) == _mode(reference)
+    assert _mode(store_dir / AGGREGATES) == _mode(reference)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX umask")
+def test_new_file_mode_follows_the_process_umask(tmp_path: Path) -> None:
+    # The umask is set in a child process so this test leaves the test runner's umask alone.
+    code = (
+        "import os, sys; from pathlib import Path; os.umask(0o027);"
+        "from src.services.evaluation.score_store_json import _write_json_atomic;"
+        "_write_json_atomic(Path(sys.argv[1]), [])"
+    )
+    target = tmp_path / HISTORY
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    subprocess.run([sys.executable, "-c", code, str(target)], check=True, env=env, timeout=60)
+
+    assert _mode(target) == 0o640
+    assert json.loads(target.read_text(encoding="utf-8")) == []
+
+
+async def test_save_replaces_files_atomically(tmp_path: Path) -> None:
+    (tmp_path / HISTORY).write_bytes(VALID_HISTORY)
+    (tmp_path / AGGREGATES).write_bytes(VALID_AGGREGATES)
+    inodes = {name: (tmp_path / name).stat().st_ino for name in (HISTORY, AGGREGATES)}
+
+    await JsonScoreStore(tmp_path).save(_audio(tmp_path), _result(0.9))
+
+    # Each target is a freshly renamed file, not the old one rewritten in place.
+    assert all((tmp_path / name).stat().st_ino != ino for name, ino in inodes.items())
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([HISTORY, AGGREGATES])
+
+
+async def test_failed_replace_keeps_the_target_and_removes_the_temp_file(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / HISTORY).write_bytes(VALID_HISTORY)
+    (tmp_path / AGGREGATES).write_bytes(VALID_AGGREGATES)
+
+    def failing_replace(src: str, dst: str) -> None:
+        raise OSError(f"simulated failure replacing {dst} with {src}")
+
+    monkeypatch.setattr(score_store_json.os, "replace", failing_replace)
+
+    with pytest.raises(OSError, match="simulated failure"):
+        await JsonScoreStore(tmp_path).save(_audio(tmp_path), _result(0.9))
+
+    assert (tmp_path / HISTORY).read_bytes() == VALID_HISTORY
+    assert (tmp_path / AGGREGATES).read_bytes() == VALID_AGGREGATES
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([HISTORY, AGGREGATES])

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -39,11 +41,35 @@ def _load_for_write(path: Path, expected_type: type) -> Any:
     return payload
 
 
+def _create_temp_file(path: Path) -> tuple[int, str]:
+    """Exclusively create a hidden temp file next to ``path``.
+
+    Unlike ``tempfile.mkstemp`` (always 0600), the file is created with mode 0666 so the kernel applies
+    the process umask, matching how ``Path.write_text`` creates a new file, without reading the umask.
+    """
+    for _ in range(tempfile.TMP_MAX):
+        tmp_name = str(path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp")
+        try:
+            return os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666), tmp_name
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"No unused temporary file name next to {path}")
+
+
 def _write_json_atomic(path: Path, payload: Any) -> None:
-    """Write JSON to a temp file in the same directory, then atomically replace the target."""
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    """Write JSON to a temp file in the same directory, then atomically replace the target.
+
+    An existing target keeps its permission bits; a new one gets the umask-based default mode.
+    """
+    try:
+        existing_mode: int | None = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        existing_mode = None
+    fd, tmp_name = _create_temp_file(path)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            if existing_mode is not None:
+                os.chmod(tmp_name, existing_mode)
             handle.write(json.dumps(payload, indent=2, ensure_ascii=False))
             handle.flush()
             os.fsync(handle.fileno())
