@@ -111,6 +111,7 @@ def cmd_worker_status(args: argparse.Namespace, config: ProjectConfig) -> int:
                    "next_attempt_at") else ""))
     for review in report["reviews"]:
         _print(f"  {_review_line(review)}")
+    _print_cooldown(store, "  ")
     if config.github.integration.worker.enabled:   # W4.7 M6: the open integration jobs as the Worker sees them
         from .integration_worker import schedule_view, status_line  # pylint: disable=import-outside-toplevel
         for row in schedule_view(store, config, time.time()):
@@ -129,9 +130,23 @@ def _review_line(review: dict[str, Any]) -> str:
         text += f"; reviewer process {process.get('pid') or '-'} {process['state']} (deadline {process['deadline']})"
     if review.get("unavailable_since"):
         text += f"; reviewer unavailable since {review['unavailable_since']}"
+    if review.get("subscription"):  # W4.8.2
+        from .review_subscription import wait_text  # pylint: disable=import-outside-toplevel
+        text += f"; {wait_text(review['subscription'])}"
     if review["category"] in ("error", "invalidated", "unreadable", "request-changes") and review.get("reason"):
         text += f"; {review['reason']}"
     return text
+
+
+def _print_cooldown(store: StateStore, indent: str = "") -> bool:
+    """W4.8.2: the coordinator-wide reviewer cooldown while it lasts (True when printed)."""
+    from .review_subscription import cooldown, local_time  # pylint: disable=import-outside-toplevel
+    flag = cooldown(store, time.time())
+    if flag:
+        _print(f"{indent}reviewer subscription cooldown until {flag.get('until')} ({local_time(flag['until_epoch'])}): "
+               f"no AI review request before then (set by {flag.get('feature')} / {flag.get('review')}: "
+               f"{flag.get('message')})")
+    return bool(flag)
 
 
 def cmd_worker_health(args: argparse.Namespace, config: ProjectConfig) -> int:
@@ -156,10 +171,11 @@ def cmd_worker_waiting(args: argparse.Namespace, config: ProjectConfig) -> int:
         _print(f"{task['task']}: {task['status']} until {task['next_attempt_at']} — "
                f"{(task.get('waiting') or {}).get('reason', '')}; attempts {task['attempts']}")
     reviews = [r for r in report.get("reviews", []) if r.get("feature_state") == "review" and r["category"] in (
-        "pending", "running", "held", "reviewer-unavailable", "request-changes")]
+        "pending", "running", "held", "reviewer-unavailable", "waiting-subscription", "request-changes")]
     for review in reviews:
         _print(_review_line(review))
-    if not report["waiting"] and not reviews:
+    cooling = _print_cooldown(store) if store else False
+    if not report["waiting"] and not reviews and not cooling:
         _print("nothing is waiting")
     return 0
 

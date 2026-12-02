@@ -588,7 +588,7 @@ The coordinator validates the answer — exactly the expected keys and types, th
 | PASS | valid answer, verdict `pass`, no finding, no limitation, no coordinator note |
 | PASS_WITH_NOTES | valid, no `blocker`/`major` finding, verdict `pass` or `pass_with_notes`, at least one note |
 | REQUEST_CHANGES | valid, at least one `blocker` or `major` finding, verdict `request_changes` |
-| ERROR | anything else: invalid or contradictory answers on every attempt, a refused run, a timeout on every attempt, a reviewer unavailable for `unavailable_wait_seconds`, an approval that no longer holds, a base that does not match, `independence: require` unmet, a diff that cannot be reviewed |
+| ERROR | anything else: invalid or contradictory answers on every attempt, a refused run, a timeout on every attempt, a reviewer unavailable for `unavailable_wait_seconds`, an exhausted subscription beyond its recheck budget or maximum wait (§13.8), an approval that no longer holds, a base that does not match, `independence: require` unmet, a diff that cannot be reviewed |
 
 A blocking or major finding never yields PASS. An ERROR is never turned into a pass: only a new head or an explicit `retry` starts a new review.
 
@@ -598,6 +598,7 @@ A blocking or major finding never yields PASS. An ERROR is never turned into a p
 
 - the entry exists before anything runs; each attempt is counted **before** the reviewer starts, so an attempt a crash interrupted stays counted (with `max_attempts: 1` the review becomes ERROR; `retry` starts again);
 - an unavailable reviewer (CLI missing, not logged in, API-key login) or a cancelled run gives its attempt back and the run is deferred; after `unavailable_wait_seconds` of unavailability the review is ERROR;
+- W4.8.2, with `subscription_recovery`: a run in which Claude Code reported an exhausted subscription gives its attempt back too, and the same entry waits for the reset (§13.8);
 - the comment's operation is recorded before the request and looked for (its marker, by the coordinator's account) before any repost; a crash between posting and recording never duplicates it, and the next run posts a comment that a crash prevented;
 - `github-review.lock` allows one run at a time; a second one is deferred.
 
@@ -620,7 +621,7 @@ The PR comment shows the outcome, head, merge base, reviewer, independence and f
 
 ### 13.5 Configuration (`github.review`)
 
-See [project-config.example.yaml](project-config.example.yaml): `enabled` (false), `provider` (`claude`; only a Claude Code provider is accepted), `model` (`opus`), `independence` (`prefer` | `require`), `timeout_seconds` (600), `max_attempts` (1), `unavailable_wait_seconds` (3600), `max_diff_characters` (150000), `max_findings` (30), `poll_interval_seconds` (60, R2: how often the Worker service's review step runs, 10..3600). Unknown keys are refused. Enabling it needs `github.intake.enabled` and `github.publish.enabled`; with it enabled, the Worker service reviews every verified Draft PR by itself (§13.7).
+See [project-config.example.yaml](project-config.example.yaml): `enabled` (false), `provider` (`claude`; only a Claude Code provider is accepted), `model` (`opus`), `independence` (`prefer` | `require`), `timeout_seconds` (600), `max_attempts` (1), `unavailable_wait_seconds` (3600), `max_diff_characters` (150000), `max_findings` (30), `poll_interval_seconds` (60, R2: how often the Worker service's review step runs, 10..3600), `subscription_recovery` (false, W4.8.2, §13.8), `subscription_max_wait_seconds` (604800, W4.8.2, 3600..691200), `subscription_max_rechecks` (36, W4.8.2, 1..200). Unknown keys are refused. Enabling it needs `github.intake.enabled` and `github.publish.enabled`; with it enabled, the Worker service reviews every verified Draft PR by itself (§13.7).
 
 ### 13.6 Limitations
 
@@ -671,8 +672,82 @@ A process is "ours" only if it carries the attempt's tag; the tag is re-checked 
 | result already published | not looked at again; a comment a crash interrupted is found by its marker, never posted twice |
 | an operator's `run` / `retry` while a reviewer process runs | deferred ("runs in a reviewer process the Worker service started"); once it ended, `run` collects it without a reviewer run |
 
-**Reporting.** `worker status`, `worker health --json` (`reviews`), `worker waiting` and `worker attention` show each review: pending, running (its process, deadline), held, reviewer-unavailable, complete, request-changes, error, invalidated. While no feature is active the service's state combines publication's and the reviews': an **ERROR** review of a feature in review is **NEEDS_ATTENTION** (and `worker health` is not healthy) with the commands to inspect and retry it; a running, pending, held or unavailable review and **REQUEST_CHANGES** are **WAITING**; PASS and PASS_WITH_NOTES add nothing to publication's wait. Log lines and events are written once per transition (a steady wait is not repeated); prompts, credentials and model text are never logged.
+**Reporting.** `worker status`, `worker health --json` (`reviews`), `worker waiting` and `worker attention` show each review: pending, running (its process, deadline), held, reviewer-unavailable, waiting-subscription (§13.8), complete, request-changes, error, invalidated. While no feature is active the service's state combines publication's and the reviews': an **ERROR** review of a feature in review is **NEEDS_ATTENTION** (and `worker health` is not healthy) with the commands to inspect and retry it; a running, pending, held or unavailable review, one waiting for the subscription and **REQUEST_CHANGES** are **WAITING**; PASS and PASS_WITH_NOTES add nothing to publication's wait. Log lines and events are written once per transition (a steady wait is not repeated); prompts, credentials and model text are never logged.
 
+### 13.8 Subscription exhaustion during the review (W4.8.2)
+
+**Why.** On 2026-11-29 the reviewer of PR #97 stopped after 0.7 s. Claude Code reported "You've hit your 5-hour limit · resets 10:50am (Europe/Sofia)". The run used the review's only attempt, so the review became ERROR, with the misleading reason "last: an interrupted attempt". An operator then had to run `github review retry`. With `github.review.subscription_recovery: true`, an exhausted subscription is no longer a failed review. The Worker waits for the reset and resumes the same review by itself.
+
+**Recognition: only what the Claude Code CLI wrote** (`subscription_limit.py`). A limit is recognized only when the run's final `result` event is an error (`is_error: true`) and one of these holds:
+
+- that event, or a synthetic API-error assistant message (`message.model` `<synthetic>`, `is_api_error_message: true`), carries `api_error: "usage_limit_reached"`;
+- for an older CLI without that field: the result's text is the CLI's notice ("You've hit your … limit"), and a `rate_limit_event` with status `rejected` or a synthetic message with the same text confirms it.
+
+All of these are fields of the CLI's own event envelope. The model writes only message content, so a diff or Issue that makes the model *say* "You've hit your limit" is never taken as a limit. The check runs only after all of R1's rule checks (§13.2) have passed: a run with an operational tool or an API key is still refused. These are not subscription limits, and their existing handling is unchanged:
+
+- an authentication failure (`authentication_error`, an expired login), which the preflight already reports as an unavailable reviewer;
+- a transient API rate limit (`rate_limit_error` without `usage_limit_reached`);
+- an overloaded or unreachable API;
+- a timeout;
+- an invalid answer, which still uses the ordinary `max_attempts` budget.
+
+The run's status stays `failed`; the limit is a detail of the result (`subscription_limit`), so the W4.7 M4 integration review and older records read the result as before.
+
+**Reset time.**
+
+1. Claude Code's `resetsAt`, from the rejected rate-limit event or from the error's `api_error_params`. If there are several, the later one is used.
+2. Otherwise the notice's "resets 10:50am (Europe/Sofia)", read in that IANA zone relative to when the CLI reported it:
+   - the next such wall-clock time, so a reset after midnight is the next day;
+   - a dated notice ("resets Dec 2, 9am (UTC)") rolls over into the next year when needed;
+   - a time that falls in a daylight-saving gap or fold resolves to the later instant.
+3. A missing or unreadable reset, an unknown zone, or a time that passed less than an hour ago (a rounded display) is ambiguous. Then there is no reset time, and the review waits a conservative interval instead.
+
+**The wait.** On a recognized limit:
+
+- the attempt is given back, so `attempts` stays as it was; the attempt log shows `subscription-limit` with the notice and the reset;
+- the same entry records `subscription_wait`. Its key, generation and binding stay the same, and so do its provider and model.
+- the coordinator-wide flag `review-subscription` records when the next reviewer request is allowed. The limit belongs to the subscription, so no other review starts before then either. A foreground `github review run` or `retry` does not bypass it: it is deferred, and `retry` still supersedes the entry as an operator decision.
+
+The entry's status stays `pending`, so its category is `waiting-subscription`. The Worker is **WAITING** and stays healthy. While it waits, the review step makes no GitHub request, starts no process and uses no attempt.
+
+**Timing and limits.** The review reuses the W4 task policy's rule (`subscription_limit.retry_at`) and its interval, `worker.retry.subscription.recheck_interval_seconds`:
+
+- **Reliable reset:** the next request is made 60 s after it, if the reset lies within `subscription_max_wait_seconds`.
+- **No reliable reset:** the next check is after `recheck_interval_seconds`, and never sooner than 60 s.
+- **Recheck budget:** review-specific, `github.review.subscription_max_rechecks` (default 36, 1..200). If the subscription is still exhausted at the last recheck, the review is ERROR. At the 900 s interval, 36 rechecks cover 9 h without a reliable reset time, longer than a 5-hour window. The task policy keeps `worker.retry.subscription.max_rechecks` (16) unchanged.
+- **Maximum wait:** a next request later than `subscription_max_wait_seconds` (default 7 days) after the entry's first notice also makes it ERROR.
+
+The ERROR is posted on the PR like any other, and the Worker is NEEDS_ATTENTION. Recovery is active only when `subscription_recovery` is true and `worker.retry.enabled` and `worker.retry.subscription.enabled` are both true. When it is off, a limited run uses its attempt as before, but the ERROR reason now names the real notice.
+
+**Resumption.** Once the wait is over, the review step runs R1's ordinary run for that entry, from a fresh binding:
+
+- the PR must still be the publisher's verified, open candidate at the same head;
+- the approval and plan must be unchanged, and publication not stopped;
+- no reviewer process for the entry may be alive, because the tag rule of §13.7 applies unchanged.
+
+Then the entry gets one new attempt with the same provider and model. A changed head or PR invalidates the entry, and a newly verified head is reviewed as a new generation (`github publish revalidate` invalidates a waiting review of the old head). A withdrawn approval makes the entry ERROR without a model request. Pause, stop and a disabled review do not run the step. A cancelled resumed attempt is given back (§13.7). A successful resumed review posts exactly one comment, with the normal PASS, PASS_WITH_NOTES or REQUEST_CHANGES outcome, and W4.8.1 repair answers a REQUEST_CHANGES as usual.
+
+**Restart.** The wait lives in the review record and the flag under the state directory, and nothing is held in memory. A restarted Worker keeps waiting and resumes at the same time.
+
+**Reporting.**
+
+- `worker status`: the review line (`waiting-subscription`, attempts, until when in UTC and local time, how reliable, how many notices, reviewer) and the coordinator-wide cooldown.
+- `worker waiting`: the waiting review, and the cooldown while it lasts.
+- `worker attention`: only the ERROR after the bounds.
+- `github review show FEATURE`: `subscription: WAITING_SUBSCRIPTION — …`, the first and last notice, and later `resumed …`.
+- Events: `review-subscription-wait`, `review-subscription-resumed`.
+
+**When an operator acts.**
+
+- The review is ERROR after the bounds (the reason says so): check the subscription, then run `github review retry FEATURE --reason … --apply` once it is available.
+- The subscription was upgraded or reset early: wait for the recorded `until`. There is no bypass, and `retry` is deferred too.
+- A head or approval changed: the existing paths of §13.7 apply.
+
+**Exhaustion versus a genuine failure.** A recognized limit is not a review: no attempt, no outcome, no comment. An invalid answer, a timeout, an interrupted attempt or a refused run is a review failure and keeps R1's rules (§13.3, §13.4).
+
+**Relationship with Issue #96.** The classifier is a shared module, and the planner can adopt it later (Issue #96, automatic planning recovery). This change does not alter planning. The W4 task policy (`autonomy.py`) shares only the retry rule. Its own usage-limit text pattern is unchanged, and it does not match "You've hit your 5-hour limit" (follow-up).
+
+**Rollback.** Records stay readable by older code: a new entry field and a new flag only, and the entry status stays `pending`. Older code ignores the wait, so its next step makes one reviewer request and handles a repeated limit as before.
 
 ## 14. Autonomous PR repair (W4.8.1)
 

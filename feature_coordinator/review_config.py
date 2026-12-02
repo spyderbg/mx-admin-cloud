@@ -6,7 +6,8 @@ A Claude Code reviewer (no tools, the operator's subscription): an operator star
 `python -m feature_coordinator github review run FEATURE --apply` (R1, in the foreground), and — R2 — once
 enabled, the Worker service starts one by itself for each verified Draft PR, as a separate process it watches
 at most every `poll_interval_seconds` (review_worker.py). There is no fallback provider and no Codex reviewer
-yet, and nothing here can merge.
+yet, and nothing here can merge. W4.8.2 `subscription_recovery` (off by default): an exhausted subscription makes the
+review wait for its reset instead of using an attempt — never another provider, model or billing method.
 """
 
 from __future__ import annotations
@@ -36,6 +37,14 @@ class GitHubReviewConfig:  # pylint: disable=too-many-instance-attributes
     max_findings: int = 30                # more findings than this is invalid reviewer output
     poll_interval_seconds: int = 60       # R2: the Worker service's review step (start, watch, collect) at most
                                           # this often; it never waits for the model
+    subscription_recovery: bool = False   # W4.8.2: a reviewer that reports an exhausted Claude Code subscription
+                                          # gives its attempt back and the SAME review waits for the reset (timing:
+                                          # worker.retry.subscription; review.py); off: such a run uses its attempt
+    subscription_max_wait_seconds: int = 604800  # W4.8.2: one review waits at most this long for the subscription,
+                                          # from its first limit notice; beyond it the review is ERROR
+    subscription_max_rechecks: int = 36   # W4.8.2: still exhausted at this many rechecks: the review is ERROR;
+                                          # review-specific (the task policy keeps worker.retry.subscription's 16):
+                                          # 36 x the 900 s recheck = 9 h without a reliable reset (> a 5-hour window)
 
 
 def reviewer_problem(config: Any) -> str:
@@ -70,7 +79,8 @@ def validate_review(config: Any) -> None:
     if review.independence not in INDEPENDENCE_MODES:
         raise ConfigError(f"{where}.independence must be one of {list(INDEPENDENCE_MODES)}")
     bounds = {"timeout_seconds": (60, 1800), "max_attempts": (1, 3), "unavailable_wait_seconds": (60, 86400),
-              "max_diff_characters": (1000, 400000), "max_findings": (1, 100), "poll_interval_seconds": (10, 3600)}
+              "max_diff_characters": (1000, 400000), "max_findings": (1, 100), "poll_interval_seconds": (10, 3600),
+              "subscription_max_wait_seconds": (3600, 8 * 86400), "subscription_max_rechecks": (1, 200)}
     for key, (low, high) in bounds.items():
         if not low <= getattr(review, key) <= high:
             raise ConfigError(f"{where}.{key} must be {low}..{high}")

@@ -55,6 +55,7 @@ from .github_api import redact_secrets, sanitize
 from .locks import ProcessIdentity
 from .model import Task, TaskState, utc_now, validate_dag
 from .store import StateStore
+from .subscription_limit import retry_at
 
 SCHEDULING_SCHEMA = 1
 SERVICE_SCHEMA = 1
@@ -425,10 +426,10 @@ def apply_outcome(rec: Scheduling, task: Task, outcome: Outcome, config: WorkerC
                       f"{outcome.reason}")
     elif outcome.category == SUBSCRIPTION:
         if config.retry_enabled and config.subscription_enabled and failures <= config.subscription_max_rechecks:
-            reported = outcome.retry_at if outcome.retry_at and now < outcome.retry_at <= now + 7 * 86400 else None
-            wait_until(reported or now + config.subscription_recheck_interval_seconds,
-                       outcome.reason + (" (reset time reported by the CLI)" if reported else
-                                         " (no reliable reset time: conservative recheck)"))
+            when, reported = retry_at(outcome.retry_at or None, now, horizon_seconds=7 * 86400,
+                                      interval_seconds=config.subscription_recheck_interval_seconds)
+            wait_until(when, outcome.reason + (" (reset time reported by the CLI)" if reported else
+                                                " (no reliable reset time: conservative recheck)"))
         else:
             attention(f"the subscription stayed unavailable beyond {config.subscription_max_rechecks} rechecks")
     elif outcome.category == VALIDATION:

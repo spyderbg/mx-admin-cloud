@@ -29,6 +29,7 @@ from .config import ProjectConfig
 from .github_commands import _emit, _state  # pylint: disable=protected-access
 from .publish_commands import _coordinator  # pylint: disable=protected-access
 from .review import ReviewRunner, load_review, review_rows
+from .review_subscription import active_wait, wait_text
 from .store import StateStore
 
 _NOTE_OFF = "note: github.review.enabled is false — reviews are not run (`run --apply` is refused)"
@@ -75,6 +76,12 @@ def cmd_show(args: argparse.Namespace, config: ProjectConfig) -> int:
         if entry.get("held") and entry["status"] == "pending":
             lines.append(f"    held: {entry['held']['outcome']} not recorded yet ({entry['held']['error']}); the next "
                          "`run` confirms or discards it")
+        wait = entry.get("subscription_wait")
+        if wait:  # W4.8.2
+            state = ("WAITING_SUBSCRIPTION — " + wait_text(wait) if active_wait(entry) else
+                     f"resumed {wait['resumed_at']}" if wait.get("resumed_at") else "stopped waiting")
+            lines.append(f"    subscription: {state}; first notice {wait.get('since')}, last {wait.get('last_at')}: "
+                         f"{wait.get('message')}")
         if entry.get("invalidated"):
             lines.append(f"    invalidated: {entry['invalidated']['reason']}")
         for slot in ("comment", "notice"):

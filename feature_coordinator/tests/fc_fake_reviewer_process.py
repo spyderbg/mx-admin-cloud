@@ -7,7 +7,8 @@ of Claude Code. No model, no network, no CLI.
 Modes: pass | notes | changes | invalid | refused | timeout | unavailable — answer at once; slow:<seconds> — pass
 after a while; hang — run until cancelled (SIGTERM or the control file), then report how the CLI ended ("failed",
 as a killed CLI would); hang-hard — ignore SIGTERM (only SIGKILL ends it); crash — exit without a result; orphan —
-start a tagged child that keeps running (an orphaned CLI), then exit without a result.
+start a tagged child that keeps running (an orphaned CLI), then exit without a result; limit:<epoch> — W4.8.2: fail
+as Claude Code did for PR #97 (an exhausted subscription, reset at <epoch>), as ClaudeCodeReviewer reports it.
 """
 
 # pylint: disable=missing-function-docstring
@@ -27,6 +28,7 @@ from pathlib import Path
 from feature_coordinator.config import default_config
 from feature_coordinator.review_process import run_exec
 from feature_coordinator.reviewer import ReviewRequest, ReviewResult
+from feature_coordinator.subscription_limit import SubscriptionLimit
 from feature_coordinator.supervisor import install_termination_handlers, stop_requested
 
 
@@ -65,6 +67,12 @@ class ScriptedReviewer:  # pylint: disable=too-few-public-methods
             while not (mode == "hang" and (stop_requested() or (request.cancelled and request.cancelled()))):
                 time.sleep(0.05)
             return ReviewResult("failed", error="Claude Code exited with -15", details=details)
+        if mode.startswith("limit:"):
+            notice = "You've hit your 5-hour limit · resets 10:50am (Europe/Sofia)"
+            limit = SubscriptionLimit(notice, "five_hour", float(mode.split(":", 1)[1]), "cli-epoch",
+                                      ("result.api_error", "assistant.api_error"))
+            return ReviewResult("failed", error=f"Claude Code reported an error: {notice}", details={
+                **details, "exit_code": 1, "duration_seconds": 0.7, "subscription_limit": limit.to_dict()})
         if mode == "crash":
             os._exit(3)  # pylint: disable=protected-access
         if mode == "orphan":

@@ -24,6 +24,11 @@ When `github.review.enabled`, the Worker service runs this step right after its 
      CLI, its flags, the subscription login): unavailable → no attempt, no process, and ERROR once it has been
      unavailable for `unavailable_wait_seconds` (R1's rule).
 
+W4.8.2: a review WAITING for an exhausted subscription (review_subscription.py) is not looked at before its
+`until` — no GitHub request, no attempt, no process — and while the coordinator-wide cooldown lasts no other review
+needing a reviewer starts either; afterwards the step runs R1's ordinary run for the SAME entry (fresh binding, then
+one attempt). Its category is `waiting-subscription`: the Worker is WAITING, not unhealthy.
+
 A review complete for the publisher's verified head is not looked at again, ERROR included (no GitHub request,
 no model request); neither is one invalidated for that head: a newly verified head, or an operator's
 `github review retry`, starts the next. Nothing here merges, approves, marks a PR ready or changes a feature or
@@ -54,6 +59,7 @@ from .model import FeatureState, utc_now
 from .review import ReviewReport, ReviewRecord, ReviewRunner, load_review, run_dir_of
 from .review_context import ReviewContext
 from .review_process import attempt_processes, process_environment, stop_attempt, write_request
+from .review_subscription import WAITING_SUBSCRIPTION, active_wait, cooldown, local_time
 
 WAITING, NEEDS_ATTENTION = "WAITING", "NEEDS_ATTENTION"  # the Worker's states (autonomy.py; it imports this module)
 REVIEW_SLACK_SECONDS = 120.0   # the reviewer process's start-up and bookkeeping beyond its timeout and grace
@@ -127,6 +133,7 @@ class WorkerReviewRunner(ReviewRunner):  # pylint: disable=too-few-public-method
             report.deferred.append(f"{feature_id}: no reviewer process can be started here (only the Worker service "
                                    "starts them)")
             return
+        self._resume(feature_id, key)  # W4.8.2: a waiting entry resumes with this attempt
         attempt = self._now(feature_id, key)["attempts"] + 1
         tag = f"review-{secrets.token_hex(8)}"
         run = f"attempt-{attempt}-{tag.removeprefix('review-')}"  # its own directory: a given-back attempt runs again
@@ -345,6 +352,8 @@ class ReviewStep:  # pylint: disable=too-few-public-methods
         entry = record.entry(record.current) if record else None
         if self._settled(feature_id, entry):
             return False
+        if self._subscription_hold(entry):  # W4.8.2: no GitHub request, no attempt before the reset
+            return False
         sub = ReviewReport(True, feature_id)
         if entry is not None and entry["status"] == "pending" and entry.get("unavailable_since") \
                 and not entry.get("held"):
@@ -360,6 +369,17 @@ class ReviewStep:  # pylint: disable=too-few-public-methods
             return True
         return False
 
+    def _subscription_hold(self, entry: Mapping[str, Any] | None) -> bool:
+        """True while *entry* waits for the subscription, or — when it would need a reviewer (no entry yet, or one
+        without a held answer that is not complete) — while the coordinator-wide cooldown lasts. A complete entry
+        whose comment is not posted yet, or a held answer, needs no reviewer and is never held back."""
+        now = self.runner.clock()
+        wait = active_wait(entry)
+        if wait is not None and now < float(wait.get("until_epoch") or 0):
+            return True
+        needs_reviewer = entry is None or (entry["status"] in ("pending", "running") and not entry.get("held"))
+        return needs_reviewer and cooldown(self.store, now) is not None
+
     @staticmethod
     def _absorb(sub: ReviewReport, report: ReviewStepReport) -> None:
         report.events += sub.lines + [f"NEEDS ATTENTION: {a}" for a in sub.attention]
@@ -373,13 +393,16 @@ def _category(entry: Mapping[str, Any]) -> str:
     if status in ("running", "invalidated"):
         return status
     if status == "pending":
+        if active_wait(entry) is not None:
+            return WAITING_SUBSCRIPTION
         return "held" if entry.get("held") else "reviewer-unavailable" if entry.get("unavailable_since") else "pending"
     return {"ERROR": "error", "REQUEST_CHANGES": "request-changes"}.get(outcome, "complete")
 
 
 def review_view(store: Any) -> list[dict[str, Any]]:
     """Each review record's current entry as the Worker reports it (status, health, its idle state): pending,
-    running, held, reviewer-unavailable, complete, request-changes, error, invalidated (or unreadable). Read-only:
+    running, held, reviewer-unavailable, waiting-subscription (W4.8.2), complete, request-changes, error,
+    invalidated (or unreadable). Read-only:
     local records and /proc; nothing is created, started or requested."""
     rows: list[dict[str, Any]] = []
     try:
@@ -407,11 +430,15 @@ def review_view(store: Any) -> list[dict[str, Any]]:
             process = {"state": state, "pid": running.get("pid"), "pids": pids, "attempt": running.get("attempt"),
                        "started_at": running.get("started_at"), "deadline": running.get("deadline")}
         binding = entry["binding"]
+        wait = active_wait(entry)
         rows.append({"feature": record.id, "issue": record.issue_number, "feature_state": feature_state,
                      "entry": entry["key"], "category": _category(entry), "status": entry["status"],
                      "outcome": entry["outcome"], "pr": binding["pr"], "head": binding["head_sha"],
                      "attempts": entry["attempts"], "process": process,
                      "unavailable_since": (entry.get("unavailable_since") or {}).get("at"),
+                     "subscription": {k: wait.get(k) for k in ("until", "until_epoch", "since", "reliable",
+                                                               "reset_source", "limit_type", "message", "notices",
+                                                               "provider", "model")} if wait else None,
                      "blocking": sum(f.get("severity") in ("blocker", "major") for f in entry["findings"]),
                      "reason": sanitize(entry["reason"] or (entry.get("invalidated") or {}).get("reason") or "", 300),
                      "comment": (entry.get("comment") or {}).get("status")})
@@ -425,14 +452,19 @@ def _wait_text(row: Mapping[str, Any]) -> str:
             "pending": f"{what} is pending",
             "held": f"{what} holds an answer until its binding can be re-read",
             "reviewer-unavailable": f"{what} waits for the reviewer (unavailable since {row['unavailable_since']})",
+            WAITING_SUBSCRIPTION: f"{what} waits for the Claude Code subscription until "
+                                  f"{(row.get('subscription') or {}).get('until')} "
+                                  f"({local_time((row.get('subscription') or {}).get('until_epoch'))}); no attempt "
+                                  "used, the same review resumes then",
             "request-changes": f"{what} requests changes ({row['blocking']} blocking finding(s)); it waits for a "
                                "person"}[row["category"]]
 
 
 def review_state(view: Sequence[Mapping[str, Any]], attention: Sequence[str] = ()) -> tuple[str, str] | None:
     """The idle state the reviews of features in review call for: an ERROR (or an unreadable record, or a reviewer
-    process that could not be stopped) needs an operator; a running, pending, held or unavailable review and
-    REQUEST_CHANGES wait; PASS, PASS_WITH_NOTES and invalidated reviews add nothing (publication's wait stands)."""
+    process that could not be stopped) needs an operator; a running, pending, held or unavailable review, one waiting
+    for the subscription (W4.8.2) and REQUEST_CHANGES wait; PASS, PASS_WITH_NOTES and invalidated reviews add nothing
+    (publication's wait stands)."""
     rows = [r for r in view if r.get("feature_state") == "review"]
     errors = [f"the AI review of PR #{r['pr']} ({r['feature']}) is ERROR: {r['reason']} — an operator decides "
               f"(`github review show {r['feature']}`; `github review retry {r['feature']} --reason … --apply`)"
@@ -441,7 +473,7 @@ def review_state(view: Sequence[Mapping[str, Any]], attention: Sequence[str] = (
     if attention or errors:
         return NEEDS_ATTENTION, "; ".join([*attention, *errors])
     waits = [_wait_text(r) for r in rows if r["category"] in ("running", "pending", "held", "reviewer-unavailable",
-                                                               "request-changes")]
+                                                               WAITING_SUBSCRIPTION, "request-changes")]
     return (WAITING, "; ".join(waits)) if waits else None
 
 
