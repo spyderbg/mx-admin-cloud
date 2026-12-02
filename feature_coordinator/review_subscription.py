@@ -78,13 +78,40 @@ def active_wait(entry: Mapping[str, Any] | None) -> dict[str, Any] | None:
     return wait
 
 
+def _until(record: Mapping[str, Any]) -> float | None:
+    until = record.get("until_epoch")
+    return None if isinstance(until, bool) or not isinstance(until, (int, float)) else float(until)
+
+
 def cooldown(store: Any, now: float) -> dict[str, Any] | None:
-    """The coordinator-wide reviewer cooldown while it lasts (None: no reviewer request is held back)."""
+    """The coordinator-wide reviewer cooldown while it lasts (None: no reviewer request is held back): the latest of
+    the flag and every review entry's recorded, unresumed `subscription_wait` — the entry is written first, the flag
+    after it, so a crash between the two never shortens the cooldown (`recovered`: only the entry records it)."""
     flag = store.get_flag(COOLDOWN_FLAG) or {}
-    until = flag.get("until_epoch")
-    if isinstance(until, bool) or not isinstance(until, (int, float)) or until <= now:
+    best = dict(flag) if (_until(flag) or 0.0) > now else None
+    for raw in store.list_records("review"):
+        for entry in raw.get("entries") or []:
+            wait = entry.get("subscription_wait") if isinstance(entry, dict) else None
+            if not isinstance(wait, dict) or wait.get("resumed_at") or (_until(wait) or 0.0) <= now:
+                continue
+            if best is None or float(wait["until_epoch"]) > float(best["until_epoch"]):
+                best = {**cooldown_flag(str(raw.get("id")), str(entry.get("key")), wait), "recovered": True}
+    return best
+
+
+def reconcile_cooldown(store: Any, now: float) -> dict[str, Any] | None:
+    """Rewrite the flag when a crash left it behind an entry's recorded wait (before any reviewer may start);
+    returns the restored flag (None: nothing to repair)."""
+    found = cooldown(store, now)
+    if found is None or not found.pop("recovered", False):
         return None
-    return dict(flag)
+    with store.transaction():
+        if (_until(store.get_flag(COOLDOWN_FLAG) or {}) or 0.0) >= found["until_epoch"]:
+            return None
+        store.set_flag(COOLDOWN_FLAG, found)
+        store.append_event("review-subscription-reconciled", feature=found["feature"], review=found["review"],
+                           until=found["until"])
+    return found
 
 
 def plan_wait(entry: Mapping[str, Any], limit: SubscriptionLimit, now: float,
@@ -116,9 +143,9 @@ def plan_wait(entry: Mapping[str, Any], limit: SubscriptionLimit, now: float,
 
 def cooldown_flag(feature_id: str, key: str, wait: Mapping[str, Any]) -> dict[str, Any]:
     """The coordinator-wide flag for *wait* (no reviewer request before its `until`)."""
-    return {"until_epoch": wait["until_epoch"], "until": wait["until"], "feature": feature_id, "review": key,
-            "message": wait["message"], "reset_source": wait["reset_source"], "reliable": wait["reliable"],
-            "provider": wait["provider"], "model": wait["model"], "set_at": wait["last_at"]}
+    return {"until_epoch": wait["until_epoch"], "until": wait.get("until"), "feature": feature_id, "review": key,
+            "message": wait.get("message"), "reset_source": wait.get("reset_source"), "reliable": wait.get("reliable"),
+            "provider": wait.get("provider"), "model": wait.get("model"), "set_at": wait.get("last_at")}
 
 
 def wait_text(wait: Mapping[str, Any]) -> str:

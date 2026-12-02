@@ -59,7 +59,7 @@ from .model import FeatureState, utc_now
 from .review import ReviewReport, ReviewRecord, ReviewRunner, load_review, run_dir_of
 from .review_context import ReviewContext
 from .review_process import attempt_processes, process_environment, stop_attempt, write_request
-from .review_subscription import WAITING_SUBSCRIPTION, active_wait, cooldown, local_time
+from .review_subscription import WAITING_SUBSCRIPTION, active_wait, cooldown, local_time, reconcile_cooldown
 
 WAITING, NEEDS_ATTENTION = "WAITING", "NEEDS_ATTENTION"  # the Worker's states (autonomy.py; it imports this module)
 REVIEW_SLACK_SECONDS = 120.0   # the reviewer process's start-up and bookkeeping beyond its timeout and grace
@@ -219,6 +219,7 @@ class ReviewStep:  # pylint: disable=too-few-public-methods
             report.view = review_view(self.store)
             return report
         try:
+            reconcile_cooldown(self.store, self.runner.clock())  # W4.8.2: a flag a crash left behind, restored first
             if not self._watch_all(report) and not self.store.list_claims():
                 self._start_one(report)
         finally:

@@ -729,13 +729,21 @@ Then the entry gets one new attempt with the same provider and model. A changed 
 
 **Restart.** The wait lives in the review record and the flag under the state directory, and nothing is held in memory. A restarted Worker keeps waiting and resumes at the same time.
 
+**Crash consistency.** The state store locks but does not write several files atomically, so the transition is ordered so that a crash at any point never lets a reviewer request through early:
+
+- **One write of the review record** holds the given-back attempt, the wait and, when the bounds are exceeded, the terminal ERROR. An exhausted budget therefore never exists as a pending entry; after a restart it is already ERROR, and only its comment is still due. `_publish` posts that comment once, idempotently.
+- **The flag is written after the record.** The cooldown is the latest of the flag and every review entry's recorded, unresumed wait, so a crash between the two writes never shortens it. Before any reviewer may start, the Worker's review step and every foreground `run` / `retry` restore a flag that lags behind a recorded wait. The repair is logged as `review-subscription-reconciled`.
+- **Audit events come last.** A crash can lose the `review-subscription-wait` event but never the state it describes.
+
+A crash after the reviewer returned but before the record was written is outside this transition. A Worker attempt's result file is collected again after a restart. A foreground attempt is counted as interrupted (§13.4).
+
 **Reporting.**
 
 - `worker status`: the review line (`waiting-subscription`, attempts, until when in UTC and local time, how reliable, how many notices, reviewer) and the coordinator-wide cooldown.
 - `worker waiting`: the waiting review, and the cooldown while it lasts.
 - `worker attention`: only the ERROR after the bounds.
 - `github review show FEATURE`: `subscription: WAITING_SUBSCRIPTION — …`, the first and last notice, and later `resumed …`.
-- Events: `review-subscription-wait`, `review-subscription-resumed`.
+- Events: `review-subscription-wait`, `review-subscription-resumed`, `review-subscription-reconciled` (a flag restored after a crash).
 
 **When an operator acts.**
 
