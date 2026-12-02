@@ -371,6 +371,11 @@ github:
     max_diff_characters: 150000          # a larger diff is not reviewed (ERROR), never truncated
     max_findings: 30                     # more findings is invalid reviewer output (1..100)
     poll_interval_seconds: 60            # R2: the Worker service's review step at most this often (10..3600)
+    subscription_recovery: false         # W4.8.2: an exhausted Claude Code subscription makes the SAME review wait
+                                         # for its reset (no attempt used; timing: worker.retry.subscription)
+    subscription_max_wait_seconds: 604800  # W4.8.2: at most this long from the first limit notice (3600..691200)
+    subscription_max_rechecks: 36        # W4.8.2: rechecks per review (1..200); 36 x 900 s = 9 h without a reset
+                                         # time (the task policy keeps worker.retry.subscription.max_rechecks)
   # W4.8.1 autonomous repair of a Draft PR whose AI review requested changes (github-intake.md §14). The Worker
   # service re-opens the feature's single task, runs its agent with the review's blocking findings (untrusted data;
   # the task's role scope and grants are unchanged), pushes the verified head to the SAME PR (never forced) and

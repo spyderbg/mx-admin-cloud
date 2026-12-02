@@ -25,7 +25,9 @@ whose result a later service step collects through the SAME judgement below. One
   5. otherwise the reviewer runs at most `max_attempts` times, each attempt counted BEFORE it starts (write-ahead:
      an attempt a crash interrupted stays counted). An unavailable reviewer or a cancelled run gives the attempt
      back (after `unavailable_wait_seconds` of unavailability: ERROR); a refused run (a rule violation) is ERROR at
-     once; an invalid or contradictory answer uses the attempt, and when none is left the entry is ERROR;
+     once; an invalid or contradictory answer uses the attempt, and when none is left the entry is ERROR. W4.8.2
+     (`subscription_recovery`): a run that reports an exhausted Claude Code subscription gives the attempt back and
+     the SAME entry waits for the reset; no reviewer runs anywhere before it (review_subscription.py);
   6. a valid answer is checked AGAIN before it is recorded (`recheck`: the reviewer may have run for minutes): the
      PR re-read and still the publisher's verified, open candidate, the binding re-derived (head, merge base,
      approval, plan) and unchanged. A stale answer is kept as history only (the entry is invalidated with the
@@ -80,6 +82,19 @@ from .publish import PullRequestPublisher
 from .review_context import ReviewContext, build_context, independence, merge_base, provider_kind
 from .review_process import attempt_processes, load_context, load_result
 from .review_result import Review, decide, render_comment, render_invalidation, validate_output
+from .review_subscription import (
+    COOLDOWN_FLAG,
+    active_wait,
+    cooldown,
+    cooldown_flag,
+    iso,
+    limit_of,
+    local_time,
+    plan_wait,
+    reconcile_cooldown,
+    recovery_enabled,
+    wait_text,
+)
 from .reviewer import ReviewRequest, ReviewResult, Reviewer
 
 REVIEW_RECORD_SCHEMA = 1
@@ -182,6 +197,25 @@ def binding_digest(binding: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_json({k: binding.get(k) for k in BINDING_KEYS})).hexdigest()
 
 
+def _last_error(entry: Mapping[str, Any]) -> str:
+    """Why the entry's last logged attempt produced no valid answer (for the final ERROR reason)."""
+    last = entry["attempt_log"][-1] if entry.get("attempt_log") else None
+    return sanitize((last or {}).get("error") or (last or {}).get("status") or "an interrupted attempt", 600)
+
+
+def _completed(e: dict[str, Any], outcome: str, reason: str, review: Any = None, output_sha: str = "",  # pylint: disable=too-many-arguments
+               stale: str = "") -> None:
+    """Mark the entry *e* complete with *outcome* (in the caller's write; see ReviewRunner._complete)."""
+    e.update(status="complete", outcome=outcome, reason=sanitize(reason, 1500), running=None,
+             completed_at=utc_now(), output_sha256=output_sha)
+    if review is not None:
+        e.update(verdict=review.verdict, summary=review.summary, findings=review.findings,
+                 limitations=review.limitations)
+    if stale:
+        e.update(status="invalidated", invalidated={
+            "reason": sanitize(f"stale when the review finished: {stale}", 600), "at": utc_now()})
+
+
 def _epoch(stamp: str) -> float:
     return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
 
@@ -197,6 +231,7 @@ class ReviewReport:  # pylint: disable=too-many-instance-attributes
     applied: bool
     feature: str
     status: str = ""                 # reviewed | unchanged | error | deferred | stopped | dry-run | running | stale
+    #                                  | waiting-subscription (W4.8.2)
     entry: str | None = None
     outcome: str | None = None
     reviewer_runs: int = 0
@@ -494,7 +529,8 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
                  "diff_sha256": "", "files": 0, "coordinator_notes": [], "attempts": 0, "attempt_log": [],
                  "running": None, "unavailable_since": None, "verdict": None, "summary": "", "findings": [],
                  "limitations": [], "output_sha256": "", "held": None, "comment": None, "invalidated": None,
-                 "notice": None, "retry": dict(retry) if retry else None, "created_at": utc_now(), "completed_at": ""}
+                 "notice": None, "retry": dict(retry) if retry else None, "subscription_wait": None,
+                 "created_at": utc_now(), "completed_at": ""}
         with self.store.transaction():  # write-ahead: the entry exists before anything runs
             record = self._record(feature_id, intake.issue_number)
             record.entries.append(entry)
@@ -508,17 +544,14 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
                   review: Any = None, output_sha: str = "", stale: str = "") -> None:
         """Record the outcome. *stale* (why the binding no longer held after the review): in the same write the
         entry is invalidated — the outcome and the original reviewed head stay as history, never current."""
-        def done(e: dict[str, Any]) -> None:
-            e.update(status="complete", outcome=outcome, reason=sanitize(reason, 1500), running=None,
-                     completed_at=utc_now(), output_sha256=output_sha)
-            if review is not None:
-                e.update(verdict=review.verdict, summary=review.summary, findings=review.findings,
-                         limitations=review.limitations)
-            if stale:
-                e.update(status="invalidated", invalidated={
-                    "reason": sanitize(f"stale when the review finished: {stale}", 600), "at": utc_now()})
-        self._update(feature_id, key, done, event=("review-stale" if stale else "review-completed", {
-            "outcome": outcome, "reason": sanitize(stale or reason, 300)}))
+        self._update(feature_id, key, lambda e: _completed(e, outcome, reason, review, output_sha, stale),
+                     event=("review-stale" if stale else "review-completed", {
+                         "outcome": outcome, "reason": sanitize(stale or reason, 300)}))
+        self._reported(feature_id, key, outcome, reason, report, stale)
+
+    def _reported(self, feature_id: str, key: str, outcome: str, reason: str, report: ReviewReport,  # pylint: disable=too-many-arguments
+                  stale: str = "") -> None:
+        """The report of a recorded outcome (`_complete`)."""
         if stale:
             report.status = "stale"
             report.attention.append(f"{feature_id}: the {outcome} answer of review {key} is history only — the "
@@ -539,14 +572,17 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
         entry = self._now(feature_id, key)
         if entry["running"]:  # a crash interrupted that attempt: it stays counted
             self._update(feature_id, key, self._interrupted, event=("review-attempt", {"status": "interrupted"}))
+        if self._cooling(feature_id, key, report):  # W4.8.2: no reviewer request before the subscription's reset
+            return
         if self.background and self._now(feature_id, key)["attempts"] < self.cfg.max_attempts:
             self._background(feature_id, key, context, report)  # R2: ONE attempt, collected by a later step
             return
         reviewer = self.reviewer or self._default_reviewer()
-        last = "an interrupted attempt"
+        last = _last_error(self._now(feature_id, key))  # W4.8.2: a collected Worker attempt's own error, if logged
         while (entry := self._now(feature_id, key))["attempts"] < self.cfg.max_attempts:
             attempt = entry["attempts"] + 1
             run_dir = self.store.root / "runs" / "review" / key / f"attempt-{attempt}"
+            self._resume(feature_id, key)
             self._update(feature_id, key, lambda e, a=attempt, d=run_dir: e.update(  # counted BEFORE the run
                 attempts=a, status="running", running={"attempt": a, "started_at": utc_now(), "run_dir": str(d)}))
             self._fault(f"crash-after-attempt-counted:{feature_id}")
@@ -580,6 +616,12 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
             self._log(feature_id, key, log)
             self._complete(feature_id, key, "ERROR", f"the reviewer run was refused: {result.error}", report)
             return None
+        limit = limit_of(result)  # W4.8.2: Claude Code reported an exhausted subscription (its own event fields)
+        if limit is not None:
+            log["subscription_limit"] = limit.to_dict()
+            if recovery_enabled(self.config):
+                self._subscription(feature_id, key, limit, log, report)
+                return None
         if result.status == "ok" and self._judge(feature_id, key, result, context, log, report):
             return None
         self._log(feature_id, key, log)
@@ -633,6 +675,72 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
     def _log(self, feature_id: str, key: str, log: dict[str, Any]) -> None:
         self._update(feature_id, key, lambda e: (e["attempt_log"].append(log), e.update(running=None)),
                      event=("review-attempt", {"attempt": log["attempt"], "status": log["status"]}))
+
+    # -- W4.8.2: an exhausted subscription (review_subscription.py) ---------------------------------------
+
+    def _subscription(self, feature_id: str, key: str, limit: Any, log: dict[str, Any], report: ReviewReport) -> None:
+        """Claude Code reported an exhausted subscription: the attempt is given back and the SAME entry waits until
+        the next allowed request (no reviewer request anywhere before it); beyond the bounds the entry is ERROR.
+        Crash-consistent: ONE write of the review record holds the given-back attempt, the wait and — beyond the
+        bounds — the terminal ERROR; the flag follows it (`cooldown` also reads the entry, and `reconcile_cooldown`
+        restores a flag a crash left behind); the ERROR comment is posted by `_publish` (idempotent)."""
+        wait, problem = plan_wait(self._now(feature_id, key), limit, self.clock(), self.config)
+        log.update(status="subscription-limit")
+        reason = (f"the Claude Code subscription is exhausted and the review stopped waiting: {problem}; last notice: "
+                  f"{wait['message']}. An operator decides (`github review retry {feature_id} --reason … --apply` "
+                  "once the subscription is available)")
+        with self.store.transaction():
+            record = load_review(self.store, feature_id)
+            entry = record.entry(key) if record else None
+            assert record is not None and entry is not None
+            entry["attempt_log"].append(log)
+            entry.update(attempts=max(entry["attempts"] - 1, 0), running=None, status="pending",
+                         subscription_wait=wait)
+            if problem:
+                _completed(entry, "ERROR", reason)
+            record.updated_at = utc_now()
+            self.store.save_record("review", record)
+            self._fault(f"crash-after-subscription-recorded:{feature_id}")
+            flag = self.store.get_flag(COOLDOWN_FLAG) or {}
+            if float(flag.get("until_epoch") or 0) < wait["until_epoch"]:  # never shortens another review's wait
+                self.store.set_flag(COOLDOWN_FLAG, cooldown_flag(feature_id, key, wait))
+            self._fault(f"crash-after-subscription-cooldown:{feature_id}")
+            self.store.append_event("review-subscription-wait", feature=feature_id, review=key, until=wait["until"],
+                                    reliable=wait["reliable"], reset_source=wait["reset_source"],
+                                    notices=wait["notices"], message=wait["message"][:200],
+                                    stopped=bool(problem))
+            if problem:
+                self.store.append_event("review-completed", feature=feature_id, review=key, outcome="ERROR",
+                                        reason=sanitize(reason, 300))
+        if problem:
+            self._reported(feature_id, key, "ERROR", reason, report)
+            return
+        report.status = "waiting-subscription"
+        report.deferred.append(f"{feature_id}: review {key} {wait_text(wait)}; no attempt was used — the same "
+                               "review resumes then")
+
+    def _cooling(self, feature_id: str, key: str, report: ReviewReport) -> bool:
+        """True (deferred) while the entry's own wait or the coordinator-wide cooldown forbids a reviewer request:
+        the Worker and a foreground `run` / `retry` alike never bypass it (a flag a crash left behind is restored
+        first)."""
+        now = self.clock()
+        reconcile_cooldown(self.store, now)
+        wait, flag = active_wait(self._now(feature_id, key)), cooldown(self.store, now)
+        times = [float(t) for t in ((wait or {}).get("until_epoch"), (flag or {}).get("until_epoch")) if t]
+        until = max((t for t in times if t > now), default=None)
+        if until is None:
+            return False
+        report.status = "waiting-subscription"
+        report.deferred.append(f"{feature_id}: no reviewer runs before {iso(until)} ({local_time(until)}): the Claude "
+                               f"Code subscription is exhausted ({(wait or flag or {}).get('message') or 'limit'}); "
+                               "no attempt was used")
+        return True
+
+    def _resume(self, feature_id: str, key: str) -> None:
+        """An attempt starts for an entry that waited for the subscription: it no longer waits (kept as history)."""
+        if active_wait(self._now(feature_id, key)) is not None:
+            self._update(feature_id, key, lambda e: e["subscription_wait"].update(resumed_at=utc_now()),
+                         event=("review-subscription-resumed", {}))
 
     def _given_back(self, feature_id: str, key: str, result: ReviewResult, log: dict[str, Any],
                     report: ReviewReport) -> None:

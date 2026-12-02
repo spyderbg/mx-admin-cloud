@@ -32,6 +32,11 @@ Three things are kept apart:
     still validates it deterministically (review_result.validate_output);
   * GitHub writes: only the trusted coordinator (review.py), never the reviewer.
 
+W4.8.2: a run that FAILED because the subscription is exhausted stays `failed` (the status set is unchanged, so the
+W4.7 M4 integration review and older records read it as before); after every check above passed, the limit Claude
+Code reported is added as `details["subscription_limit"]` (subscription_limit.claude_stream_limit: only the CLI's
+own event fields count, never model text). review.py decides what it means.
+
 What no-tools mode does and does not give: the MODEL cannot read, write or run anything — it only sees the
 prompt the coordinator assembled (review_context.py), so it cannot reach the GitHub login, the state directory
 or the checkout, and it cannot post a comment, push or merge. The Claude Code PROGRAM itself is not confined:
@@ -43,6 +48,7 @@ credential, and only trusted coordinator code (review.py) ever writes to GitHub.
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Protocol
@@ -53,6 +59,7 @@ from .launchers import RunnerProbe, probe_runner
 from .native_backend import SubscriptionCheck, check_subscription, claude_session_problems, native_environment
 from .planner import MAX_RAW, parse_stream, planner_argv
 from .providers import CliRunnerProfile, ProviderKind
+from .subscription_limit import claude_stream_limit
 from .supervisor import supervise
 
 # ok: a parsed answer · unavailable: nothing ran (CLI, login) · cancelled / timeout: the run was stopped ·
@@ -201,10 +208,12 @@ class ClaudeCodeReviewer:  # pylint: disable=too-few-public-methods
 
     def __init__(self, config: ProjectConfig, *, probe: Callable[[CliRunnerProfile], RunnerProbe] = probe_runner,
                  auth_check: Callable[..., SubscriptionCheck] = check_subscription,
-                 run: Callable[..., Any] = supervise, environ: Mapping[str, str] | None = None) -> None:
+                 run: Callable[..., Any] = supervise, environ: Mapping[str, str] | None = None,
+                 clock: Callable[[], float] = time.time) -> None:
         self.config = config
         self.cfg = config.github.review
         self._probe, self._auth_check, self._run, self._environ = probe, auth_check, run, environ
+        self._clock = clock
 
     @property
     def model(self) -> str:
@@ -260,5 +269,8 @@ class ClaudeCodeReviewer:  # pylint: disable=too-few-public-methods
         if not error and offers_delivery(stdout):  # the answer must be the one accepted delivery, not the text
             output, error = structured_delivery(stdout)
         if error or not sup.ok:
+            limit = claude_stream_limit(_events(stdout), observed_at=self._clock())  # W4.8.2
+            if limit is not None:
+                details["subscription_limit"] = limit.to_dict()
             return ReviewResult("failed", error=error or f"Claude Code exited with {sup.exit_code}", details=details)
         return ReviewResult("ok", output=output, details=details)
