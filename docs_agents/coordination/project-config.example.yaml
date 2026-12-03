@@ -353,6 +353,10 @@ github:
     receipt_wait_seconds: 900            # a `worker:approve` label without a receipt for this long is refused
     conventions_files: [AGENTS.md, CLAUDE.md]  # read by the coordinator into the planning prompt
     max_conventions_characters: 6000
+    subscription_recovery: false         # Issue #96: an exhausted Claude Code subscription makes the SAME plan request
+                                         # wait for its reset (no attempt used; interval: worker.retry.subscription)
+    subscription_max_rechecks: 36        # Issue #96: rechecks per request (1..200); 36 x 900 s = 9 h without a reset time
+    subscription_max_wait_seconds: 604800  # Issue #96: at most this long from the first limit notice (3600..691200)
   # W4.6.1 independent AI review of a published Draft PR (docs_agents/coordination/github-intake.md §13).
   # The Desktop Worker's Claude Code (subscription login, NO tools, outside the checkout) reviews the PR's diff at
   # its verified head against the approved Issue and plan; the coordinator validates the answer, records the

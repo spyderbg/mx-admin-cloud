@@ -447,7 +447,7 @@ Anything else — forged, stale, malformed, mismatched, edited, a receipt from a
 
 ### 12.8 Configuration (`github.planning`)
 
-`enabled` (false; needs `github.intake.enabled`), `provider` (`claude`, must be Claude Code), `model` (`opus`), `timeout_seconds` (900), `max_attempts` (2), `max_tasks` (4), `max_instructions_characters` (6000), `receipt_author` (`github-actions[bot]`, must be a bot login), `receipt_workflow`, `receipt_wait_seconds` (900), `conventions_files` (`AGENTS.md`, `CLAUDE.md`), `max_conventions_characters` (6000). See [project-config.example.yaml](project-config.example.yaml).
+`enabled` (false; needs `github.intake.enabled`), `provider` (`claude`, must be Claude Code), `model` (`opus`), `timeout_seconds` (900), `max_attempts` (2), `max_tasks` (4), `max_instructions_characters` (6000), `receipt_author` (`github-actions[bot]`, must be a bot login), `receipt_workflow`, `receipt_wait_seconds` (900), `conventions_files` (`AGENTS.md`, `CLAUDE.md`), `max_conventions_characters` (6000), `subscription_recovery` (false, Issue #96, §12.14), `subscription_max_rechecks` (36, 1..200), `subscription_max_wait_seconds` (604800, 3600..691200). See [project-config.example.yaml](project-config.example.yaml).
 
 Commands: `github planning status`, `github planning show N` (read-only, local), `github planning labels [--apply]`; `github intake show N` also shows the plan state.
 
@@ -514,6 +514,79 @@ Every pair of blob IDs must match (until step 2 of §12.13, `main` shows `MISSIN
 4. Optionally set the repository variable `WORKER_PLAN_AUTHORS` (default: the repository owner, which is the Worker's `gh` account).
 5. Enable `github.planning` in the Worker's project configuration with the conservative settings of §12.10 (intake must be enabled) and restart the service.
 6. Run one supervised test on a throwaway Issue, with no feature active: `worker:plan` → review → `worker:approve`; check the receipt and its run, `github planning status` and `github intake status`.
+
+### 12.14 Subscription exhaustion during planning (Issue #96)
+
+**Why.** On 2026-11-28 the planner of Issue #95 stopped after 0.3 s. Claude Code reported "You've hit your 5-hour limit · resets 1:50pm (Europe/Sofia)". The run counted as a failed attempt, the request ran out of attempts, and the coordinator posted **Plan needs an operator**, removed `worker:plan` and answered the request. Nothing continued after the reset. With `github.planning.subscription_recovery: true`, an exhausted subscription no longer ends the request.
+
+**Recognition.** The planner uses the AI review's classifier (`subscription_limit.claude_stream_limit`, §13.8). It reads only the CLI's own event fields: `api_error: "usage_limit_reached"`, a `rejected` rate-limit event with `resetsAt`, a synthetic API-error message. It never reads model text or the Issue. The session checks run first and are unchanged: subscription login, `apiKeySource: none`, the model family, no tools. An authentication error, a transient 429, a timeout, an invalid proposal or an unknown failure keeps the existing rules.
+
+**The wait.** On a recognized limit:
+
+- the planner attempt is given back;
+- the SAME request records `subscription_wait` inside the plan record's `request`, which is the original `worker:plan` label event (ID, actor, time). The wait holds the first and latest notice, the next allowed request, how reliable the reset is, the Issue's spec digest, and the provider and model;
+- the request stays unanswered and `worker:plan` stays on the Issue. No plan is published and no feature is created;
+- no planner runs for **any** Issue before the next allowed request. The cooldown is derived from the plan records themselves, so the recorded wait is the only file written.
+
+The poll returns at once and never sleeps. While the cooldown is unchanged it logs nothing.
+
+**Timing and limits.** The schedule is the AI review's (`subscription_limit.next_wait`):
+
+- **Reliable reset:** the CLI's `resetsAt`, else its "resets 1:50pm (Europe/Sofia)" notice read in that time zone (midnight and daylight-saving handled). The next request is made 60 s after it.
+- **No reliable reset:** the next request is made after `worker.retry.subscription.recheck_interval_seconds` (900 s).
+- **Budget:** planning has its own, `subscription_max_rechecks` (36, which is 9 h at the 900 s interval) and `subscription_max_wait_seconds` (7 days). The task and review budgets are unchanged.
+
+Beyond the budget the request needs an operator. The same record write that saves the last wait also answers the request (attention, kind `subscription`), so no further planner request is ever made. The notice and the label cleanup follow.
+
+**Resumption.** After the reset the ordinary request checks run again:
+
+- the Issue is open and eligible;
+- `worker:plan` is present and its newest label event is the same request;
+- the actor is still authorized;
+- no approved intake exists.
+
+The recorded binding must also still hold: the Issue's identity, its spec digest, and the planning provider and model.
+
+- **Changed text, identity, provider or model:** the request needs an operator. No other model is ever substituted.
+- **Withdrawn authorization:** refused as before.
+- **Removed label or closed Issue:** nothing is planned.
+- **Replaced label event:** a new request, planned by the ordinary rules once the cooldown is over. The old request never resumes.
+
+**The cooldown outlasts its request.** The cooldown belongs to the subscription, not to the request that recorded it. Every recorded wait whose next allowed request lies ahead holds it, including a wait whose request was:
+
+- withdrawn (label removed, Issue closed or no longer eligible);
+- superseded by a newer label event;
+- refused because authorization was withdrawn;
+- stopped in operator attention because the budget was exhausted.
+
+A recorded wait is replaced only by a request made after the cooldown expired, so none of these shortens it. Other eligible requests stay blocked until the recorded time, also across a restart.
+
+**Pending request versus cooldown.** A request is *pending* (reported as `WAITING_SUBSCRIPTION`) only while it will resume by itself: in `planning`, unanswered, and its wait neither resumed nor ended. The planning pass marks the wait of a withdrawn or superseded request `ended` (with the reason; event `plan-subscription-withdrawn`). A refused request is answered, which already excludes it. When the same label event is seen again, for example after the Issue was reopened, the mark is cleared (event `plan-subscription-pending`) and the request resumes after the cooldown as usual. These marks only affect reporting, never the cooldown.
+
+A resumed request produces exactly one plan version and one plan comment, with the same operation markers as §12.7. Planning never approves, activates or runs anything.
+
+**Crash consistency.** Each step is a single record write, with the notice and labels following it:
+
+- **The wait:** one write of the plan record holds the given-back attempt and the wait, and the terminal attention when the budget is exhausted. A crash afterwards leaves either a waiting request or an answered one, never a request that could run the planner early.
+- **The notice and labels:** posting the attention notice and removing the labels is idempotent. After a crash, the answered-request path completes them. The same path now also finishes an ordinary attention whose notice a crash interrupted, which was a pre-existing window.
+- **The plan comment:** a resumed plan is published with the existing write-ahead markers.
+- **Fault points:** `crash-after-plan-subscription-recorded`, `crash-after-plan-attention-recorded`, `crash-after-plan-attention-notice`.
+
+**Pause, stop, restart.** The Worker does not poll while paused. A stop or pause cancels a running planner, and the attempt is given back. Nothing is held in memory, so a restarted Worker keeps waiting and resumes on time.
+
+**Reporting.**
+
+- `worker status`, `worker waiting`: for each pending request, `Planning: WAITING_SUBSCRIPTION (pending authorized request …)` with the resume time (UTC and local), planner attempts consumed, provider and model. The cooldown is a separate line, `Planner subscription cooldown (all Issues; not a plan request)`, shown while it lasts, even when no request is pending.
+- `worker health`: the `plans` rows (pending or stopped requests) and `planning_cooldown` (or null). A pending request is **WAITING** and healthy. A cooldown without a pending request does not change the Worker's state.
+- `worker attention`: a request that stopped waiting (`SUBSCRIPTION_EXHAUSTED`). The Worker is **NEEDS_ATTENTION** and `worker health` is not healthy.
+- `github planning status` / `show`: `subscription: WAITING_SUBSCRIPTION` (or resumed / stopped / withdrawn, with the reason / ended).
+- Events: `plan-subscription-wait`, `plan-subscription-withdrawn`, `plan-subscription-pending`, and `plan-requested` with `resumed: true`.
+
+**Operator.** After the budget is exhausted, check the subscription, then remove and re-add `worker:plan` to make a new request. There is no bypass of a recorded cooldown.
+
+**Relationship with the AI review (§13.8).** Both use one subscription when `github.planning.provider` and `github.review.provider` name the same Claude Code profile. Each keeps its own state and budget. The planner does not consult the review's cooldown and the review does not consult the planner's (see the proposal in the Issue #96 report). Task agents keep the W4 task policy.
+
+**Rollback.** Older code reads the records: the wait is a key inside the existing `request` mapping, and `PlanRecord`'s fields are unchanged. Older code ignores the wait, so its next poll makes one planner request and handles a repeated limit as before. It refuses the three new configuration keys, so remove them first.
 
 ## 13. Independent AI review of the Draft PR (W4.6.1, R1 and R2)
 
@@ -753,7 +826,7 @@ A crash after the reviewer returned but before the record was written is outside
 
 **Exhaustion versus a genuine failure.** A recognized limit is not a review: no attempt, no outcome, no comment. An invalid answer, a timeout, an interrupted attempt or a refused run is a review failure and keeps R1's rules (§13.3, §13.4).
 
-**Relationship with Issue #96.** The classifier is a shared module, and the planner can adopt it later (Issue #96, automatic planning recovery). This change does not alter planning. The W4 task policy (`autonomy.py`) shares only the retry rule. Its own usage-limit text pattern is unchanged, and it does not match "You've hit your 5-hour limit" (follow-up).
+**Relationship with Issue #96.** The classifier and the wait schedule (`next_wait`) are shared; the planner uses them since Issue #96 (§12.14), with its own state and budget. The W4 task policy (`autonomy.py`) shares only the retry rule. Its own usage-limit text pattern is unchanged, and it does not match "You've hit your 5-hour limit" (follow-up).
 
 **Rollback.** Records stay readable by older code: a new entry field and a new flag only, and the entry status stays `pending`. Older code ignores the wait, so its next step makes one reviewer request and handles a repeated limit as before.
 

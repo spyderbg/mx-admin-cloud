@@ -68,6 +68,14 @@ class IntakeReport:  # pylint: disable=too-many-instance-attributes
     writes: list[str] = field(default_factory=list)               # dry run: what would be written
     deferred: list[str] = field(default_factory=list)
     plans: list[dict[str, Any]] = field(default_factory=list)     # W4.5: plan versions published on Issues
+    planning: list[dict[str, Any]] = field(default_factory=list)  # Issue #96: plan requests waiting for (or stopped
+                                                                  # waiting for) the subscription — not log lines
+
+    def service_state(self) -> tuple[str, str] | None:
+        """Issue #96: the Worker service's state from the plan requests (WAITING while one waits — healthy;
+        NEEDS_ATTENTION once one stopped waiting); review_worker.idle_state combines it with the other steps."""
+        from .planning_subscription import planning_state  # pylint: disable=import-outside-toplevel
+        return planning_state(self.planning)
 
     @property
     def ok(self) -> bool:
@@ -150,6 +158,9 @@ class IntakePoller:
         finally:
             if lock is not None:
                 lock.release()
+        if self.config.github.planning.enabled:  # Issue #96: the service's state, never a log line
+            from .planning_subscription import planning_view  # pylint: disable=import-outside-toplevel
+            report.planning = planning_view(self.store)
         return report
 
     def _planning(self) -> Any:

@@ -36,17 +36,13 @@ from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from .reviewer import ReviewResult
-from .subscription_limit import MIN_RECHECK_SECONDS, RESET_MARGIN_SECONDS, SubscriptionLimit, retry_at, scrub
+from .subscription_limit import SubscriptionLimit, iso, next_wait
 
 COOLDOWN_FLAG = "review-subscription"
 WAITING_SUBSCRIPTION = "waiting-subscription"   # the review's category while it waits (review_worker.review_view)
 
 
-def iso(seconds: float | None) -> str | None:
-    """ISO-8601 UTC for an epoch timestamp (as autonomy.iso)."""
-    if seconds is None:
-        return None
-    return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+__all__ = ["iso"]  # re-exported (review.py, review_worker.py)
 
 
 def local_time(seconds: float | None) -> str:
@@ -117,28 +113,13 @@ def reconcile_cooldown(store: Any, now: float) -> dict[str, Any] | None:
 def plan_wait(entry: Mapping[str, Any], limit: SubscriptionLimit, now: float,
               config: Any) -> tuple[dict[str, Any], str]:
     """The entry's next `subscription_wait` after *limit* was reported at *now*, and why the review must stop
-    waiting ('' : it waits). Pure."""
+    waiting ('' : it waits). Pure (subscription_limit.next_wait, the review's own budget)."""
     worker, review = config.worker, config.github.review
-    before = entry.get("subscription_wait") if isinstance(entry.get("subscription_wait"), dict) else {}
-    since = float(before.get("since_epoch") or now)
-    notices = int(before.get("notices") or 0) + 1
-    until, reliable = retry_at(limit.reset_at, now, horizon_seconds=review.subscription_max_wait_seconds,
-                               interval_seconds=max(worker.subscription_recheck_interval_seconds,
-                                                    MIN_RECHECK_SECONDS),
-                               margin_seconds=RESET_MARGIN_SECONDS)
-    wait = {"since": iso(since), "since_epoch": since, "until": iso(until), "until_epoch": until,
-            "reliable": reliable, "reset_at": iso(limit.reset_at), "reset_source": limit.reset_source,
-            "limit_type": limit.limit_type, "message": scrub(limit.message), "evidence": list(limit.evidence),
-            "notices": notices, "last_at": iso(now), "resumed_at": None,
-            "provider": review.provider, "model": review.model}
-    problem = ""
-    if notices > review.subscription_max_rechecks:  # the first notice, then max_rechecks rechecks; the last ends it
-        problem = (f"the subscription was still exhausted after {notices - 1} recheck(s) "
-                   f"(github.review.subscription_max_rechecks {review.subscription_max_rechecks})")
-    elif until - since > review.subscription_max_wait_seconds:
-        problem = (f"the next allowed request ({iso(until)}) lies beyond the review's maximum wait of "
-                   f"{review.subscription_max_wait_seconds}s from its first limit notice ({iso(since)})")
-    return wait, problem
+    wait, problem = next_wait(entry.get("subscription_wait"), limit, now,
+                              interval_seconds=worker.subscription_recheck_interval_seconds,
+                              max_wait_seconds=review.subscription_max_wait_seconds,
+                              max_rechecks=review.subscription_max_rechecks, where="github.review", subject="review")
+    return {**wait, "provider": review.provider, "model": review.model}, problem
 
 
 def cooldown_flag(feature_id: str, key: str, wait: Mapping[str, Any]) -> dict[str, Any]:

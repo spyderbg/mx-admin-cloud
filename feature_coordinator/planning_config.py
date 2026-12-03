@@ -3,6 +3,9 @@
 Kept out of config.py, which loads it into `GitHubConfig.planning` and calls `validate_planning()`.
 Off by default; needs `github.intake.enabled` (an approved plan becomes an intake feature). Who may
 request or approve: the `/feature` command rules (`command_authors`, `command_min_permission`).
+Issue #96 `subscription_recovery` (off by default): an exhausted Claude Code subscription makes the SAME plan request
+wait for its reset instead of needing an operator (planning_subscription.py; budget: `subscription_max_rechecks`,
+`subscription_max_wait_seconds`; interval: `worker.retry.subscription.recheck_interval_seconds`).
 """
 
 from __future__ import annotations
@@ -35,6 +38,11 @@ class GitHubPlanningConfig:  # pylint: disable=too-many-instance-attributes
     receipt_wait_seconds: int = 900       # a `worker:approve` label without a receipt for this long is refused
     conventions_files: tuple[str, ...] = ("AGENTS.md", "CLAUDE.md")  # read from the checkout into the prompt
     max_conventions_characters: int = 6000
+    subscription_recovery: bool = False   # Issue #96: a planner run that reports an exhausted Claude Code subscription
+                                          # gives its attempt back and the SAME request waits for the reset
+    subscription_max_rechecks: int = 36   # Issue #96: still exhausted at this many rechecks: operator attention
+                                          # (planning's own budget: 36 x the 900 s recheck = 9 h without a reset time)
+    subscription_max_wait_seconds: int = 604800  # Issue #96: one request waits at most this long from its first notice
 
 
 def validate_planning(config: Any) -> None:  # pylint: disable=too-many-branches
@@ -73,6 +81,10 @@ def validate_planning(config: Any) -> None:  # pylint: disable=too-many-branches
         raise ConfigError(f"{where}.conventions_files must name repository files, got {bad}")
     if not 0 <= planning.max_conventions_characters <= 20000:
         raise ConfigError(f"{where}.max_conventions_characters must be 0..20000")
+    if not 1 <= planning.subscription_max_rechecks <= 200:
+        raise ConfigError(f"{where}.subscription_max_rechecks must be 1..200")
+    if not 3600 <= planning.subscription_max_wait_seconds <= 8 * 86400:
+        raise ConfigError(f"{where}.subscription_max_wait_seconds must be 3600..691200")
 
 
 def planning_from_mapping(data: Mapping[str, Any]) -> GitHubPlanningConfig:

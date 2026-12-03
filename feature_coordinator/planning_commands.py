@@ -20,6 +20,7 @@ from .github_commands import _emit, _state, _tracker  # pylint: disable=protecte
 from .intake import feature_id_for
 from .intake_plan import ensure_worker_labels
 from .planning import PlanRecord, load_plan
+from .planning_subscription import ATTENTION_KIND, pending_wait, wait_text
 from .store import StateStore
 
 
@@ -30,14 +31,41 @@ def _row(record: PlanRecord) -> dict[str, Any]:
             "version": latest.get("version"), "sha256": latest.get("sha256"), "comment": latest.get("comment_url"),
             "tasks": [f"{t['id']} ({t['role']})" for t in plan.get("tasks", [])],
             "attention": (record.attention or {}).get("reason"), "approval": record.approval,
-            "versions": len(record.versions), "updated_at": record.updated_at}
+            "versions": len(record.versions), "updated_at": record.updated_at,
+            "subscription": _subscription(record)}
+
+
+def _subscription(record: PlanRecord) -> dict[str, Any] | None:
+    """Issue #96: the request's subscription wait — `waiting` (pending), `resumed`, `stopped` (operator attention),
+    `withdrawn` (label gone, Issue closed, superseded) or `ended` (answered otherwise); None: never waited."""
+    wait = (record.request or {}).get("subscription_wait")
+    if not isinstance(wait, dict):
+        return None
+    state = ("stopped" if record.status == "attention" and (record.attention or {}).get("kind") == ATTENTION_KIND
+             else "waiting" if pending_wait(record.to_dict()) else "resumed" if wait.get("resumed_at") else
+             "withdrawn" if wait.get("ended") else "ended")
+    return {"state": state, "attempts": record.attempts, **wait}
+
+
+def _subscription_line(record: PlanRecord) -> str:
+    sub = _subscription(record)
+    if sub is None:
+        return ""
+    if sub["state"] == "waiting":
+        return (f"\n       subscription: WAITING_SUBSCRIPTION — {wait_text(sub)}; planner attempts consumed "
+                f"{sub['attempts']}; label event {(record.request or {}).get('id')}")
+    return (f"\n       subscription: {sub['state']} (first notice {sub.get('since')}, last {sub.get('last_at')}, "
+            f"notices {sub.get('notices')}" + (f", resumed {sub['resumed_at']}" if sub.get("resumed_at") else "")
+            + (f"; {sub['ended']}" if sub["state"] == "withdrawn" else "") + ")")
 
 
 def cmd_status(args: argparse.Namespace, config: ProjectConfig) -> int:
     """Every local plan record (read-only)."""
     store = StateStore(_state(args, config))
     rows = sorted((_row(PlanRecord.from_dict(raw)) for raw in store.list_records("plan")), key=lambda r: r["issue"])
+    records = {raw["id"]: PlanRecord.from_dict(raw) for raw in store.list_records("plan")}
     lines = [f"#{r['issue']:<5} {r['status']:9s} v{r['version'] or '-'} {', '.join(r['tasks']) or '-'}"
+             + _subscription_line(records[r["feature"]])
              + (f"\n       attention: {r['attention']}" if r["attention"] else "")
              + (f"\n       approved by {r['approval'].get('actor')} (approval sha256 "
                 f"{str(r['approval'].get('approval_sha256'))[:16]}…)" if r["approval"] else "")
@@ -63,6 +91,8 @@ def cmd_show(args: argparse.Namespace, config: ProjectConfig) -> int:
                   for t in version["plan"]["tasks"]]
     if record.attention:
         lines.append(f"  attention: {record.attention.get('reason')}")
+    if _subscription(record):
+        lines.append(_subscription_line(record).strip().replace("\n       ", "\n  "))
     if record.approval:
         lines.append(f"  approved v{record.approval.get('version')} by {record.approval.get('actor')}: approval "
                      f"sha256 {record.approval.get('approval_sha256')}")
