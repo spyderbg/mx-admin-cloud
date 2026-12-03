@@ -547,6 +547,10 @@ Beyond the budget the request needs an operator. The same record write that save
 
 The recorded binding must also still hold: the Issue's identity, its spec digest, and the planning provider and model.
 
+The binding lasts as long as the request, not just while it waits. Suppose a resumed planner run is cancelled (pause, stop), the planner is unavailable, or the Worker dies during the run while the ordinary attempts allow another one. The same unfinished request is then checked against the same binding before each later run, also after a restart. Only a new label event replaces the binding.
+
+None of this resets the recovery budget: a repeated limit continues the original count from the first notice. It also never renews an expired cooldown: the next poll runs the planner again.
+
 - **Changed text, identity, provider or model:** the request needs an operator. No other model is ever substituted.
 - **Withdrawn authorization:** refused as before.
 - **Removed label or closed Issue:** nothing is planned.

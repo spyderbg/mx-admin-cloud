@@ -599,6 +599,122 @@ def test_pause_and_stop_cancel_a_resumed_run_and_keep_the_request(lrig: PlanRig)
     assert len(lrig.plan_comments(number)) == 1
 
 
+# -- 5b. the binding lasts as long as the request: after a cancelled, unavailable or interrupted resumed run ----------
+
+CANCELLED = PlannerResult("cancelled", error="the planner run was cancelled")
+UNAVAILABLE = PlannerResult("unavailable", error="Claude Code is not available")
+NEW_BODY = "A different specification: export everything as JSON instead."
+
+
+def _interrupted_resume(rig: PlanRig, number: int, outcome: PlannerResult) -> None:
+    """Exhaustion at T0, then the resumed run after the reset ends `outcome` (its attempt given back)."""
+    rig.request_plan(number)
+    at(rig, T0)
+    rig.planner.results = [outcome, SINGLE]
+    report = at(rig, RESET + 60)
+    record = rig.plan_record(number)
+    assert outcome.status in report.deferred[0] and (record.status, record.attempts) == ("planning", 0)
+    assert wait_of(rig, number)["resumed_at"] and cooldown(rig.store, RESET + 60) is None
+
+
+@pytest.mark.parametrize("outcome", [CANCELLED, UNAVAILABLE], ids=["cancelled", "unavailable"])
+def test_a_changed_spec_after_an_interrupted_resume_is_never_planned(lrig: PlanRig, outcome: PlannerResult) -> None:
+    number = lrig.issue()
+    _interrupted_resume(lrig, number, outcome)
+    outside(lrig, number, body=NEW_BODY)
+    report = at(lrig, RESET + 120)
+    record = lrig.plan_record(number)
+    assert len(lrig.planner.requests) == 2 and report.rejected and not lrig.plan_comments(number)
+    assert record.status == "attention" and "changed while the plan request waited" in record.attention["reason"]
+    at(lrig, RESET + 3600)
+    assert len(lrig.planner.requests) == 2 and len(attention_notices(lrig, number)) == 1
+
+
+def test_a_changed_model_after_a_cancelled_resume_is_never_substituted(lrig: PlanRig) -> None:
+    number = lrig.issue()
+    _interrupted_resume(lrig, number, CANCELLED)
+    lrig.coord = lrig.make(config=recovery(model="sonnet"))
+    at(lrig, RESET + 120)
+    record = lrig.plan_record(number)
+    assert record.status == "attention" and "provider or model changed" in record.attention["reason"]
+    assert len(lrig.planner.requests) == 2 and not lrig.plan_comments(number)
+
+
+def _died(_request: PlannerRequest) -> PlannerResult:
+    raise SimulatedCrash("the Worker died while the resumed planner ran")
+
+
+@pytest.mark.parametrize("interruption", ["cancelled", "worker-died"])
+def test_the_binding_survives_a_restart_after_the_resume(repo: Path, state_dir: Path, interruption: str) -> None:
+    """A restart after a cancelled resumed run, or after a resumed run the Worker died in (its attempt stays counted;
+    the ordinary budget of 2 still allows another run): the original binding is enforced either way."""
+    rig = rig_for(repo, state_dir, limited(), config=recovery(max_attempts=2))
+    number = rig.issue()
+    rig.request_plan(number)
+    at(rig, T0)
+    if interruption == "cancelled":
+        rig.planner.results = [CANCELLED, SINGLE]
+        at(rig, RESET + 60)
+    else:
+        rig.planner.results = [_died, SINGLE]
+        with pytest.raises(SimulatedCrash):
+            at(rig, RESET + 60)
+        assert rig.plan_record(number).attempts == 1  # write-ahead: one of the two ordinary attempts is used
+    rig.coord = rig.make(config=rig.config)  # the restarted Worker
+    outside(rig, number, body=NEW_BODY)
+    at(rig, RESET + 120)
+    record = rig.plan_record(number)
+    assert record.status == "attention" and "changed while the plan request waited" in record.attention["reason"]
+    assert len(rig.planner.requests) == 2 and not rig.plan_comments(number)
+
+
+def test_a_cancelled_resume_without_changes_publishes_exactly_one_plan(lrig: PlanRig) -> None:
+    number = lrig.issue()
+    event = lrig.request_plan(number)
+    at(lrig, T0)
+    lrig.planner.results = [CANCELLED, CANCELLED, SINGLE]
+    at(lrig, RESET + 60)
+    lrig.coord = lrig.make(config=lrig.config)  # a restart in between changes nothing
+    at(lrig, RESET + 120)
+    assert at(lrig, RESET + 180).plans
+    record = lrig.plan_record(number)
+    assert (record.status, record.attention, record.versions[0]["request"]["id"]) == ("published", None, event["id"])
+    for later in (RESET + 240, RESET + 3600):
+        at(lrig, later)
+    assert len(lrig.plan_comments(number)) == 1 and len(lrig.planner.requests) == 4
+
+
+def test_repeated_limits_after_a_cancelled_resume_keep_the_original_budget(repo: Path, state_dir: Path) -> None:
+    rig = rig_for(repo, state_dir, limited(None), config=recovery(subscription_max_rechecks=2))
+    number = rig.issue()
+    rig.request_plan(number)
+    at(rig, T0)
+    rig.planner.results = [CANCELLED, limited(None)]
+    at(rig, T0 + 900)  # resumed, cancelled: the expired cooldown is NOT renewed — the next poll runs the planner
+    assert cooldown(rig.store, T0 + 960) is None
+    at(rig, T0 + 960)
+    wait = wait_of(rig, number)
+    assert (wait["notices"], wait["since_epoch"], wait["resumed_at"]) == (2, T0, None)  # the budget goes on
+    at(rig, wait["until_epoch"])  # the third notice exceeds `subscription_max_rechecks: 2`
+    record = rig.plan_record(number)
+    assert record.status == "attention" and "still exhausted after 2 recheck(s)" in record.attention["reason"]
+    assert len(rig.planner.requests) == 4
+
+
+def test_a_new_label_event_after_an_interrupted_resume_plans_the_new_text(lrig: PlanRig) -> None:
+    number = lrig.issue()
+    _interrupted_resume(lrig, number, CANCELLED)
+    old = lrig.plan_record(number).request["id"]
+    outside(lrig, number, body=NEW_BODY)
+    new = lrig.request_plan(number)  # the operator asks again for the CURRENT text: a new request and binding
+    assert at(lrig, RESET + 120).plans
+    record = lrig.plan_record(number)
+    remote = lrig.remote(number)
+    assert record.request["id"] == new["id"] != old and record.versions[0]["request"]["id"] == new["id"]
+    assert record.versions[0]["spec_sha256"] == pd.spec_sha256(remote.title, remote.body)
+    assert record.status == "published" and len(lrig.plan_comments(number)) == 1
+
+
 def test_invalid_plans_after_the_resume_use_the_ordinary_attempts(repo: Path, state_dir: Path) -> None:
     rig = rig_for(repo, state_dir, limited(), INVALID, INVALID)
     number = rig.issue()

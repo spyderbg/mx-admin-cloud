@@ -22,11 +22,13 @@ Timing and bounds: subscription_limit.next_wait (the AI review's rule: a reliabl
 after the first notice → operator attention, recorded in the SAME write as the wait (the request answered, so no
 further planner request), then one notice and the label cleanup (both recoverable and idempotent).
 
-Before the request resumes, the ordinary request checks run again (open and eligible Issue, the label still present
-and its newest event the same request, the actor still authorized, no approved intake yet), and `resume_problem`
-compares the recorded binding: the Issue's identity, its spec digest, the planning provider and model. A changed
-binding needs an operator; a replaced label event is a new request, handled by the ordinary rules once the
-cooldown is over. Records stay readable by older code: the wait is a key inside the existing `request` mapping.
+Before the request resumes — and before every later planner run of that same unfinished request, e.g. after a
+resumed run was cancelled or the planner was unavailable (`request_binding`) — the ordinary request checks run again
+(open and eligible Issue, the label still present and its newest event the same request, the actor still authorized,
+no approved intake yet), and `resume_problem` compares the recorded binding: the Issue's identity, its spec digest,
+the planning provider and model. A changed binding needs an operator; a replaced label event is a new request,
+handled by the ordinary rules once the cooldown is over. Records stay readable by older code: the wait is a key
+inside the existing `request` mapping.
 
 The cooldown and a PENDING request are two different things. The cooldown belongs to the subscription: every recorded
 wait whose `until` lies ahead holds it — also one whose request was withdrawn (label removed, Issue closed or no
@@ -83,6 +85,17 @@ def request_wait(request: Mapping[str, Any] | None, event_id: Any = None) -> dic
     if not isinstance(wait, dict) or wait.get("resumed_at") or _until(wait) is None:
         return None
     return wait
+
+
+def request_binding(request: Mapping[str, Any] | None, event_id: Any) -> dict[str, Any] | None:
+    """The recorded subscription binding of the request of label event *event_id* — its `subscription_wait`, resumed
+    OR NOT (None: the request never waited). It lasts as long as the request itself: a resumed planner run that was
+    cancelled, unavailable or interrupted leaves the same unfinished request, which `resume_problem` still checks;
+    only a new label event replaces it. Whether the request still WAITS is `request_wait`."""
+    if not isinstance(request, Mapping) or request.get("id") != event_id:
+        return None
+    wait = request.get("subscription_wait")
+    return wait if isinstance(wait, dict) and _until(wait) is not None else None
 
 
 def pending_wait(raw: Mapping[str, Any]) -> dict[str, Any] | None:

@@ -101,6 +101,7 @@ from .planning_subscription import (
     pending_wait,
     plan_wait,
     recovery_enabled,
+    request_binding,
     request_wait,
     resume_problem,
     wait_text,
@@ -306,8 +307,9 @@ class IssuePlanning:  # pylint: disable=too-many-instance-attributes
     def _held(self, issue: RemoteIssue, record: PlanRecord | None, event: dict[str, Any], report: Any,
               apply: bool) -> bool:
         """Issue #96: True when no planner may run for this request now — its recorded binding no longer holds
-        (operator attention), or the subscription's cooldown lasts (nothing is logged while it is unchanged)."""
-        wait = request_wait(record.request if record else None, event["id"])
+        (operator attention; checked for as long as the request is unfinished, also after a resumed run was cancelled
+        or unavailable), or the subscription's cooldown lasts (nothing is logged while it is unchanged)."""
+        wait = request_binding(record.request if record else None, event["id"])
         if record is not None and wait is not None:
             problem = resume_problem(record, issue, self.config, wait, spec_sha256(issue.title, issue.body))
             if problem:
