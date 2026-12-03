@@ -22,6 +22,9 @@ before approved features are planned and activated by the existing intake lifecy
      invocations per request, also across crashes), deterministic validation (planning.py), the plan
      recorded as the next version, then published as one comment (operation marker: found again,
      never duplicated, after a crash). A refused or unassignable plan → operator attention.
+     Issue #96 (`subscription_recovery`, planning_subscription.py): a planner run that reports an exhausted
+     Claude Code subscription gives its attempt back and the SAME request waits for the reset; no planner runs
+     for any Issue before then; it resumes by itself once the request checks above hold again.
 
 Approval evidence (the receipt) is never trusted as such. The coordinator accepts an approval only if
 ALL of these hold, re-read from GitHub and its own state at validation time:
@@ -90,6 +93,19 @@ from .plan_digest import (
 )
 from .planner import Planner, PlannerRequest, conventions, planner_prompt
 from .planning import PlanRecord, canonical_plan, load_plan, plan_problems, proposal_schema, render_plan
+from .planning_subscription import (
+    ATTENTION_KIND,
+    cooldown,
+    limit_of,
+    local_time,
+    pending_wait,
+    plan_wait,
+    recovery_enabled,
+    request_binding,
+    request_wait,
+    resume_problem,
+    wait_text,
+)
 
 MAX_COMMENT = 65000
 ACTOR = "github-planning"
@@ -176,7 +192,10 @@ class IssuePlanning:  # pylint: disable=too-many-instance-attributes
     def plan_requests(self, report: Any, apply: bool) -> None:
         """Step 3: plan requests, at most one planner run (last in a poll: it may take minutes)."""
         planned = False
-        for issue in self.labeled():
+        issues = self.labeled()
+        if apply:  # Issue #96: a pending request whose label is gone (or whose Issue closed) no longer waits
+            self._withdrawn({issue.number for issue in issues if LABEL_PLAN in issue.labels})
+        for issue in issues:
             if LABEL_PLAN in issue.labels:
                 planned = self._request(issue, report, apply, may_plan=not planned) or planned
 
@@ -237,10 +256,11 @@ class IssuePlanning:  # pylint: disable=too-many-instance-attributes
             report.waiting.append(f"#{issue.number}: `{LABEL_PLAN}` has no label event yet (GitHub lag?)")
             return False
         record = load_plan(self.store, feature_id)
+        self._superseded(record, event, apply)  # Issue #96: before the newer request is answered in any way
         entry = {"issue": issue.number, "comment": event["id"], "author": event["actor"]}
         if record is not None and event["id"] in record.handled_requests:
-            if apply:  # answered; only the label cleanup was interrupted
-                self._labels(issue, add=[LABEL_READY] if record.status == "published" else [], remove=[LABEL_PLAN])
+            if apply:
+                self._handled(issue, record, event)
             return False
         refusal = self._authorize(event["actor"])
         if refusal is None and load_intake(self.store, feature_id) is not None:
@@ -265,16 +285,88 @@ class IssuePlanning:  # pylint: disable=too-many-instance-attributes
         if not may_plan:
             report.waiting.append(f"#{issue.number}: plan request queued (one planner run per poll)")
             return False
+        return self._answer(issue, record, event, report, apply)
+
+    def _answer(self, issue: RemoteIssue, record: PlanRecord | None, event: dict[str, Any], report: Any,  # pylint: disable=too-many-arguments
+                apply: bool) -> bool:
+        """Publish an interrupted plan, or plan the request (True: a planner run happened)."""
+        latest = record.latest if record else None
+        unpublished = latest is not None and latest["request"]["id"] == event["id"] and not latest.get("comment_id")
+        if not unpublished and self._held(issue, record, event, report, apply):  # Issue #96: before any planner run
+            return False
         if not apply:
             report.writes.append(f"plan #{issue.number} (label event {event['id']} by {event['actor']}) and publish "
                                  "the plan on the Issue")
             return False
-        latest = record.latest if record else None
-        if latest is not None and latest["request"]["id"] == event["id"] and not latest.get("comment_id"):
+        if unpublished:
             self._publish(issue, report)  # planned before an interruption: publish it now
             return False
         self._plan(issue, event, report)
         return True
+
+    def _held(self, issue: RemoteIssue, record: PlanRecord | None, event: dict[str, Any], report: Any,
+              apply: bool) -> bool:
+        """Issue #96: True when no planner may run for this request now — its recorded binding no longer holds
+        (operator attention; checked for as long as the request is unfinished, also after a resumed run was cancelled
+        or unavailable), or the subscription's cooldown lasts (nothing is logged while it is unchanged)."""
+        wait = request_binding(record.request if record else None, event["id"])
+        if record is not None and wait is not None:
+            problem = resume_problem(record, issue, self.config, wait, spec_sha256(issue.title, issue.body))
+            if problem:
+                report.rejected.append({"issue": issue.number, "comment": event["id"], "author": event["actor"],
+                                        "reason": f"plan request: {problem}"})
+                if apply:
+                    self._attention(issue, event, problem)
+                return True
+            if wait.get("ended") and apply:  # the same label event again (e.g. the Issue was reopened): pending
+                self._mark_wait(record.id, "")
+        cool = cooldown(self.store, self.clock())
+        if cool is None:
+            return False
+        if not apply:
+            report.waiting.append(f"#{issue.number}: no planner request before {cool['until']} "
+                                  f"({local_time(cool['until_epoch'])}): the Claude Code subscription is exhausted "
+                                  f"(#{cool['issue']}: {cool['message']})")
+        return True
+
+    def _withdrawn(self, requested: set[int]) -> None:
+        """Issue #96: a pending request whose Issue no longer carries `worker:plan` among the open, eligible Issues is
+        no longer reported as pending (its wait is marked `ended`); the cooldown it recorded stays."""
+        for raw in self.store.list_records("plan"):
+            if raw.get("issue_number") not in requested and pending_wait(raw) is not None:
+                self._mark_wait(str(raw.get("id")), "the `worker:plan` label is gone, or the Issue was closed or is "
+                                                    "no longer eligible")
+
+    def _superseded(self, record: PlanRecord | None, event: dict[str, Any], apply: bool) -> None:
+        """Issue #96: a newer label event supersedes the pending request (its wait is marked `ended`; the cooldown it
+        recorded stays, and the newer request is answered by the ordinary rules once that is over)."""
+        if apply and record is not None and (record.request or {}).get("id") != event["id"] \
+                and pending_wait(record.to_dict()) is not None:
+            self._mark_wait(record.id, f"superseded by the newer label event {event['id']}")
+
+    def _mark_wait(self, feature_id: str, ended: str) -> None:
+        """Mark the unresumed wait of the record's request `ended` (*ended*: why), or clear the mark ('')."""
+        with self.store.transaction():
+            record = load_plan(self.store, feature_id)
+            wait = request_wait(record.request) if record is not None else None
+            if record is None or record.request is None or wait is None or bool(wait.get("ended")) == bool(ended):
+                return
+            marked = {key: value for key, value in wait.items() if key not in ("ended", "ended_at")}
+            if ended:
+                marked.update(ended=ended, ended_at=utc_now())
+            record.request = {**record.request, "subscription_wait": marked}
+            record.updated_at = utc_now()
+            self.store.save_record("plan", record)
+            self.store.append_event("plan-subscription-withdrawn" if ended else "plan-subscription-pending",
+                                    issue=record.issue_number, label_event=record.request.get("id"), reason=ended)
+
+    def _handled(self, issue: RemoteIssue, record: PlanRecord, event: dict[str, Any]) -> None:
+        """An answered request whose follow-up was interrupted: an attention's notice and labels (Issue #96: also
+        after a crash right after the record was written), else only the label cleanup."""
+        if record.status == "attention" and (record.attention or {}).get("request") == event["id"]:
+            self._attention_finish(issue, event, record.attention or {})
+        else:
+            self._labels(issue, add=[LABEL_READY] if record.status == "published" else [], remove=[LABEL_PLAN])
 
     def _answered(self, issue: RemoteIssue, event: dict[str, Any], op: str, text: str) -> None:
         self._update(issue, lambda r: r.handled_requests.append(event["id"]),
@@ -285,29 +377,40 @@ class IssuePlanning:  # pylint: disable=too-many-instance-attributes
 
     def _attention(self, issue: RemoteIssue, event: dict[str, Any], reason: str) -> None:
         """The request needs an operator: recorded, one notice, the request label removed."""
-        reason = sanitize(reason, 900)
+        record = self._update(issue, lambda r: _mark_attention(r, event, reason),
+                              event=("plan-attention", {"issue": issue.number, "label_event": event["id"],
+                                                        "reason": sanitize(reason, 900)}))
+        self.poller._fault(f"crash-after-plan-attention-recorded:{issue.number}")  # pylint: disable=protected-access
+        self._attention_finish(issue, event, record.attention or {})
 
-        def mark(r: PlanRecord) -> None:
-            r.status, r.attention = "attention", {"reason": reason, "at": utc_now(), "request": event["id"]}
-            r.handled_requests.append(event["id"])
-            r.attempts, r.feedback = 0, []
-        self._update(issue, mark, event=("plan-attention", {"issue": issue.number, "label_event": event["id"],
-                                                            "reason": reason}))
+    def _attention_finish(self, issue: RemoteIssue, event: dict[str, Any], attention: dict[str, Any]) -> None:
+        """The notice and the label cleanup of a recorded attention — idempotent, so the handled-request path
+        completes them after a crash (the request is answered: no planner runs for it again)."""
+        reason = attention.get("reason", "")
+        retry = ("Once the Claude Code subscription is available again," if attention.get("kind") == ATTENTION_KIND
+                 else "Adjust the Issue (or the role configuration), then")
         self._notice(issue, f"plan-attention-e{event['id']}", (
-            f"**Plan needs an operator**: {reason}\n\nNo plan was published and nothing runs. Adjust the Issue (or the "
-            f"role configuration), then remove and re-add `{LABEL_PLAN}` to plan again."))
+            f"**Plan needs an operator**: {reason}\n\nNo plan was published and nothing runs. {retry} remove and "
+            f"re-add `{LABEL_PLAN}` to plan again."))
+        self.poller._fault(f"crash-after-plan-attention-notice:{issue.number}")  # pylint: disable=protected-access
         self._labels(issue, remove=[LABEL_PLAN, LABEL_READY, LABEL_APPROVE])
 
     def _plan(self, issue: RemoteIssue, event: dict[str, Any], report: Any) -> None:  # pylint: disable=too-many-locals
         """Run the planner (bounded attempts, write-ahead), validate, record the next version, publish."""
         feature_id = feature_id_for(issue.number)
 
+        before = load_plan(self.store, feature_id)
+        resumed = request_wait(before.request if before else None, event["id"]) is not None
+
         def start(r: PlanRecord) -> None:
             if r.request is None or r.request.get("id") != event["id"]:
                 r.request, r.attempts, r.feedback = dict(event), 0, []
+            wait = request_wait(r.request, event["id"])
+            if wait is not None:  # Issue #96: the waiting request resumes (its wait stays as history)
+                wait["resumed_at"] = utc_now()
             r.status = "planning"  # an earlier version can no longer be approved from here on
         record = self._update(issue, start, event=("plan-requested", {"issue": issue.number, "label_event": event["id"],
-                                                                      "actor": event["actor"]}))
+                                                                      "actor": event["actor"], "resumed": resumed}))
         if record.attempts >= self.cfg.max_attempts:
             self._attention(issue, event, f"the planner did not produce a valid plan in {record.attempts} attempts: "
                                           + "; ".join(record.feedback or ["interrupted"]))
@@ -332,6 +435,10 @@ class IssuePlanning:  # pylint: disable=too-many-instance-attributes
                              event=("plan-deferred", {"issue": issue.number, "status": result.status,
                                                       "error": sanitize(result.error, 300)}))
                 report.deferred.append(f"#{issue.number}: planning {result.status}: {sanitize(result.error, 300)}")
+                return
+            limit = limit_of(result)  # Issue #96: Claude Code reported an exhausted subscription (its own fields)
+            if limit is not None and recovery_enabled(self.config):
+                self._subscription(issue, event, limit, spec, report)
                 return
             if result.status != "ok":
                 problems = [f"the planner run {result.status}: {sanitize(result.error, 300)}"]
@@ -366,6 +473,38 @@ class IssuePlanning:  # pylint: disable=too-many-instance-attributes
                                                                "tasks": [t["id"] for t in plan["tasks"]]}))
         self.poller._fault(f"crash-after-plan-recorded:{issue.number}")  # pylint: disable=protected-access
         self._publish(issue, report)
+
+    def _subscription(self, issue: RemoteIssue, event: dict[str, Any], limit: Any, spec: str,  # pylint: disable=too-many-arguments
+                      report: Any) -> None:
+        """Issue #96: the attempt is given back and the SAME request waits (planning_subscription.py). ONE write of
+        the plan record holds the given-back attempt, the wait and — beyond the bounds — the answered request in
+        operator attention; the notice and the label cleanup follow (recoverable: `_attention_finish`)."""
+        record = load_plan(self.store, feature_id_for(issue.number))
+        wait, problem = plan_wait(record.request if record else None, limit, self.clock(), self.config, spec)
+        reason = (f"the Claude Code subscription is exhausted and the plan request stopped waiting: {problem}; last "
+                  f"notice: {wait['message']}")
+        with self.store.transaction():
+            record = self._record(issue)
+            record.request = {**(record.request or dict(event)), "subscription_wait": wait}
+            record.attempts = max(record.attempts - 1, 0)
+            if problem:
+                _mark_attention(record, event, reason, kind=ATTENTION_KIND)
+            record.updated_at = utc_now()
+            self.store.save_record("plan", record)
+            self.poller._fault(f"crash-after-plan-subscription-recorded:{issue.number}")  # pylint: disable=protected-access
+            self.store.append_event("plan-subscription-wait", issue=issue.number, label_event=event["id"],
+                                    until=wait["until"], reliable=wait["reliable"], reset_source=wait["reset_source"],
+                                    notices=wait["notices"], message=wait["message"][:200], stopped=bool(problem))
+            if problem:
+                self.store.append_event("plan-attention", issue=issue.number, label_event=event["id"],
+                                        reason=sanitize(reason, 900))
+        if problem:
+            report.rejected.append({"issue": issue.number, "comment": event["id"], "author": event["actor"],
+                                    "reason": "plan needs an operator: the subscription stayed exhausted"})
+            self._attention_finish(issue, event, record.attention or {})
+            return
+        report.waiting.append(f"#{issue.number}: the plan request (label event {event['id']}) {wait_text(wait)}; no "
+                              "attempt was used — the same request resumes then")
 
     def _default_planner(self) -> Planner:
         from .planner import ClaudeCodePlanner  # pylint: disable=import-outside-toplevel
@@ -658,6 +797,15 @@ class IssuePlanning:  # pylint: disable=too-many-instance-attributes
         if self.coord.git.branch_exists(branch):
             return f"branch {branch!r} already exists"
         return ""
+
+
+def _mark_attention(r: PlanRecord, event: dict[str, Any], reason: str, *, kind: str = "") -> None:
+    """The request needs an operator (in the caller's write): answered, so no planner runs for it again."""
+    r.status, r.attention = "attention", {"reason": sanitize(reason, 900), "at": utc_now(), "request": event["id"],
+                                          **({"kind": kind} if kind else {})}
+    if event["id"] not in r.handled_requests:
+        r.handled_requests.append(event["id"])
+    r.attempts, r.feedback = 0, []
 
 
 def ensure_worker_labels(client: Any, *, apply: bool) -> list[str]:

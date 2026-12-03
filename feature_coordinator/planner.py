@@ -25,12 +25,17 @@ The Issue title and body are untrusted text: the prompt marks them as data. A pr
 at most yield a bad PROPOSAL, which validation or the reviewing person refuses.
 
 No GitHub-hosted Action ever runs a model: planning happens only on the Desktop Worker.
+
+Issue #96: a FAILED run whose Claude Code output reports an exhausted subscription carries
+`details["subscription_limit"]` (subscription_limit.claude_stream_limit: only the CLI's own event fields, never
+model text or the Issue), recognized after every session check above; intake_plan.py decides what it means.
 """
 
 from __future__ import annotations
 
 import json
 import secrets
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
@@ -41,6 +46,7 @@ from .launchers import FORBIDDEN_ARGS, RunnerProbe, probe_runner
 from .native_backend import SubscriptionCheck, check_subscription, claude_session_problems, native_environment
 from .planning import MAX_CRITERION, available_roles
 from .providers import CliRunnerProfile, ProviderKind
+from .subscription_limit import claude_stream_limit
 from .supervisor import supervise
 
 MAX_RAW = 200_000  # bytes of planner output kept for parsing
@@ -204,16 +210,24 @@ def _json_object(text: str) -> Any:
     return None
 
 
-def parse_stream(stdout_path: Path) -> tuple[Any, dict[str, Any], str]:
-    """(proposal, result details, error) from Claude Code's stream-json output."""
-    result: dict[str, Any] | None = None
-    raw = stdout_path.read_bytes()[:MAX_RAW].decode("utf-8", errors="replace")
-    for line in raw.splitlines():
+def stream_events(stdout_path: Path) -> list[dict[str, Any]]:
+    """The JSON objects of Claude Code's stream-json output (bounded)."""
+    events = []
+    for line in stdout_path.read_bytes()[:MAX_RAW].decode("utf-8", errors="replace").splitlines():
         try:
             event = json.loads(line)
         except ValueError:
             continue
-        if isinstance(event, dict) and event.get("type") == "result":
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def parse_stream(stdout_path: Path) -> tuple[Any, dict[str, Any], str]:
+    """(proposal, result details, error) from Claude Code's stream-json output."""
+    result: dict[str, Any] | None = None
+    for event in stream_events(stdout_path):
+        if event.get("type") == "result":
             result = event
     if result is None:
         return None, {}, "no result event in the Claude Code output"
@@ -232,11 +246,13 @@ class ClaudeCodePlanner:  # pylint: disable=too-few-public-methods
 
     def __init__(self, config: ProjectConfig, *, probe: Callable[[CliRunnerProfile], RunnerProbe] = probe_runner,
                  auth_check: Callable[..., SubscriptionCheck] = check_subscription,
-                 run: Callable[..., Any] = supervise, environ: Mapping[str, str] | None = None) -> None:
+                 run: Callable[..., Any] = supervise, environ: Mapping[str, str] | None = None,
+                 clock: Callable[[], float] = time.time) -> None:
         self.config = config
         self.cfg = config.github.planning
         self.profile = config.providers[self.cfg.provider]
         self._probe, self._auth_check, self._run, self._environ = probe, auth_check, run, environ
+        self._clock = clock
 
     def plan(self, request: PlannerRequest) -> PlannerResult:  # pylint: disable=too-many-return-statements
         """One bounded, subscription-only planning request (see the module docstring)."""
@@ -278,5 +294,8 @@ class ClaudeCodePlanner:  # pylint: disable=too-few-public-methods
         proposal, result, error = parse_stream(stdout)
         details.update(result)
         if error or not sup.ok:
+            limit = claude_stream_limit(stream_events(stdout), observed_at=self._clock())  # Issue #96
+            if limit is not None:
+                details["subscription_limit"] = limit.to_dict()
             return PlannerResult("failed", error=error or f"Claude Code exited with {sup.exit_code}", details=details)
         return PlannerResult("ok", proposal=proposal, details=details)

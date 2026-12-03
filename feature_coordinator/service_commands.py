@@ -112,6 +112,7 @@ def cmd_worker_status(args: argparse.Namespace, config: ProjectConfig) -> int:
     for review in report["reviews"]:
         _print(f"  {_review_line(review)}")
     _print_cooldown(store, "  ")
+    _print_plans(store, report.get("plans", []), "  ")
     if config.github.integration.worker.enabled:   # W4.7 M6: the open integration jobs as the Worker sees them
         from .integration_worker import schedule_view, status_line  # pylint: disable=import-outside-toplevel
         for row in schedule_view(store, config, time.time()):
@@ -149,6 +150,20 @@ def _print_cooldown(store: StateStore, indent: str = "") -> bool:
     return bool(flag)
 
 
+def _print_plans(store: StateStore | None, rows: list[dict[str, Any]], indent: str = "",
+                 categories: tuple[str, ...] = ("waiting-subscription", "subscription-attention")) -> bool:
+    """Issue #96: the plan requests in *categories* and the planner's subscription cooldown (True when printed)."""
+    from .planning_subscription import cooldown, cooldown_line, status_lines  # pylint: disable=import-outside-toplevel
+    shown = [row for row in rows if row["category"] in categories]
+    for row in shown:
+        for line in status_lines(row):
+            _print(f"{indent}{line}")
+    cool = cooldown(store, time.time()) if store is not None and "waiting-subscription" in categories else None
+    if cool:  # the subscription's, not a request's: it may outlast every pending request
+        _print(f"{indent}{cooldown_line(cool)}")
+    return bool(shown or cool)
+
+
 def cmd_worker_health(args: argparse.Namespace, config: ProjectConfig) -> int:
     """Structured health (read-only). Exit 0 only when the service is alive, responsive and
     nothing needs an operator."""
@@ -159,7 +174,8 @@ def cmd_worker_health(args: argparse.Namespace, config: ProjectConfig) -> int:
     report = health_report(store, config, time.time())
     _print(json.dumps(report, indent=2, sort_keys=True, default=str) if args.json else
            f"{report['state']}: {'healthy' if report['healthy'] else 'NOT healthy'} — {report['reason']}; "
-           f"pending {report['pending']}, waiting {len(report['waiting'])}, attention {len(report['attention'])}")
+           f"pending {report['pending']}, waiting {len(report['waiting'])}, attention {len(report['attention'])}"
+           + "".join(f"; planning #{p['issue']}: {p['category']}" for p in report.get("plans", [])))
     return 0 if report["healthy"] else 1
 
 
@@ -175,7 +191,8 @@ def cmd_worker_waiting(args: argparse.Namespace, config: ProjectConfig) -> int:
     for review in reviews:
         _print(_review_line(review))
     cooling = _print_cooldown(store) if store else False
-    if not report["waiting"] and not reviews and not cooling:
+    planning = _print_plans(store, report.get("plans", []), categories=("waiting-subscription",))
+    if not report["waiting"] and not reviews and not cooling and not planning:
         _print("nothing is waiting")
     return 0
 
@@ -196,9 +213,10 @@ def cmd_worker_attention(args: argparse.Namespace, config: ProjectConfig) -> int
         _print(_review_line(review))
         _print(f"  action: `python -m feature_coordinator github review show {review['feature']}`, then `github review "
                f"retry {review['feature']} --reason … --apply`, or review and merge (or close) the PR by hand")
+    plans = _print_plans(store, report.get("plans", []), categories=("subscription-attention",))  # Issue #96
     if report.get("state") == "NEEDS_ATTENTION" and not report["attention"]:
         _print(f"worker: {report.get('reason')}")
-    if not report["attention"] and not reviews and report.get("state") != "NEEDS_ATTENTION":
+    if not report["attention"] and not reviews and not plans and report.get("state") != "NEEDS_ATTENTION":
         _print("nothing needs attention")
         return 0
     return 1

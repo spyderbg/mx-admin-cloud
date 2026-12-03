@@ -751,7 +751,7 @@ def test_a_restarted_service_keeps_waiting_and_resumes_after_the_reset(srig: Pub
     """The real WorkerService (real time for the review step): it waits, is restarted, stays paused across the reset,
     then resumes the same review by itself — no `github review retry`."""
     monkeypatch.setattr(review_worker, "reviewer_available", lambda _config: "")
-    monkeypatch.setattr(review_subscription, "RESET_MARGIN_SECONDS", 0)
+    monkeypatch.setattr("feature_coordinator.subscription_limit.RESET_MARGIN_SECONDS", 0)  # the shared schedule
     _number, _task_id, feature_id, pr = draft_open(srig)
     reset = int(time.time()) + 4
     launcher.modes = [f"limit:{reset}", "pass"]

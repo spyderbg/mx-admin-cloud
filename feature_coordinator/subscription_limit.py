@@ -33,7 +33,8 @@ passed (within an hour: a rounded display) or cannot be read is ambiguous: no re
 conservative recheck interval instead (`retry_at`).
 
 Pure functions and a value type; nothing here reads files, the clock or the network, or writes a record. The AI
-review (review.py) uses it today; the planner (Issue #96) can use the same classifier later.
+review (review.py) and the Feature Planner (Issue #96, intake_plan.py) use the same classifier and the same wait
+schedule (`next_wait`); each keeps its own lifecycle state and budget.
 """
 
 from __future__ import annotations
@@ -222,6 +223,44 @@ def parse_reset_text(text: str, observed_at: float) -> float | None:  # pylint: 
     if reset is None or not observed_at < reset <= observed_at + 8 * 86400:
         return None
     return reset
+
+
+def iso(seconds: float | None) -> str | None:
+    """ISO-8601 UTC for an epoch timestamp (as autonomy.iso)."""
+    if seconds is None:
+        return None
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def next_wait(before: Mapping[str, Any] | None, limit: SubscriptionLimit, now: float, *,  # pylint: disable=too-many-arguments
+              interval_seconds: float, max_wait_seconds: float, max_rechecks: int,
+              where: str, subject: str) -> tuple[dict[str, Any], str]:
+    """The next wait after *limit* was reported at *now* (*before*: the previous wait of the same request, if any),
+    and why the caller must stop waiting ('' : it waits). Pure; shared by the AI review and the planner.
+
+    Timing (`retry_at`): a reliable reset within *max_wait_seconds*, plus `RESET_MARGIN_SECONDS`; else
+    *interval_seconds* (at least `MIN_RECHECK_SECONDS`). Bounds: still exhausted at the last of *max_rechecks*
+    rechecks (the first notice, then *max_rechecks* more), or a next request later than *max_wait_seconds* after the
+    first notice. *where* names the configuration section in the reason (`github.review`, `github.planning`),
+    *subject* what waits ("review", "plan request")."""
+    before = before if isinstance(before, Mapping) else {}
+    since = float(before.get("since_epoch") or now)
+    notices = int(before.get("notices") or 0) + 1
+    until, reliable = retry_at(limit.reset_at, now, horizon_seconds=max_wait_seconds,
+                               interval_seconds=max(interval_seconds, MIN_RECHECK_SECONDS),
+                               margin_seconds=RESET_MARGIN_SECONDS)
+    wait = {"since": iso(since), "since_epoch": since, "until": iso(until), "until_epoch": until,
+            "reliable": reliable, "reset_at": iso(limit.reset_at), "reset_source": limit.reset_source,
+            "limit_type": limit.limit_type, "message": scrub(limit.message), "evidence": list(limit.evidence),
+            "notices": notices, "last_at": iso(now), "resumed_at": None}
+    problem = ""
+    if notices > max_rechecks:
+        problem = (f"the subscription was still exhausted after {notices - 1} recheck(s) "
+                   f"({where}.subscription_max_rechecks {max_rechecks})")
+    elif until - since > max_wait_seconds:
+        problem = (f"the next allowed request ({iso(until)}) lies beyond the {subject}'s maximum wait of "
+                   f"{max_wait_seconds}s from its first limit notice ({iso(since)})")
+    return wait, problem
 
 
 def retry_at(reset_at: float | None, now: float, *, interval_seconds: float, horizon_seconds: float,
