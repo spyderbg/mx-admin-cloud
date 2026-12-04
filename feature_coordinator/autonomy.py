@@ -22,8 +22,9 @@ Outcome categories (classify):
   transient     network errors, a CLI briefly missing, an agent timeout, a deferred commit —
                 bounded exponential backoff (initial · 2^(n-1), capped), then attention
   subscription  a usage limit was reported — WAITING; the next attempt at the reset time the CLI
-                reported in a machine-readable form, else after a conservative recheck interval;
-                bounded; never another provider, model or billing method
+                reported (Issue #100, Claude Code: `resetsAt`, else its "resets 1:50pm (Europe/Sofia)"
+                notice), else after a conservative recheck interval; bounded; never another provider,
+                model or billing method
   validation    required gates failed — attention, unless auto-fix is enabled AND the task has
                 steps: then its last step is redone (W3 --redo-from), bounded
   critical      integrity problems: recovery conflicts, a rewritten branch, foreign commits,
@@ -33,8 +34,15 @@ Outcome categories (classify):
   unknown       anything not recognized — fails closed exactly like critical
 
 The text patterns that recognize usage limits and network errors are heuristics over the CLIs'
-own output; they are tested with fake agents only (a real exhausted subscription was never
-observed). Unrecognized text is `unknown`, never assumed transient.
+own output; they are tested with fake agents only. Unrecognized text is `unknown`, never assumed transient.
+
+Issue #100: a launch whose runner reports its Claude Code CLI's own verdict (`reports_limits`, recorded in the
+service's launch marker as `structured`) is judged by the shared classifier instead
+(subscription_limit.claude_stream_limit, the real 5-hour-limit envelope): the limit the CLI's stream-json
+envelope reported for the failing run of THIS launch, by the runner the service started (`launch_evidence`).
+The usage-limit text patterns are never applied to such a launch, whether its evidence is there, missing or
+malformed (they would read model output, prompts or code). Codex, the OpenAI-compatible runner and the
+in-process runners record no such evidence: they keep them.
 """
 
 from __future__ import annotations
@@ -55,7 +63,7 @@ from .github_api import redact_secrets, sanitize
 from .locks import ProcessIdentity
 from .model import Task, TaskState, utc_now, validate_dag
 from .store import StateStore
-from .subscription_limit import retry_at
+from .subscription_limit import LIMIT_DETAIL, TASK_EVIDENCE_EVENT, SubscriptionLimit, retry_at
 
 SCHEDULING_SCHEMA = 1
 SERVICE_SCHEMA = 1
@@ -76,7 +84,9 @@ NEEDS_ATTENTION, STOPPING, OFFLINE, UNRESPONSIVE = "NEEDS_ATTENTION", "STOPPING"
 
 _USAGE_LIMIT = re.compile(r"usage[ _]limit|limit reached|hit your (?:usage )?limit|quota (?:exceeded|exhausted)"
                           r"|out of (?:credits|usage)", re.IGNORECASE)
-_RESET_EPOCH = re.compile(r"limit reached\|(\d{10})\b", re.IGNORECASE)  # Claude Code's machine-readable form
+_RESET_EPOCH = re.compile(r"limit reached\|(\d{10})\b", re.IGNORECASE)  # legacy text form (no structured evidence)
+STRUCTURED_PROVIDER = "claude-code"  # Issue #100: the provider whose CLI reports a limit in its own envelope
+_CLI_FAILURE = re.compile(r"runner failed(?: at step '([^']*)')?: runner exit \S+: ")  # the CLI's own failure, its step
 _TRANSIENT = re.compile(r"ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|network (?:error|is "
                         r"unreachable)|connection (?:reset|refused|timed out|error)|socket hang up|fetch failed"
                         r"|getaddrinfo|temporar(?:y|ily) unavailable|service unavailable|overloaded"
@@ -325,10 +335,53 @@ def _usage_limit(texts: Sequence[str]) -> tuple[bool, float | None]:
     return True, float(reset.group(1)) if reset else None
 
 
+def reports_limits(runner: Any) -> bool:
+    """Issue #100: whether *runner* reports its CLI's own verdict on the subscription (the Claude Code runners)."""
+    return getattr(runner, "reports_limits", False) is True
+
+
+def launch_evidence(events: Sequence[Mapping[str, Any]], reason: str = "",
+                    launch: Any = None) -> tuple[bool, SubscriptionLimit | None]:
+    """Issue #100: (structured, limit) for one launch. *events*: the task's events of the launch, with the service's
+    `worker-agent-started` marker; *reason*: the task's failure; *launch*: its number (None: the last marker).
+    Structured — the usage-limit text patterns are never applied — when the service's marker says the launch's
+    runner reports its CLI's verdict, or ANY `subscription-evidence` is there (missing, malformed or unbound evidence
+    never falls back to text). A limit only from exactly one evidence event after THIS launch's marker (before any later
+    marker), which says its runner reports limits: for its task, from the runner it started (`agent`), on Claude
+    Code, for a failed run of the step the task's failure names, failed by the CLI itself (`runner exit N:`)."""
+    marked = [i for i, e in enumerate(events) if e.get("kind") == "worker-agent-started"]
+    structured = any(e.get("kind") == TASK_EVIDENCE_EVENT or (e.get("kind") == "worker-agent-started"
+                                                            and e.get("structured") is True) for e in events)
+    own = [i for i in marked if launch is None or events[i].get("launch") == launch]
+    failure = _CLI_FAILURE.match(reason)
+    if not own or failure is None or events[own[-1]].get("structured") is not True:
+        return structured, None
+    marker, end = events[own[-1]], next((i for i in marked if i > own[-1]), len(events))
+    found = [e for e in events[own[-1] + 1:end] if e.get("kind") == TASK_EVIDENCE_EVENT]
+    if len(found) != 1:  # none, or more than one run's verdict: never guessed
+        return structured, None
+    if (found[0].get("provider"), found[0].get("runner"), found[0].get("task"), found[0].get("status"),
+            found[0].get("step") or "") != (STRUCTURED_PROVIDER, marker.get("agent"), marker.get("task"), "failed",
+                                            failure.group(1) or ""):
+        return True, None
+    return True, SubscriptionLimit.from_dict(found[0].get(LIMIT_DETAIL))
+
+
+def limit_outcome(limit: SubscriptionLimit) -> Outcome:
+    """Issue #100: the existing subscription outcome for a limit Claude Code reported (its reset time only when the
+    classifier found it reliable; apply_outcome's timing and budget are unchanged)."""
+    kind = f" ({limit.limit_type})" if limit.limit_type else ""
+    reset = f"; reset {iso(limit.reset_at)} ({limit.reset_source})" if limit.reset_at is not None else "; no reset time"
+    return Outcome(SUBSCRIPTION, f"Claude Code reported a subscription usage limit{kind}: {limit.message}{reset}",
+                   retry_at=limit.reset_at, evidence={LIMIT_DETAIL: limit.to_dict()})
+
+
 def classify(before: Task, after: Task, events: Sequence[Mapping[str, Any]], *,  # pylint: disable=too-many-return-statements,too-many-branches
-             exit_code: int | None, log_text: str = "", run_texts: Sequence[str] = ()) -> Outcome:
+             exit_code: int | None, log_text: str = "", run_texts: Sequence[str] = (), launch: Any = None) -> Outcome:
     """Classify one launch of *before* (the task as it was) from the task's new state, the
-    coordinator's events of this launch, the launch's exit code and log, and the agent output."""
+    coordinator's events of this launch, the launch's exit code and log, and the agent output. Issue #100: a
+    usage limit never outranks a critical outcome, a gate or a timeout; for a structured launch (*launch*: its
+    number, binding its evidence) only the evidence decides."""
     del before
     kinds = {e.get("kind"): e for e in events}
     last_reason = after.history[-1].reason if after.history else ""
@@ -348,11 +401,14 @@ def classify(before: Task, after: Task, events: Sequence[Mapping[str, Any]], *, 
             return Outcome(VALIDATION, last_reason)
         if _CRITICAL.search(last_reason):
             return Outcome(CRITICAL, last_reason)
-        limited, reset = _usage_limit(texts)
-        if limited:
-            return Outcome(SUBSCRIPTION, "the subscription reported a usage limit", retry_at=reset)
         if "timed out" in last_reason:
             return Outcome(TRANSIENT, f"agent timeout: {last_reason}")
+        structured, limit = launch_evidence(events, last_reason, launch)
+        if limit is not None:  # the task failed for the CLI's own failure, which reported the limit
+            return limit_outcome(limit)
+        limited, reset = (False, None) if structured else _usage_limit(texts)  # legacy runners only
+        if limited:
+            return Outcome(SUBSCRIPTION, "the subscription reported a usage limit", retry_at=reset)
         if _TRANSIENT.search("\n".join(texts)):
             return Outcome(TRANSIENT, last_reason)
         return Outcome(UNKNOWN, last_reason or "failed without a recognized reason")
@@ -361,7 +417,8 @@ def classify(before: Task, after: Task, events: Sequence[Mapping[str, Any]], *, 
         return Outcome(CANCELLED, str(kinds["run-cancelled"].get("error") or "stopped"))
     if "runner-unavailable" in kinds:
         error = str(kinds["runner-unavailable"].get("error") or "")
-        limited, reset = _usage_limit([error, *run_texts])
+        structured, _limit = launch_evidence(events, launch=launch)  # Issue #100: a CLI that did not run: no limit
+        limited, reset = (False, None) if structured else _usage_limit([error, *run_texts])
         if "subscription authentication" in error or _CRITICAL.search(error):
             return Outcome(CRITICAL, error)
         if "disabled by configuration" in error:

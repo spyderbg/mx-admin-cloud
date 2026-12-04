@@ -36,6 +36,11 @@ multi-line "Create the file PATH with exactly the content below" instruction wit
 taken from the CURRENT STEP section only (the real-agent smoke test's prompt, unchanged).
 Native hardening: the init event also echoes `--tools` and `--permission-mode` (no MCP server),
 unless the control file says "report_tools" / "report_mcp".
+Issue #100: the action "limit" prints what Claude Code 2.1.3xx printed when the subscription was exhausted (PR #97's
+recorded envelope: a rejected rate-limit event, a synthetic API-error message, an error result; "epoch": resetsAt or
+none, "text": the notice, "api_error": false for an older CLI) and exits 1; "exit" takes "is_error" (default: a
+non-zero code) to model text the model wrote in a non-error result. The control key "sequence" (a list of action
+lists, one per invocation, counted in `<name>.count` next to the executable) scripts consecutive runs.
 """
 
 # pylint: disable=missing-function-docstring
@@ -275,7 +280,10 @@ def run_actions(actions):  # pylint: disable=too-many-branches,too-many-statemen
             with open(act["path"], "a", encoding="utf-8") as handle:
                 handle.write(f"{act.get('label', 'previous')} {'ALIVE' if alive else 'gone'}\n")
         elif kind == "exit":  # "message": the CLI's own error text (e.g. a network or usage-limit error)
-            emit(report, error=act.get("code", 1) != 0, message=act.get("message"))
+            emit(report, error=act.get("is_error", act.get("code", 1) != 0), message=act.get("message"))
+            sys.exit(act.get("code", 1))
+        elif kind == "limit":  # Issue #100: the real subscription-limit envelope
+            limit_stream(act)
             sys.exit(act.get("code", 1))
         elif kind in PROBES:
             run_probe(report, act)
@@ -347,6 +355,48 @@ def emit(report, error=False, message=None):
                          else {"type": "turn.completed", "usage": {}}), flush=True)
 
 
+def limit_stream(act):
+    """Claude Code's stream when a request is refused with an API error: by default the subscription limit, as recorded
+    in PR #97 (ids replaced). "epoch" (resetsAt), "timestamp" (of the synthetic message), "text", "api_error" (code, or
+    false for an older CLI), "status"/"type" (the error's HTTP status and type), "rate_event" (false: none)."""
+    text = act.get("text", "You've hit your 5-hour limit · resets 1:50pm (Europe/Sofia)")
+    info = {"status": "rejected", "rateLimitType": "five_hour"}
+    if act.get("epoch"):
+        info["resetsAt"] = act["epoch"]
+    code = act.get("api_error", "usage_limit_reached")
+    api = {"api_error_status": act.get("status", 429), "api_error_type": act.get("type", "rate_limit_error"),
+           "api_error": code} if code else {}
+    synthetic = {"type": "assistant", "message": {"id": "m-1", "model": "<synthetic>", "role": "assistant",
+                                                  "content": [{"type": "text", "text": text}]},
+                 "session_id": "s-1", "error": "rate_limit", "is_api_error_message": True}
+    if act.get("timestamp"):
+        synthetic["timestamp"] = act["timestamp"]
+    if api:
+        synthetic.update(api, api_error_params={"rate_limit_info": info})
+    print(json.dumps(init_event()), flush=True)
+    if act.get("rate_event", True):
+        print(json.dumps({"type": "rate_limit_event", "rate_limit_info": info, "session_id": "s-1"}), flush=True)
+    print(json.dumps(synthetic), flush=True)
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": True, "num_turns": 1, "result": text,
+                      "permission_denials": [], "terminal_reason": "api_error", "total_cost_usd": 0, **api}),
+          flush=True)
+
+
+def sequenced():
+    """The control file's next scripted action list (Issue #100), or None."""
+    sequence = control().get("sequence")
+    if not sequence:
+        return None
+    counter = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), os.path.basename(sys.argv[0]) + ".count")
+    try:
+        with open(counter, encoding="utf-8") as handle:
+            done = int(handle.read() or 0)
+    except (OSError, ValueError):
+        done = 0
+    write(counter, str(done + 1))
+    return sequence[min(done, len(sequence) - 1)]
+
+
 def current_step_file(prompt):
     """(path, content) of a "Create the file PATH with exactly the content below" instruction with a
     fenced block in the prompt's CURRENT STEP section, or None (completed steps are never redone)."""
@@ -371,6 +421,7 @@ def main():
     for line in prompt.splitlines():
         if line.startswith("FAKE-ACTIONS:"):
             actions = json.loads(line[len("FAKE-ACTIONS:"):])
+    actions = sequenced() or actions
     create = re.search(r"^Create the file (\S+) containing exactly one line: (.+)$", prompt, re.MULTILINE)
     found = (create.group(1), create.group(2) + "\n") if create else current_step_file(prompt)
     if not actions and found and control().get("follow_prompt"):

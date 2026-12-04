@@ -38,7 +38,7 @@ Everything is **local**: no AWS, no new database, no new sandbox, no Git worktre
 | Automatic W3 recovery at startup (stale claims, interrupted launches, checkpoint consistency) | IMPLEMENTED, VERIFIED OFFLINE (tests C, H, Q) |
 | Error classification (transient, subscription, validation, critical; unknown fails closed) | IMPLEMENTED, VERIFIED OFFLINE (classification cases; tests D, E, F, G, M). W4.2.1: a required gate that could not run is critical, not validation (§6) |
 | Bounded, persistent retries with exponential backoff; budgets survive restarts | IMPLEMENTED, VERIFIED OFFLINE (tests D, L, Q) |
-| Subscription-aware waiting: no API-key fallback, no model or provider change | IMPLEMENTED, VERIFIED OFFLINE with simulated usage-limit errors (test E). **NOT VERIFIED WITH REAL AGENTS**: the real CLIs' usage-limit messages were not observed in W4 (§7) |
+| Subscription-aware waiting: no API-key fallback, no model or provider change | IMPLEMENTED, VERIFIED OFFLINE with simulated usage-limit errors (test E) and, since Issue #100, with Claude Code's real 5-hour-limit envelope (recorded from PR #97) through the real native runner (`test_fc_task_subscription.py`). **NOT VERIFIED WITH REAL AGENTS**: no task agent has hit a real limit, and Codex's usage-limit messages were never observed (§6, §7) |
 | Health record, `worker status/health/waiting/attention` (read-only) | IMPLEMENTED, VERIFIED OFFLINE |
 | Watchdog: agent run deadline, hung-launch stop, orphaned agents and survivors stopped only with certain identity, ambiguous state failing closed (§9.1) | IMPLEMENTED, VERIFIED OFFLINE with real hung, silent, killed and orphaned processes (W4.1, §14). **NOT VERIFIED WITH REAL AGENTS** |
 | Pause / resume / stop / stop after current | IMPLEMENTED, VERIFIED OFFLINE (tests J, K) |
@@ -203,18 +203,18 @@ If the launch process died **holding its claim**, the outcome is `interrupted`. 
 
 ## 6. Error classification
 
-`autonomy.classify` reads the task's state and reason, the launch's events, the launch log, and the agents' final messages (`runs/<task>.*/stdout.jsonl`: `result`, `error` and `turn.failed` events only). Anything unrecognized fails closed.
+`autonomy.classify` reads the task's state and reason, the launch's events, the launch log, and the agents' final messages (`runs/<task>.*/stdout.jsonl`: `result`, `error` and `turn.failed` events only). Anything unrecognized fails closed. Issue #100: for a Claude Code launch, a subscription limit is recognized only from the evidence its runner recorded for this launch (§7.1), never from that text.
 
 | Category | Examples | Policy |
 | --- | --- | --- |
 | A **transient** | ECONNRESET/ETIMEDOUT, socket hang up, overloaded, HTTP 502/503/504/529, agent timeout, CLI temporarily missing, commit/verification deferred | Retry with backoff, `transient.max_attempts` (3), then NEEDS_ATTENTION |
-| B **subscription** | "usage limit reached", "hit your usage limit", quota exhausted, out of credits | WAIT for the reported reset or a conservative recheck, `subscription.max_rechecks` (16), then NEEDS_ATTENTION. Never another provider, model or billing method |
+| B **subscription** | Claude Code (Issue #100): the limit its own stream-json envelope reported for this launch's failed run (`usage_limit_reached`, §7.1). Codex and other runners: "usage limit reached", "hit your usage limit", quota exhausted, out of credits | WAIT for the reported reset or a conservative recheck, `subscription.max_rechecks` (16), then NEEDS_ATTENTION. Never another provider, model or billing method |
 | C **validation** | "gates failed: […]" (a gate ran and failed) | NEEDS_ATTENTION by default. Optional auto-fix (off): redo the last step of a multi-step task, `validation.max_attempts` (2) |
 | D **critical** | API-key authentication, unknown auth method, model substitution, rejected changes (paths, symlinks), workspace/identity mismatch, Git conflicts, branch rewrite, foreign commits, unreadable state, launch budget exhausted, surviving agent processes; "gates could not run: […] (cause)": a required gate was blocked or errored (its sandbox or tool unavailable), so the code was never judged (W4.2.1: never treated as validation, never an AI redo) | NEEDS_ATTENTION at once, never retried |
 | **unknown** | Anything else | NEEDS_ATTENTION at once (fails closed) |
 | not a failure | verified; blocked (dependency); cancelled (operator stop); interrupted (crash or restart; the launch stays counted); external (a sequential-mode refusal or a live foreign claim) | No budget consumed; the task stays eligible (external: waits) |
 
-The patterns are deliberately narrow, and an unmatched message is `unknown`. The exact wording of real usage-limit and outage messages from Claude Code and Codex was **not observed** in W4. Real messages may therefore end up `unknown`, which means NEEDS_ATTENTION and is safe, rather than `subscription`. W5 should record them.
+The patterns are deliberately narrow, and an unmatched message is `unknown`. The exact wording of real usage-limit and outage messages from Claude Code and Codex was **not observed** in W4. Real messages may therefore end up `unknown`, which means NEEDS_ATTENTION and is safe, rather than `subscription`. W5 should record them. Claude Code's real usage-limit envelope was recorded since (PR #97, 2026-11-29). Task launches recognize it with the shared classifier since Issue #100 (§7.1); Codex's wording is still unobserved.
 
 ## 7. Retries, persistence and subscriptions
 
@@ -248,11 +248,61 @@ All of it survives restarts. A new service instance does not launch before `next
 
 **Reset.** `python -m feature_coordinator worker reset-retries TASK --apply` is the operator's explicit decision. It clears budgets, waits and attention, and moves a `FAILED` task back to `READY`. It is recorded in history and as the event `worker-retries-reset`.
 
-**Subscriptions.** The CLI may report a reset time in machine-readable form: `limit reached|<epoch>`. When that time lies within 7 days, the service waits until then. Otherwise it rechecks every `recheck_interval_seconds` (900). While waiting, the task stays `READY`, the service is `WAITING`, and nothing launches.
+**Subscriptions.** For a Claude Code launch, the reset time comes from the CLI's own envelope (§7.1). For Codex and the other runners it comes from the text form `limit reached|<epoch>`. When that time lies within 7 days, the service waits until then. Otherwise it rechecks every `recheck_interval_seconds` (900). While waiting, the task stays `READY`, the service is `WAITING`, and nothing launches.
 
 On the next attempt, the W3 checkpoints mean the task **continues with its next step**. Completed steps are not redone (test E: steps 1 and 2 are kept and only the interrupted step 2 runs again). Provider, model and authentication never change: the test asserts every launch used `claude` with the configured model.
 
 Before every launch with the native-cli backend (the default), `check_subscription` confirms a subscription login. An API-key or unknown method is CRITICAL, and the agent never starts (process-tested). The native backend's post-run check (`apiKeySource`, model) is unchanged.
+
+### 7.1 Claude Code subscription limits in task execution (Issue #100)
+
+> Status: **implemented and tested offline only** (fake CLIs, simulated clock; no model call, no subscription use). No new configuration key; the task policy, its defaults and its records are unchanged.
+
+**Why.** Claude Code reports an exhausted subscription as "You've hit your 5-hour limit · resets 1:50pm (Europe/Sofia)". The W4 pattern above does not match that text, so a task that hit it was `unknown` and needed an operator. The pattern also read text the model wrote: a model message that said "usage limit reached", in a failed run or in an earlier step of the launch, could make an unrelated failure a subscription wait.
+
+**Recognition.** The AI review and the planner already use one classifier, `subscription_limit.claude_stream_limit`; task execution now uses it too. A limit is recognized only from fields of the CLI's own event envelope:
+- the final `result` event is an error;
+- it, or a synthetic API-error message, carries `api_error: usage_limit_reached`;
+- an older CLI without `api_error` qualifies only when its notice is corroborated by a `rejected` rate-limit event or by a synthetic message with the same text.
+
+The model writes only message content, so text that imitates the notice is never a limit. An authentication error, an ordinary HTTP 429 (`rate_limit_error`), an overloaded API or any other failure is not a limit either.
+
+**Provenance.**
+1. The Claude Code runner (`native-cli`, and `bwrap`) classifies its own run only when the CLI's failure decides the run. A rejected run, a timeout, a cancellation, a failed post-run check (API key, model substitution) or a native-hardening verdict carries no limit.
+2. For every Claude Code run that did not succeed, the workflow records the event `subscription-evidence` in the same launch. It holds `runner`, `provider: claude-code`, `status`, `step` (empty for a task without steps), `run` (the run directory) and `subscription_limit` (the limit, for a failed run only, else null).
+3. Before it spawns a launch, the service records in its `worker-agent-started` marker whether the launch's runner reports its CLI's verdict (`structured: true` for the Claude Code runners only).
+4. `classify` accepts a limit only when all of these hold:
+   - the marker is this launch's own, by its number, and says `structured: true`;
+   - exactly one evidence event follows it, before any later marker;
+   - the evidence is for the marker's task, from the runner the service started (`agent`), on Claude Code, for a `failed` run;
+   - the task's recorded failure is the CLI's own (`runner failed…: runner exit N: …`) and names the same step as the evidence.
+
+   Anything else is no limit: an earlier launch's evidence or another run's, another runner's, a missing or malformed record, a missing marker, another launch's, or the marker written again after the evidence. (A marker written twice before the spawn still binds: both precede the run.)
+
+The text patterns are never applied to a launch whose marker says `structured: true`, or to one with any evidence event, missing, malformed or unbound evidence included. Such a launch is `unknown` (an operator decides) unless its own bound evidence reports a limit. A marker is written before the spawn, so a launch without one never ran: it is settled as `interrupted` and runs once more, counted.
+
+**Precedence.** A limit never outranks these, in this order:
+- a gate that could not run, or a failed gate;
+- a critical reason (API key, login, model substitution, rejected changes, commit refusals, workspace identity, NEEDS_HUMAN approval holds);
+- an agent timeout;
+- a cancellation;
+- the service's integrity checks before any classification (surviving agent processes, a rewritten branch, foreign commits, unexplained changes outside the role's paths, checkpoint conflicts, a claim still held);
+- the watchdog: a launch it stopped as hung is `transient`, also when the run reported a limit. This applies to every runner, and both in the service's own judgement and when an earlier instance's launch is settled at startup.
+
+**Timing (unchanged policy).** The outcome is the existing `subscription` outcome, scheduled by `apply_outcome`. The reset time is chosen in this order:
+- the CLI's `resetsAt`;
+- else its notice ("resets 1:50pm (Europe/Sofia)"), read in that time zone relative to when the CLI reported it. A time in the past means the next day; a time that has just passed is ambiguous;
+- else none: the conservative `recheck_interval_seconds` (900).
+
+A reset beyond 7 days is not trusted either. Unlike the review and the planner (60 s), the task policy adds no margin after the reset: its timing is unchanged.
+
+**Persistence and restart.** The wait is the existing `scheduling/<task>.json` record (`next_attempt_at`, `waiting`), with the task `READY`. A restarted service does not launch before `next_attempt_at`. If an instance died after the launch ended but before it applied the outcome, the next instance settles that launch from its durable events: the same wait, and no second launch. Pause holds a due resumption; `worker stop` keeps the schedule for the next start.
+
+**Budget (existing, measured, not changed).** Without a reliable reset, `subscription.max_rechecks` (16) at 900 s would cover 4 h. That is less than a 5-hour window. Every recheck is a real agent launch, though, so `max_launches_per_task` (10) ends it first. A task's first notice is followed by at most 9 rechecks; 2.5 h after it, the 11th launch is refused (`launch budget exhausted`, CRITICAL). Both counters accumulate over the task's life until `worker reset-retries`. Changing these budgets needs a separate decision. A reliable reset time (`resetsAt`, or a readable notice) needs one wait only.
+
+**Other runners.** Codex, the OpenAI-compatible runner, a disabled role's runner and the in-process runners record no evidence, and their markers say `structured: false`. Their behaviour is unchanged. Recognizing a Codex limit remains a text heuristic over its `turn.failed`/`error` events and final messages, so a model message there can still match. Codex's real limit wording has never been observed. The Claude Code text form `Claude AI usage limit reached|<epoch>` (older CLIs) is no longer recognized for a Claude Code launch: such a run is `unknown` (NEEDS_ATTENTION), which is safe.
+
+**Rollback.** No record format changes: the new event and the marker's new `structured` field are ignored by older code, which then handles a Claude Code limit as `unknown`, as before. A marker without `structured` (written by older code) never binds a limit. A deploy happens only with no launch in flight, so no launch is started by one version and settled by the other.
 
 ## 8. Recovery
 
@@ -670,7 +720,7 @@ The steps match tests E and A and the soak run. The example is **not** a real-ag
 1. **Worker starts.** systemd (or the operator) runs `worker start`. It takes the service lock, records its identity, holds `agent-exclusive` and runs RECOVERING: no stale claim, no in-flight launch. The feature is activated.
 2. **Backend begins.** `api` (Backend → Claude Code, `opus`) is eligible. The pre-launch checks pass (CLI present, subscription login), launch 1 is recorded write-ahead, `python -m feature_coordinator launch` starts, and the state is BUSY.
 3. **Two checkpoints complete.** Steps `models` and `service` each get a checkpoint commit (W3). `current.step` follows the claim's progress.
-4. **Subscription becomes unavailable.** In step 3 the CLI fails with "usage limit reached|<epoch>". The launch ends FAILED and the outcome is classified `subscription`.
+4. **Subscription becomes unavailable.** In step 3 Claude Code reports "You've hit your 5-hour limit · resets 1:50pm (Europe/Sofia)" with its `resetsAt` (§7.1). The launch ends FAILED and the outcome is classified `subscription`.
 5. **Worker waits.** `api` is set back to READY with `next_attempt_at` = the reset time. The event `worker-subscription-unavailable` is recorded and the state is WAITING ("next attempt … (api: subscription)"). Nothing launches, and no API key or other model is tried. CLI and Frontend depend on `api`, so they wait too.
 6. **Subscription becomes available.** At the reset time the idle sleep ends, which takes at most `idle_poll_seconds`.
 7. **Worker resumes from the checkpoint.** In launch 2, W3 reconciles, keeps checkpoints #1 and #2, and runs **only** step 3.

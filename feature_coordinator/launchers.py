@@ -98,6 +98,7 @@ from .providers import CliRunnerProfile, ProviderKind
 from .python_env import PLACEHOLDER, PythonInterpreter, discover_python, expand_commands
 from .runners import RunContext, RunRequest, RunResult
 from .sandbox import Bind, SandboxBuilder, SandboxPlan, SandboxUnavailableError, check_bwrap, install_prefix
+from .subscription_limit import LIMIT_DETAIL, claude_stream_limit
 from .supervisor import supervise
 
 FORBIDDEN_ARGS = frozenset({
@@ -503,6 +504,31 @@ class CodexLauncher(_Launcher):
 
 
 LAUNCHERS = {ProviderKind.CLAUDE_CODE: ClaudeCodeLauncher, ProviderKind.CODEX: CodexLauncher}
+LIMIT_TAIL_BYTES = 1 << 20  # Issue #100: Claude Code reports a subscription limit at the end of its output
+
+
+def claude_run_limit(stdout_path: Path) -> dict[str, Any] | None:
+    """Issue #100: the subscription limit Claude Code reported in THIS run's stream-json output, as
+    SubscriptionLimit.to_dict(), or None. Recognized by subscription_limit.claude_stream_limit — the CLI's own envelope
+    fields only, never the model's text — in the output's last LIMIT_TAIL_BYTES, a notice's reset time read relative to
+    when the CLI last wrote it (the file's modification time)."""
+    try:
+        with stdout_path.open("rb") as handle:
+            handle.seek(max(handle.seek(0, os.SEEK_END) - LIMIT_TAIL_BYTES, 0))
+            raw = handle.read()
+        observed = stdout_path.stat().st_mtime
+    except OSError:
+        return None
+    events = []
+    for line in raw.decode("utf-8", errors="replace").splitlines():  # a line cut by the tail never parses
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    limit = claude_stream_limit(events, observed_at=observed)
+    return limit.to_dict() if limit is not None else None
 
 
 # ---------------------------------------------------------------------------
@@ -686,6 +712,11 @@ class RealCliRunner:  # pylint: disable=too-many-instance-attributes,too-few-pub
 
     launch_gated = True   # the sandbox is started inside the coordinator's launch gate (RunContext.launch_gate)
 
+    @property
+    def reports_limits(self) -> bool:
+        """Issue #100: Claude Code reports a subscription limit in its own stream-json envelope (`LIMIT_DETAIL`)."""
+        return self.kind is ProviderKind.CLAUDE_CODE
+
     def __init__(self, profile: CliRunnerProfile, config: ProjectConfig, *, bwrap: str | None = None,  # pylint: disable=too-many-arguments
                  probe: RunnerProbe | None = None, broker_factory: BrokerFactory | None = None,
                  dependency_check: Callable[[ProviderKind], list[str]] = missing_dependencies) -> None:
@@ -852,6 +883,9 @@ class RealCliRunner:  # pylint: disable=too-many-instance-attributes,too-few-pub
             result.status, result.error = "rejected", f"wrote outside its roots (discarded): {strays}"
         elif not sup.ok or not ok:
             result.status, result.error = "failed", f"runner exit {sup.exit_code}: {summary[:500]}"
+            limit = claude_run_limit(ctx.run_dir / "stdout.jsonl") if self.reports_limits else None
+            if limit is not None:  # Issue #100: only when the CLI's own failure decides the run
+                result.details[LIMIT_DETAIL] = limit
         return result
 
 

@@ -22,6 +22,7 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -80,10 +81,13 @@ def test_rehearsal_runs_the_real_service_path_sequentially_with_a_restart(tmp_pa
 @pytest.mark.usefixtures("needs_bwrap")
 def test_rehearsal_usage_limit_waits_and_starts_no_further_session(tmp_path: Path, fake_home: Path) -> None:
     """Claude reports a usage limit on Backend's first step: classified as a subscription wait
-    (WAITING, no retry), the harness stops the service after the active task, nothing is left."""
+    (WAITING, no retry), the harness stops the service after the active task, nothing is left.
+    Issue #100: the limit is Claude Code's real envelope (PR #97's shape, fc_fake_agent `limit`), recognized by the
+    shared classifier through the real service, launch and native runner processes; the wait ends at its resetsAt."""
     del fake_home
     agents = {p: install_fake_agent(tmp_path / "fake-agents", p) for p in ("claude", "codex")}
-    limited = {"before": [{"do": "exit", "code": 1, "message": "Claude AI usage limit reached; try again later"}]}
+    reset = int(time.time()) + 7200
+    limited = {"before": [{"do": "limit", "epoch": reset}]}
     Path(f"{agents['claude']}.json").write_text(json.dumps({"auth": "subscription", "follow_prompt": True, "around": {
         "backend/w4smoke/scoring.py": limited}}), encoding="utf-8")
     Path(f"{agents['codex']}.json").write_text(json.dumps({"auth": "subscription", "follow_prompt": True}),
@@ -96,6 +100,8 @@ def test_rehearsal_usage_limit_waits_and_starts_no_further_session(tmp_path: Pat
     backend = report["scheduling"]["backend"]
     assert backend["history"] == ["subscription"] and backend["waiting"]["category"] == "subscription"
     assert backend["launches"] == 1 and backend["attempts"] == {"subscription": 1}
+    assert backend["waiting"]["until"] == datetime.fromtimestamp(reset, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert backend["reasons"][0].startswith("Claude Code reported a subscription usage limit (five_hour): You've hit")
     assert any("waiting" in why for why in report["unexpected"]) and report["stops"][-1]["graceful"] is False
     assert [s.get("exit") for s in report["services"]] == [0]  # one service, stopped after the active task
     cleanup = [c for c in report["checks"] if c["check"].startswith("J.")]

@@ -55,8 +55,8 @@ from .autonomy import (
     AVAILABLE, BUSY, CANCELLED, CRITICAL, EXIT_ALREADY_RUNNING, EXIT_DO_NOT_RESTART, INTERRUPTED, NEEDS_ATTENTION,
     OFFLINE, PAUSED, RECOVERING, STOPPING, SUBSCRIPTION, SUCCESS, TRANSIENT, UNKNOWN, WAITING, Outcome, Scheduling,
     ServiceRecord, apply_outcome, blocking_survivors, claim_view, classify, eligible_tasks, epoch, hung_after_seconds,
-    iso, load_scheduling, load_service, new_service_record, process_start_epoch, read_control, safe_identity, scrub,
-    task_status,
+    iso, load_scheduling, load_service, new_service_record, process_start_epoch, read_control, reports_limits,
+    safe_identity, scrub, task_status,
 )
 from .checkpoints import classify_uncommitted, inspect, load_record, recover_task
 from .claims import drop_exclusive, heartbeat_age, hold_exclusive, orphaned_agents
@@ -606,10 +606,10 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
                 continue
             since = flight.get("started_at") or ""
             events = [e for e in self.store.events() if e.get("task") == task_id and e.get("at", "") >= since]
-            outcome = classify(tasks[task_id], tasks[task_id], events, exit_code=None,
+            outcome = classify(tasks[task_id], tasks[task_id], events, exit_code=None, launch=flight.get("launch"),
                                log_text=self._launch_log(task_id, flight.get("launch")),
                                run_texts=self._run_texts(task_id, epoch(since) or 0.0))
-            if flight.get("watchdog") and outcome.category in (UNKNOWN, INTERRUPTED, CANCELLED):
+            if flight.get("watchdog") and outcome.category in (UNKNOWN, INTERRUPTED, CANCELLED, SUBSCRIPTION):
                 outcome = Outcome(TRANSIENT, "watchdog: the launch was hung and was stopped "
                                              f"({flight['watchdog'].get('since')})")
             elif outcome.category == UNKNOWN and tasks[task_id].state is TaskState.READY:
@@ -677,7 +677,7 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
                                "started_at": utc_now(), "step": None}
         self._set_state(BUSY, f"running {task.id} ({task.role} → {profile.name}, launch {launch})", force=True)
         self._event("worker-agent-started", task=task.id, role=task.role, agent=profile.name, launch=launch,
-                    model=self.record.current["model"])
+                    model=self.record.current["model"], structured=reports_limits(self.coord.runners.get(task.role)))
         self.launched.append((task.id, launch))
         handle = self.spawn(task.id, launch, env={LAUNCH_TAG_ENV: tag})
         exit_code, tags, decision = self._watch(task, handle, launch)
@@ -862,8 +862,8 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
         if problems:
             return Outcome(CRITICAL, "; ".join(problems), evidence={"blocking_run_tags": blocking} if blocking else {})
         outcome = classify(task, after, events, exit_code=exit_code, log_text=self._launch_log(task.id, launch),
-                           run_texts=self._run_texts(task.id, started))
-        return hung if hung and outcome.category in (CANCELLED, INTERRUPTED, UNKNOWN) else outcome
+                           run_texts=self._run_texts(task.id, started), launch=launch)
+        return hung if hung and outcome.category in (CANCELLED, INTERRUPTED, UNKNOWN, SUBSCRIPTION) else outcome
 
     def _run_tags(self, task_id: str, since: float) -> set[str]:
         """The run tags the native backend recorded (native.json) for this task's runs since *since*."""
