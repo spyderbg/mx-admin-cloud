@@ -122,6 +122,7 @@ from .launchers import run_context
 from .native_hardening import inert_launcher_anchor
 from .runners import RunRequest, RunResult, Runner
 from .store import StateStore
+from .subscription_limit import LIMIT_DETAIL, TASK_EVIDENCE_EVENT
 from .supervisor import stop_requested
 from .workspace import identity as workspace_identity
 from .workspace import require_workspace
@@ -599,7 +600,8 @@ class FeatureCoordinator:  # pylint: disable=too-many-instance-attributes
         execution is registered — a runner with `launch_gated` starts its agent process inside that gate, every
         other runner is admitted here, immediately before run(). A refusal raises (the task goes back to ready;
         nothing was started). Unauthorized changes the run left put the checkout on hold in the same write that
-        ends the execution."""
+        ends the execution. Issue #100: a Claude Code CLI run (`reports_limits`) that did not succeed is recorded as
+        a `subscription-evidence` event — its step, and the limit its own envelope reported for a failed run only."""
         runner = self.runners[task.role]
         context = request.context
         execution = {"id": secrets.token_hex(8), "task": request.script_key, "role": task.role,
@@ -619,6 +621,10 @@ class FeatureCoordinator:  # pylint: disable=too-many-instance-attributes
             raise
         hold = finish_execution(self.store, self.root, self.config, execution_id=execution["id"], role=task.role,
                                 grants=task.grants, result=result, task_id=request.script_key)
+        if getattr(runner, "reports_limits", False) and not result.ok:  # Issue #100: this run's own CLI verdict
+            self._event(TASK_EVIDENCE_EVENT, task=task.id, role=task.role, runner=result.runner, step=request.step,
+                        provider=runner.kind.value, status=result.status, run=Path(execution["run_dir"]).name,
+                        subscription_limit=result.details.get(LIMIT_DETAIL) if result.status == "failed" else None)
         if hold is not None:
             self._event("workspace-held", task=task.id, role=task.role, runner=result.runner, status=result.status,
                         residue=list(result.details.get("residue") or [])[:50])

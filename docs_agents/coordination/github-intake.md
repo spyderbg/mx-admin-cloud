@@ -830,7 +830,7 @@ A crash after the reviewer returned but before the record was written is outside
 
 **Exhaustion versus a genuine failure.** A recognized limit is not a review: no attempt, no outcome, no comment. An invalid answer, a timeout, an interrupted attempt or a refused run is a review failure and keeps R1's rules (§13.3, §13.4).
 
-**Relationship with Issue #96.** The classifier and the wait schedule (`next_wait`) are shared; the planner uses them since Issue #96 (§12.14), with its own state and budget. The W4 task policy (`autonomy.py`) shares only the retry rule. Its own usage-limit text pattern is unchanged, and it does not match "You've hit your 5-hour limit" (follow-up).
+**Relationship with Issue #96.** The classifier and the wait schedule (`next_wait`) are shared; the planner uses them since Issue #96 (§12.14), with its own state and budget. Since Issue #100, the W4 task policy (`autonomy.py`) recognizes a Claude Code task's limit with the same classifier. It keeps its own timing and budget ([worker-autonomy §7.1](worker-autonomy.md#71-claude-code-subscription-limits-in-task-execution-issue-100)).
 
 **Rollback.** Records stay readable by older code: a new entry field and a new flag only, and the entry status stays `pending`. Older code ignores the wait, so its next step makes one reviewer request and handles a repeated limit as before.
 

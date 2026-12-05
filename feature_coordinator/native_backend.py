@@ -79,6 +79,7 @@ from .launchers import (
     LAUNCHERS,
     VERIFY_ATTEMPTS,
     RunnerProbe,
+    claude_run_limit,
     committable,
     probe_runner,
     reject_git_control,
@@ -100,6 +101,7 @@ from .providers import CliRunnerProfile, ProviderKind, model_family
 from .python_env import PythonInterpreter
 from .runners import RunContext, RunRequest, RunResult
 from .sandbox import SandboxBuilder
+from .subscription_limit import LIMIT_DETAIL
 from .supervisor import RUN_TAG_ENV, kill_tagged, supervise
 from .workspace import git_operation_in_progress
 
@@ -356,6 +358,11 @@ class NativeCliRunner:  # pylint: disable=too-many-instance-attributes,too-few-p
         """True when `runtime.native_hardening` is enabled (native_hardening.py)."""
         return self.config.runtime.native_hardening.enabled
 
+    @property
+    def reports_limits(self) -> bool:
+        """Issue #100: Claude Code reports a subscription limit in its own stream-json envelope (`LIMIT_DETAIL`)."""
+        return self.kind is ProviderKind.CLAUDE_CODE
+
     def environment(self, interpreter: PythonInterpreter | None = None, tag: str = "") -> dict[str, str]:
         """native_environment(), with a hardened Codex's Worker-dedicated CODEX_HOME."""
         env = native_environment(interpreter, tag=tag)
@@ -489,6 +496,7 @@ class NativeCliRunner:  # pylint: disable=too-many-instance-attributes,too-few-p
             problems = claude_init_problems(init, launcher.tools(role))
         if problems and result.status not in ("timeout", "cancelled", "rejected"):
             result.status, result.error = "failed", "native hardening: " + "; ".join(problems)
+            result.details.pop(LIMIT_DETAIL, None)  # Issue #100: the hardening verdict decides, never a limit
         return result
 
     def _state(self, root: Path, ctx: RunContext, attempts: int | None = None) -> WorkspaceState:
@@ -584,4 +592,7 @@ class NativeCliRunner:  # pylint: disable=too-many-instance-attributes,too-few-p
             result.status, result.error = "failed", "; ".join(problems)
         elif not sup.ok or not ok:
             result.status, result.error = "failed", f"runner exit {sup.exit_code}: {summary[:500]}"
+            limit = claude_run_limit(ctx.run_dir / "stdout.jsonl") if self.reports_limits else None
+            if limit is not None:  # Issue #100: only when the CLI's own failure decides the run
+                result.details[LIMIT_DETAIL] = limit
         return result

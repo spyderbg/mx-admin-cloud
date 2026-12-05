@@ -34,7 +34,10 @@ conservative recheck interval instead (`retry_at`).
 
 Pure functions and a value type; nothing here reads files, the clock or the network, or writes a record. The AI
 review (review.py) and the Feature Planner (Issue #96, intake_plan.py) use the same classifier and the same wait
-schedule (`next_wait`); each keeps its own lifecycle state and budget.
+schedule (`next_wait`); each keeps its own lifecycle state and budget. Task execution (Issue #100) uses the same
+classifier: the Claude Code task runner records its verdict for a failed run (launchers.claude_run_limit), the
+workflow records it with the launch (`TASK_EVIDENCE_EVENT`), and autonomy.classify turns it into the W4 task
+policy's existing subscription outcome (its own timing and budget, unchanged).
 """
 
 from __future__ import annotations
@@ -48,6 +51,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .github_api import redact_secrets, sanitize
 
 LIMIT_API_ERRORS = frozenset({"usage_limit_reached"})   # the CLI's code for an exhausted subscription
+LIMIT_DETAIL = "subscription_limit"  # a run result's details key: SubscriptionLimit.to_dict()
+TASK_EVIDENCE_EVENT = "subscription-evidence"  # Issue #100: what a task's Claude Code CLI run reported (workflow)
 RESET_MARGIN_SECONDS = 60          # a request is made this long after the reported reset, never at the boundary
 MIN_RECHECK_SECONDS = 60           # never recheck an exhausted subscription more often than this
 _EPOCH_RANGE = (1_000_000_000, 10_000_000_000)
