@@ -65,6 +65,7 @@ from test_fc_subscription_recovery import NOTICE as PR97_NOTICE, RESET as PR97_R
 
 NOTICE = "You've hit your 5-hour limit · resets 1:50pm (Europe/Sofia)"
 RESET = T0 + 7200                      # what the CLI's resetsAt says, relative to the simulated clock
+RETRY = RESET + 60                     # Issue #102: the task policy retries 60 s after a reliable reset (as the review)
 SOFIA = ZoneInfo("Europe/Sofia")
 TASK = "w4.api"
 
@@ -121,7 +122,7 @@ def test_the_real_five_hour_limit_waits_until_the_clis_reset() -> None:
     assert SubscriptionLimit.from_dict(outcome.evidence[LIMIT_DETAIL]).reset_at == RESET
     rec = Scheduling(id="f.a", feature_id="f")
     actions = apply_outcome(rec, task_with(TaskState.FAILED, FAILED_RUN), outcome, default_config().worker, T0, 1)
-    assert actions["ready"] and rec.next_attempt_at == RESET and rec.waiting["category"] == SUBSCRIPTION
+    assert actions["ready"] and rec.next_attempt_at == RETRY and rec.waiting["category"] == SUBSCRIPTION
     assert rec.waiting["reason"].endswith("(reset time reported by the CLI)") and NOTICE in rec.waiting["reason"]
 
 
@@ -469,13 +470,13 @@ def test_the_limit_waits_then_resumes_the_same_task_from_its_checkpoint(repo: Pa
     rig.service(until=state_is("WAITING")).run()
     rec = rig.sched(TASK)
     assert (rec.next_attempt_at, rec.waiting["category"], rec.attempts, rec.launches) == (
-        RESET, SUBSCRIPTION, {SUBSCRIPTION: 1}, 1)
-    assert rig.task(TASK).state is TaskState.READY and last_state(rig)[1].startswith(f"next attempt {iso(RESET)}")
-    assert rig.events("worker-subscription-unavailable")[-1]["next_attempt_at"] == iso(RESET)
+        RETRY, SUBSCRIPTION, {SUBSCRIPTION: 1}, 1)
+    assert rig.task(TASK).state is TaskState.READY and last_state(rig)[1].startswith(f"next attempt {iso(RETRY)}")
+    assert rig.events("worker-subscription-unavailable")[-1]["next_attempt_at"] == iso(RETRY)
     rig.service(until=state_is("AVAILABLE")).run()
     keys = [k for k, _t in rig.log]
     assert keys == ["w4.api#models", "w4.api#service", "w4.api#service", "w4.api#endpoints"]  # models not redone
-    assert times(rig)[2] >= RESET  # never before the reset
+    assert times(rig)[2] >= RETRY  # never before the reset (and its margin)
     started_events = rig.events("worker-agent-started")  # the same provider and model, never a substitute
     assert {(e["agent"], e["model"]) for e in started_events} == {("claude", rig.config.model_for("backend"))}
     assert rig.task(TASK).state is TaskState.VERIFIED and [h["category"] for h in rig.sched(TASK).history] == [
@@ -582,7 +583,7 @@ def test_a_launch_cut_short_before_its_marker_never_ran_and_runs_once(repo: Path
     rig.service(until=state_is("WAITING"), max_cycles=10).run()
     rec = rig.sched(TASK)
     assert [h["category"] for h in rec.history] == ["interrupted", SUBSCRIPTION] and rec.launches == 2
-    assert len(rig.log) == 1 and rec.next_attempt_at == RESET  # one agent run, launch 2's own limit
+    assert len(rig.log) == 1 and rec.next_attempt_at == RETRY  # one agent run, launch 2's own limit
 
 
 def test_a_claude_code_launch_whose_evidence_is_lost_needs_an_operator(repo: Path, state_dir: Path,
@@ -639,7 +640,7 @@ def test_a_stop_while_waiting_keeps_the_schedule_for_the_next_start(repo: Path, 
             write_control(rig.coord.store, stop="graceful")
         return False
     assert rig.service(until=stop_while_waiting, max_cycles=5).run() == 0
-    assert len(rig.log) == 1 and rig.sched(TASK).next_attempt_at == RESET and rig.task(TASK).state is TaskState.READY
+    assert len(rig.log) == 1 and rig.sched(TASK).next_attempt_at == RETRY and rig.task(TASK).state is TaskState.READY
     rig.service(until=state_is("AVAILABLE")).run()
     assert len(rig.log) == 2 and rig.task(TASK).state is TaskState.VERIFIED
 
@@ -655,25 +656,24 @@ def test_repeated_limits_wait_for_each_reported_reset(repo: Path, state_dir: Pat
         SUBSCRIPTION, SUBSCRIPTION, "success"]
 
 
-def test_the_default_fallback_is_bounded_by_the_launch_budget_first(repo: Path, state_dir: Path) -> None:
-    """Existing policy, measured (not changed): without a reliable reset the task rechecks every 900 s. The 16 rechecks
-    would cover 4 h, but every recheck is an agent launch and `max_launches_per_task` (10) ends it first: after 9
-    rechecks, 2.5 h after the first notice, the 11th launch is refused and the task needs an operator."""
+def test_the_default_fallback_is_no_longer_bounded_by_the_launch_budget(repo: Path, state_dir: Path) -> None:
+    """Issue #102 (before it, the 10th launch ended the fallback 2.5 h after the first notice): rechecks without
+    progress use no ordinary launch; the task's own 36 rechecks end it, 9 h after the first notice."""
     worker = default_config().worker
     assert (worker.subscription_recheck_interval_seconds, worker.subscription_max_rechecks,
-            worker.max_launches_per_task) == (900, 16, 10)
-    rig = cli_rig(repo, state_dir, plan={TASK: [limited(None)] * 30})
+            worker.max_launches_per_task) == (900, 36, 10)
+    rig = cli_rig(repo, state_dir, plan={TASK: [limited(None)] * 40})
     rig.activate(TaskSpec("api", "backend", "API"))
-    rig.service(until=state_is("NEEDS_ATTENTION"), max_cycles=80).run()
-    assert times(rig) == [T0 + 900 * n for n in range(10)]
+    rig.service(until=state_is("NEEDS_ATTENTION"), max_cycles=200).run()
+    assert times(rig) == [T0 + 900 * n for n in range(37)]  # the first notice and 36 rechecks
     rec = rig.sched(TASK)
-    assert rec.attempts == {SUBSCRIPTION: 10, CRITICAL: 1} and rec.launches == 10
-    assert rec.attention["category"] == CRITICAL and "launch budget exhausted (10 of 10)" in rec.attention["reason"]
-    assert rec.attention["since"] == iso(T0 + 9000)
+    assert rec.attempts == {SUBSCRIPTION: 37} and rec.launches == 37 and rec.exempt == list(range(1, 38))
+    assert rec.attention["category"] == SUBSCRIPTION and "beyond 36 rechecks" in rec.attention["reason"]
+    assert rec.attention["since"] == iso(T0 + 9 * 3600)
 
 
-def test_with_a_larger_launch_budget_the_16_rechecks_cover_four_hours(repo: Path, state_dir: Path) -> None:
-    rig = cli_rig(repo, state_dir, config=long_waits(max_launches_per_task=100), plan={TASK: [limited(None)] * 30})
+def test_an_explicit_recheck_budget_is_kept(repo: Path, state_dir: Path) -> None:
+    rig = cli_rig(repo, state_dir, config=long_waits(subscription_max_rechecks=16), plan={TASK: [limited(None)] * 30})
     rig.activate(TaskSpec("api", "backend", "API"))
     rig.service(until=state_is("NEEDS_ATTENTION"), max_cycles=80).run()
     assert times(rig) == [T0 + 900 * n for n in range(17)]  # the first notice and 16 rechecks
@@ -769,20 +769,22 @@ def test_end_to_end_the_real_native_runner_waits_and_continues(repo: Path, state
     rig.activate(TaskSpec("api", "backend", "API"))
     rig.service(until=state_is("WAITING"), max_cycles=10).run()
     rec = rig.sched(TASK)
-    assert (rec.next_attempt_at, rec.waiting["category"], rec.launches) == (RESET, SUBSCRIPTION, 1)
+    assert (rec.next_attempt_at, rec.waiting["category"], rec.launches) == (RETRY, SUBSCRIPTION, 1)
     assert "Claude Code reported a subscription usage limit (five_hour)" in rec.waiting["reason"]
-    rig.clock.now = RESET - 1
-    rig.service(max_cycles=1).run()  # a restarted service, one second before the reset
+    rig.clock.now = RETRY - 1
+    rig.service(max_cycles=1).run()  # a restarted service, one second before the retry
     assert rig.sched(TASK).launches == 1 and launched_at == [T0]
     rig.service(until=state_is("AVAILABLE"), max_cycles=10).run()
-    assert rig.task(TASK).state is TaskState.VERIFIED and rig.sched(TASK).launches == 2 and launched_at == [T0, RESET]
+    assert rig.task(TASK).state is TaskState.VERIFIED and rig.sched(TASK).launches == 2 and launched_at == [T0, RETRY]
+    assert rig.sched(TASK).exempt == [1]  # Issue #102: the limited launch changed nothing: no ordinary launch
     assert (repo / "backend/src/app.py").read_text(encoding="utf-8") == "ROUTES = ['/i100']\n"
     assert {(e["agent"], e["model"]) for e in rig.events("worker-agent-started")} == {
         ("claude", config.model_for("backend"))}
     assert Path(f"{agent}.count").read_text(encoding="utf-8") == "2"  # exactly two CLI sessions, never a third
 
 
-def test_the_autonomous_default_configuration_is_unchanged() -> None:
-    worker = autonomous().worker
+def test_the_autonomous_default_configuration() -> None:
+    worker = autonomous().worker  # Issue #102: 36 rechecks (was 16) and a 7-day window; the rest unchanged
     assert (worker.retry_enabled, worker.subscription_enabled, worker.subscription_recheck_interval_seconds,
-            worker.subscription_max_rechecks, worker.max_launches_per_task) == (True, True, 900, 16, 10)
+            worker.subscription_max_rechecks, worker.subscription_max_wait_seconds,
+            worker.max_launches_per_task) == (True, True, 900, 36, 604800, 10)

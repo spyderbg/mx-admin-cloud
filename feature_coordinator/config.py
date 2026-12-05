@@ -121,23 +121,23 @@ class RuntimeConfig:  # pylint: disable=too-many-instance-attributes
 
 @dataclass(frozen=True)
 class WorkerConfig:  # pylint: disable=too-many-instance-attributes
-    """W4: the autonomous Worker service and the Worker's scheduling defaults (YAML `worker:`).
-
-    Safe defaults: the service is OFF until `autonomous.enabled` is set; one agent at a time; bounded, category-specific
-    retries; validation auto-fix OFF; a conflict always stops its task (`recovery.stop_on_conflict` is fixed: true)."""
+    """W4: the autonomous Worker service and the Worker's scheduling defaults (YAML `worker:`). Safe defaults: the
+    service is OFF until `autonomous.enabled` is set; one agent at a time; bounded, category-specific retries (#102:
+    task_budget.py); validation auto-fix OFF; a conflict always stops its task (`recovery.stop_on_conflict`: fixed)."""
 
     autonomous_enabled: bool = False          # the service refuses to start unless explicitly enabled
     max_parallel: int = 1                     # agents at a time: the service (fixed 1 in W4) and `work`'s default
     idle_poll_seconds: int = 30               # how often an idle or waiting service looks again
     heartbeat_seconds: int = 30               # how often the service refreshes its health record
-    max_launches_per_task: int = 10           # hard cap on agent launches per task, whatever the category
+    max_launches_per_task: int = 10           # ordinary launches per task (Issue #102: a verified limit is exempt)
     retry_enabled: bool = True
     transient_max_attempts: int = 3           # retries after transient failures (network, CLI briefly missing)
     transient_initial_delay_seconds: int = 60
     transient_max_delay_seconds: int = 1800   # exponential backoff: initial · 2^(n-1), capped here
     subscription_enabled: bool = True         # wait for an exhausted subscription (never another billing method)
     subscription_recheck_interval_seconds: int = 900
-    subscription_max_rechecks: int = 16
+    subscription_max_rechecks: int = 36       # Issue #102: 36 x 900 s = 9 h without a reliable reset time
+    subscription_max_wait_seconds: int = 604800  # Issue #102: the recovery window from the first notice (3600..691200)
     validation_auto_fix_enabled: bool = False  # OFF by default: redo the last step of a multi-step task
     validation_max_attempts: int = 2
     auto_recover_safe: bool = True            # W3 safe recovery (stale claims, settled checkpoints) at service start
@@ -148,17 +148,15 @@ class WorkerConfig:  # pylint: disable=too-many-instance-attributes
 # worker: YAML path → WorkerConfig field (the mapping is parsed strictly; unknown keys are refused).
 WORKER_KEYS: Mapping[tuple[str, ...], str] = {
     ("autonomous", "enabled"): "autonomous_enabled",
-    ("max_parallel",): "max_parallel",
-    ("idle_poll_seconds",): "idle_poll_seconds",
-    ("heartbeat_seconds",): "heartbeat_seconds",
-    ("max_launches_per_task",): "max_launches_per_task",
-    ("retry", "enabled"): "retry_enabled",
-    ("retry", "transient", "max_attempts"): "transient_max_attempts",
+    ("max_parallel",): "max_parallel", ("idle_poll_seconds",): "idle_poll_seconds",
+    ("heartbeat_seconds",): "heartbeat_seconds", ("max_launches_per_task",): "max_launches_per_task",
+    ("retry", "enabled"): "retry_enabled", ("retry", "transient", "max_attempts"): "transient_max_attempts",
     ("retry", "transient", "initial_delay_seconds"): "transient_initial_delay_seconds",
     ("retry", "transient", "max_delay_seconds"): "transient_max_delay_seconds",
     ("retry", "subscription", "enabled"): "subscription_enabled",
     ("retry", "subscription", "recheck_interval_seconds"): "subscription_recheck_interval_seconds",
     ("retry", "subscription", "max_rechecks"): "subscription_max_rechecks",
+    ("retry", "subscription", "max_wait_seconds"): "subscription_max_wait_seconds",
     ("retry", "validation", "auto_fix_enabled"): "validation_auto_fix_enabled",
     ("retry", "validation", "max_attempts"): "validation_max_attempts",
     ("recovery", "auto_recover_safe"): "auto_recover_safe",
@@ -549,6 +547,8 @@ def _validate_worker(worker: WorkerConfig) -> None:
             raise ConfigError(f"worker.{name} must not be negative (bounded retries; 0 = none)")
     if worker.transient_max_delay_seconds < worker.transient_initial_delay_seconds:
         raise ConfigError("worker.retry.transient.max_delay_seconds must be at least initial_delay_seconds")
+    if not 3600 <= worker.subscription_max_wait_seconds <= 8 * 86400:
+        raise ConfigError("worker.retry.subscription.max_wait_seconds must be 3600..691200")
 
 
 def _check_role_command(role: str, command: str) -> None:

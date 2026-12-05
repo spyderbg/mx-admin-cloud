@@ -83,7 +83,8 @@ def test_rehearsal_usage_limit_waits_and_starts_no_further_session(tmp_path: Pat
     """Claude reports a usage limit on Backend's first step: classified as a subscription wait
     (WAITING, no retry), the harness stops the service after the active task, nothing is left.
     Issue #100: the limit is Claude Code's real envelope (PR #97's shape, fc_fake_agent `limit`), recognized by the
-    shared classifier through the real service, launch and native runner processes; the wait ends at its resetsAt."""
+    shared classifier through the real service, launch and native runner processes; the wait ends 60 s after its
+    resetsAt (Issue #102)."""
     del fake_home
     agents = {p: install_fake_agent(tmp_path / "fake-agents", p) for p in ("claude", "codex")}
     reset = int(time.time()) + 7200
@@ -100,7 +101,8 @@ def test_rehearsal_usage_limit_waits_and_starts_no_further_session(tmp_path: Pat
     backend = report["scheduling"]["backend"]
     assert backend["history"] == ["subscription"] and backend["waiting"]["category"] == "subscription"
     assert backend["launches"] == 1 and backend["attempts"] == {"subscription": 1}
-    assert backend["waiting"]["until"] == datetime.fromtimestamp(reset, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    retry = reset + 60  # Issue #102: 60 s after the reported reset, as the AI review and the planner
+    assert backend["waiting"]["until"] == datetime.fromtimestamp(retry, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     assert backend["reasons"][0].startswith("Claude Code reported a subscription usage limit (five_hour): You've hit")
     assert any("waiting" in why for why in report["unexpected"]) and report["stops"][-1]["graceful"] is False
     assert [s.get("exit") for s in report["services"]] == [0]  # one service, stopped after the active task

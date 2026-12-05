@@ -4,8 +4,10 @@ health. Pure policy and records; the long-running loop that applies them is serv
 Records (the existing state store; nothing here is a second task database):
 
   scheduling/<task-id>.json   PORTABLE, per task: launches (counted BEFORE an agent starts, so a
-                              crash can never refund a budget), failures per category, the next
-                              allowed attempt, why the task waits, what needs an operator, the
+                              crash can never refund a budget; Issue #102: the launch identity, never
+                              reused — the ordinary charges, the subscription exemptions and the
+                              recovery window are kept beside it, task_budget.py), failures per category,
+                              the next allowed attempt, why the task waits, what needs an operator, the
                               launch in flight, a bounded outcome history
   service/worker.json         MACHINE-SPECIFIC: the service's state, process identity, heartbeat,
                               current task, last error, startup-failure history
@@ -23,8 +25,10 @@ Outcome categories (classify):
                 bounded exponential backoff (initial · 2^(n-1), capped), then attention
   subscription  a usage limit was reported — WAITING; the next attempt at the reset time the CLI
                 reported (Issue #100, Claude Code: `resetsAt`, else its "resets 1:50pm (Europe/Sofia)"
-                notice), else after a conservative recheck interval; bounded; never another provider,
-                model or billing method
+                notice) plus a margin, else after a conservative recheck interval; bounded by the task's
+                own recovery window (Issue #102, task_budget.py: rechecks and a maximum wait from the first
+                notice); a verified Claude Code limit without progress uses no ordinary launch; never
+                another provider, model or billing method
   validation    required gates failed — attention, unless auto-fix is enabled AND the task has
                 steps: then its last step is redone (W3 --redo-from), bounded
   critical      integrity problems: recovery conflicts, a rewritten branch, foreign commits,
@@ -63,7 +67,8 @@ from .github_api import redact_secrets, sanitize
 from .locks import ProcessIdentity
 from .model import Task, TaskState, utc_now, validate_dag
 from .store import StateStore
-from .subscription_limit import LIMIT_DETAIL, TASK_EVIDENCE_EVENT, SubscriptionLimit, retry_at
+from .subscription_limit import LIMIT_DETAIL, TASK_EVIDENCE_EVENT, SubscriptionLimit
+from .task_budget import budget_view, compact, record_problem, settle_launch, subscription_window
 
 SCHEDULING_SCHEMA = 1
 SERVICE_SCHEMA = 1
@@ -140,7 +145,8 @@ def epoch(stamp: str | None) -> float | None:
 # ---------------------------------------------------------------------------
 
 _SCHEDULING_FIELDS = frozenset({"schema_version", "task_id", "feature_id", "launches", "attempts",
-                                "next_attempt_at", "waiting", "attention", "in_flight", "history", "revision"})
+                                "next_attempt_at", "waiting", "attention", "in_flight", "history", "revision",
+                                "charge_base", "exempt", "subscription"})  # Issue #102: the last three, optional
 
 
 @dataclass
@@ -149,7 +155,8 @@ class Scheduling:  # pylint: disable=too-many-instance-attributes
 
     id: str
     feature_id: str
-    launches: int = 0                                     # agent launches by any service instance (write-ahead)
+    launches: int = 0                                     # agent launches by any service instance (write-ahead);
+                                                          # Issue #102: the launch identity, never reset or reused
     attempts: dict[str, int] = field(default_factory=dict)  # failures per category
     next_attempt_at: float | None = None                  # epoch seconds; None = no earliest time
     waiting: dict[str, Any] | None = None                 # {category, reason, since, until}
@@ -157,13 +164,16 @@ class Scheduling:  # pylint: disable=too-many-instance-attributes
     in_flight: dict[str, Any] | None = None               # {launch, instance, worker_id, started_at}
     history: list[dict[str, Any]] = field(default_factory=list)
     revision: int = 0
+    charge_base: int = 0                                  # Issue #102: `launches` at the last operator reset
+    exempt: list[int] = field(default_factory=list)       # Issue #102: launches exempt from the ordinary budget
+    subscription: dict[str, Any] | None = None            # Issue #102: the subscription recovery window
 
     def to_dict(self) -> dict[str, Any]:
-        """Deterministic JSON form."""
+        """Deterministic JSON form (Issue #102 fields only when set: task_budget.compact)."""
         data = asdict(self)
         data["task_id"] = data.pop("id")
         data["schema_version"] = SCHEDULING_SCHEMA
-        return data
+        return compact(data)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "Scheduling":
@@ -174,6 +184,9 @@ class Scheduling:  # pylint: disable=too-many-instance-attributes
         unknown = sorted(set(data) - _SCHEDULING_FIELDS)
         if unknown:
             raise StateDirError(f"scheduling record {data.get('task_id')!r} has unknown fields {unknown}")
+        problem = record_problem(data)  # Issue #102: launch identity, charges, exemptions, recovery window
+        if problem:
+            raise StateDirError(f"scheduling record {data.get('task_id')!r}: {problem}")
         values = {k: v for k, v in data.items() if k not in ("schema_version", "task_id")}
         return cls(id=str(data["task_id"]), **values)
 
@@ -456,8 +469,10 @@ def apply_outcome(rec: Scheduling, task: Task, outcome: Outcome, config: WorkerC
     """Update *rec* for *outcome* (bounded, category-specific). Returns the actions the service
     performs: {"ready": bool (FAILED → READY for a retry), "redo_step": str | None}."""
     actions: dict[str, Any] = {"ready": False, "redo_step": None}
-    rec.history = (rec.history + [{"at": iso(now), "launch": launch, "category": outcome.category,
-                                   "reason": outcome.reason[:300], "state": task.state.value}])[-HISTORY_LIMIT:]
+    entry = {"at": iso(now), "launch": launch, "category": outcome.category, "reason": outcome.reason[:300],
+             "state": task.state.value}
+    charge = settle_launch(rec, outcome, launch)  # Issue #102: a verified limit without progress is exempt
+    rec.history = (rec.history + [{**entry, "charge": charge} if charge else entry])[-HISTORY_LIMIT:]
     if outcome.category in NOT_FAILURES:
         rec.next_attempt_at = None
         rec.waiting = ({"category": EXTERNAL, "reason": outcome.reason, "since": iso(now), "until": None}
@@ -481,14 +496,12 @@ def apply_outcome(rec: Scheduling, task: Task, outcome: Outcome, config: WorkerC
         else:
             attention(f"transient failures exceeded the retry budget ({config.transient_max_attempts}): "
                       f"{outcome.reason}")
-    elif outcome.category == SUBSCRIPTION:
-        if config.retry_enabled and config.subscription_enabled and failures <= config.subscription_max_rechecks:
-            when, reported = retry_at(outcome.retry_at or None, now, horizon_seconds=7 * 86400,
-                                      interval_seconds=config.subscription_recheck_interval_seconds)
-            wait_until(when, outcome.reason + (" (reset time reported by the CLI)" if reported else
-                                                " (no reliable reset time: conservative recheck)"))
+    elif outcome.category == SUBSCRIPTION:  # Issue #102: the task's own persistent recovery window
+        when, how, problem = subscription_window(rec, outcome, config, now, launch, failures - 1)
+        if problem:
+            attention(problem)
         else:
-            attention(f"the subscription stayed unavailable beyond {config.subscription_max_rechecks} rechecks")
+            wait_until(when, outcome.reason + how)
     elif outcome.category == VALIDATION:
         steps = [s.key for s in task.steps]
         if config.retry_enabled and config.validation_auto_fix_enabled and steps \
@@ -577,10 +590,15 @@ def health_report(store: StateStore, config: ProjectConfig, now: float) -> dict[
                 tasks.append({"task": task.id, "status": "needs-attention", "reason": str(exc)})
                 continue
             claim = claims.get(task.id)
+            budget = budget_view(rec, config.worker, now)  # Issue #102: launches, ordinary and subscription budgets
             entry = {"task": task.id, "role": task.role, "state": task.state.value,
                      "status": task_status(task, rec, claim, now), "launches": rec.launches,
                      "attempts": dict(rec.attempts), "next_attempt_at": iso(rec.next_attempt_at),
-                     "waiting": rec.waiting, "attention": rec.attention}
+                     "waiting": rec.waiting, "attention": rec.attention, "budget": budget}
+            if (budget["subscription"] or {}).get("expired") and entry["status"] in ("ready", "waiting-retry",
+                                                                                    "waiting-subscription"):
+                entry.update(status="needs-attention", reason="its subscription recovery window has ended: the "
+                                                              "service holds it for an operator before any retry")
             if claim is not None:
                 view = claim_view(claim, config.runtime)
                 entry["claim"] = {"pid": view["holder_pid"], "progress": claim.get("checkpoint", {}),

@@ -48,6 +48,7 @@ from feature_coordinator.errors import CheckoutBusyError, ConfigError
 from feature_coordinator.model import HistoryEntry, Task, TaskState, TaskStep
 from feature_coordinator.runners import FileEdit, RunResult
 from feature_coordinator.service import WorkerService
+from feature_coordinator.task_budget import ordinary_used
 from feature_coordinator.worker import FeatureWorker
 from feature_coordinator.workflow import FeatureSpec, TaskSpec
 
@@ -252,7 +253,7 @@ def test_backoff_and_category_budgets() -> None:
     assert rec.attention["category"] == TRANSIENT and rec.next_attempt_at is None  # budget enforced
     rec = Scheduling(id="f.a", feature_id="f")
     apply_outcome(rec, task, Outcome(SUBSCRIPTION, "limit", retry_at=T0 + 3600), config, T0, 1)
-    assert rec.next_attempt_at == T0 + 3600 and rec.waiting["category"] == SUBSCRIPTION
+    assert rec.next_attempt_at == T0 + 3600 + 60 and rec.waiting["category"] == SUBSCRIPTION  # Issue #102: margin
     apply_outcome(rec, task, Outcome(SUBSCRIPTION, "limit", retry_at=T0 + 40 * 86400), config, T0, 2)
     assert rec.next_attempt_at == T0 + config.subscription_recheck_interval_seconds  # implausible: not trusted
     rec = Scheduling(id="f.a", feature_id="f")
@@ -374,7 +375,7 @@ def test_e_exhausted_subscription_waits_and_resumes_from_the_checkpoint(repo: Pa
     service = rig.service(until=state_is("WAITING"))
     service.run()
     rec = rig.sched("w4.api")
-    assert rec.waiting["category"] == SUBSCRIPTION and rec.next_attempt_at == reset
+    assert rec.waiting["category"] == SUBSCRIPTION and rec.next_attempt_at == reset + 60  # Issue #102: margin
     assert rig.task("w4.api").state is TaskState.READY and last_state(rig)[1].startswith("next attempt")
     assert [c.status for c in load_record(rig.coord.store, "w4.api").checkpoints] == ["committed"]  # #1 survives
     rig.service(until=state_is("AVAILABLE")).run()
@@ -588,10 +589,12 @@ def test_reset_retries_is_an_explicit_operator_decision(rig: Rig) -> None:
     base = ["--repo", str(rig.coord.root), "--state-dir", str(rig.coord.store.root)]
     assert cli_main([*base, "worker", "reset-retries", "w4.api"]) == 0 and rig.sched("w4.api").attention  # dry run
     assert cli_main([*base, "worker", "reset-retries", "w4.api", "--apply"]) == 0
-    rec = rig.sched("w4.api")
-    assert rec.attention is None and rec.launches == 0 and rig.task("w4.api").state is TaskState.READY
+    rec = rig.sched("w4.api")  # Issue #102: the budgets start again, the launch identity goes on
+    assert rec.attention is None and (rec.launches, rec.charge_base) == (1, 1) and ordinary_used(rec) == 0
+    assert rig.task("w4.api").state is TaskState.READY
     rig.service(until=state_is("AVAILABLE")).run()
     assert rig.task("w4.api").state is TaskState.VERIFIED and rig.sched("w4.api").history[-1]["category"] == "success"
+    assert rig.sched("w4.api").launches == 2 and [e["launch"] for e in rig.events("worker-agent-started")] == [1, 2]
 
 
 def test_secrets_never_reach_records_events_or_logs(repo: Path, state_dir: Path) -> None:

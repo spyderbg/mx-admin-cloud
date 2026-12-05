@@ -8,6 +8,8 @@
     worker stop [--after-current]                       graceful stop (cancel the active agent; checkpoints stay)
                                                         or after the active task has finished
     worker reset-retries TASK [--apply]                 an operator decision: clear a task's retry budgets and attention
+                                                        (Issue #102: and its subscription recovery window; the launch
+                                                        identity goes on, launch numbers are never reused)
     worker systemd-unit [--config FILE]                 print the systemd --user unit (nothing is installed);
                                                         --config defaults to the global --project-config, and
                                                         an explicit global --state-dir / --tracker is kept in ExecStart
@@ -36,6 +38,7 @@ from .locks import ProcessIdentity
 from .model import TaskState, transition_task
 from .statedir import ensure_state_dir, resolve_state_dir
 from .store import StateStore
+from .task_budget import budget_line, budget_view, operator_reset
 
 UNIT_TEMPLATE = Path(__file__).resolve().parent / "systemd" / "mx-admin-worker.service.in"
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -109,6 +112,8 @@ def cmd_worker_status(args: argparse.Namespace, config: ProjectConfig) -> int:
         _print(f"  {task['task']:40s} {task['status']:20s} launches {task.get('launches', '-')} "
                f"attempts {task.get('attempts', {})}" + (f" next {task['next_attempt_at']}" if task.get(
                    "next_attempt_at") else ""))
+        if task.get("budget"):  # Issue #102
+            _print(f"    {budget_line(task['budget'])}")
     for review in report["reviews"]:
         _print(f"  {_review_line(review)}")
     _print_cooldown(store, "  ")
@@ -186,6 +191,8 @@ def cmd_worker_waiting(args: argparse.Namespace, config: ProjectConfig) -> int:
     for task in report["waiting"]:
         _print(f"{task['task']}: {task['status']} until {task['next_attempt_at']} — "
                f"{(task.get('waiting') or {}).get('reason', '')}; attempts {task['attempts']}")
+        if task.get("budget"):  # Issue #102
+            _print(f"  {budget_line(task['budget'])}")
     reviews = [r for r in report.get("reviews", []) if r.get("feature_state") == "review" and r["category"] in (
         "pending", "running", "held", "reviewer-unavailable", "waiting-subscription", "request-changes")]
     for review in reviews:
@@ -205,6 +212,8 @@ def cmd_worker_attention(args: argparse.Namespace, config: ProjectConfig) -> int
         attention = task.get("attention") or {}
         _print(f"{task['task']}: {attention.get('category', task.get('state'))} — "
                f"{attention.get('reason', task.get('reason', 'held for a human'))}")
+        if task.get("budget"):  # Issue #102
+            _print(f"  {budget_line(task['budget'])}")
         default = f"see `python -m feature_coordinator recover {task['task']}`"
         _print(f"  action: {attention.get('action', default)}")
     reviews = [r for r in report.get("reviews", []) if r.get("feature_state") == "review" and r["category"] in (
@@ -242,12 +251,13 @@ def cmd_worker_control(args: argparse.Namespace, config: ProjectConfig) -> int:
 
 
 def cmd_worker_reset(args: argparse.Namespace, config: ProjectConfig) -> int:
-    """An operator decision: clear a task's retry budgets, waits and attention (FAILED → READY)."""
+    """An operator decision: clear a task's retry budgets, waits and attention (FAILED → READY). Issue #102: also
+    its ordinary charges and subscription recovery window; its launch count (the launch identity) goes on."""
     store = StateStore(ensure_state_dir(_state_path(args, config), allowed=config.allowed_state_filesystems))
     task = store.load_task(args.task)
     rec = load_scheduling(store, task)
-    _print(f"{task.id}: {task.state.value}; launches {rec.launches}, attempts {rec.attempts}, next "
-           f"{iso(rec.next_attempt_at)}, attention {rec.attention}")
+    _print(f"{task.id}: {task.state.value}; {budget_line(budget_view(rec, config.worker, time.time()))}; attempts "
+           f"{rec.attempts}, next {iso(rec.next_attempt_at)}, attention {rec.attention}")
     if not args.apply:
         _print("dry run — pass --apply to reset its budgets and attention" +
                (" and make it ready again" if task.state is TaskState.FAILED else ""))
@@ -255,15 +265,17 @@ def cmd_worker_reset(args: argparse.Namespace, config: ProjectConfig) -> int:
     with store.transaction():
         task = store.load_task(args.task)
         rec = load_scheduling(store, task)
+        view = budget_view(rec, config.worker, time.time())
         rec.history = (rec.history + [{"at": iso(time.time()), "launch": None, "category": "operator-reset",
-                                       "reason": f"budgets reset (launches {rec.launches}, attempts {rec.attempts})",
+                                       "reason": f"budgets reset ({budget_line(view)[:200]}, attempts {rec.attempts})",
                                        "state": task.state.value}])[-20:]
-        rec.launches, rec.attempts, rec.next_attempt_at, rec.waiting, rec.attention = 0, {}, None, None, None
+        operator_reset(rec)  # Issue #102: every budget and the recovery window; `launches` goes on
         store.save_record("scheduling", rec)
         if task.state is TaskState.FAILED:
             transition_task(task, TaskState.READY, "worker retry budgets reset by the operator")
             store.save_task(task)
-        store.append_event("worker-retries-reset", task=task.id, actor="operator")
+        store.append_event("worker-retries-reset", task=task.id, actor="operator", launches=rec.launches,
+                           ordinary_before=view["ordinary_used"], exempt_before=view["exempt_launches"])
     _print(f"{task.id}: budgets and attention cleared; state {store.load_task(task.id).state.value}")
     return 0
 

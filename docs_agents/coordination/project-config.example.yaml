@@ -216,7 +216,8 @@ worker:
   max_parallel: 1                        # agents at a time (the service: fixed 1 in W4; `python -m feature_coordinator work` default)
   idle_poll_seconds: 30                  # an idle or waiting service looks again this often
   heartbeat_seconds: 30                  # health record refresh
-  max_launches_per_task: 10              # hard cap on agent launches per task, whatever the reason
+  max_launches_per_task: 10              # ordinary agent launches per task, whatever the reason (Issue #102: a launch
+                                         # with a verified Claude Code subscription limit and no progress is exempt)
   retry:
     enabled: true
     transient:                           # network errors, a CLI briefly missing, a deferred commit
@@ -226,7 +227,8 @@ worker:
     subscription:                        # usage limit reached: WAITING, conservative bounded rechecks
       enabled: true
       recheck_interval_seconds: 900
-      max_rechecks: 16
+      max_rechecks: 36                   # Issue #102: per task; 36 x 900 s = 9 h without a reliable reset time
+      max_wait_seconds: 604800           # Issue #102: the recovery window from the first notice (3600..691200)
     validation:                          # failing gates: operator attention unless auto-fix is enabled
       auto_fix_enabled: false
       max_attempts: 2
@@ -379,7 +381,7 @@ github:
                                          # for its reset (no attempt used; timing: worker.retry.subscription)
     subscription_max_wait_seconds: 604800  # W4.8.2: at most this long from the first limit notice (3600..691200)
     subscription_max_rechecks: 36        # W4.8.2: rechecks per review (1..200); 36 x 900 s = 9 h without a reset
-                                         # time (the task policy keeps worker.retry.subscription.max_rechecks)
+                                         # time (tasks: worker.retry.subscription.max_rechecks, their own budget)
   # W4.8.1 autonomous repair of a Draft PR whose AI review requested changes (github-intake.md §14). The Worker
   # service re-opens the feature's single task, runs its agent with the review's blocking findings (untrusted data;
   # the task's role scope and grants are unchanged), pushes the verified head to the SAME PR (never forced) and

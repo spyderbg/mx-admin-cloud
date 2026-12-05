@@ -534,7 +534,7 @@ The poll returns at once and never sleeps. While the cooldown is unchanged it lo
 
 - **Reliable reset:** the CLI's `resetsAt`, else its "resets 1:50pm (Europe/Sofia)" notice read in that time zone (midnight and daylight-saving handled). The next request is made 60 s after it.
 - **No reliable reset:** the next request is made after `worker.retry.subscription.recheck_interval_seconds` (900 s).
-- **Budget:** planning has its own, `subscription_max_rechecks` (36, which is 9 h at the 900 s interval) and `subscription_max_wait_seconds` (7 days). The task and review budgets are unchanged.
+- **Budget:** planning has its own, `subscription_max_rechecks` (36, which is 9 h at the 900 s interval) and `subscription_max_wait_seconds` (7 days). The review budget is unchanged; task execution has its own (Issue #102, [worker-autonomy §7.2](worker-autonomy.md#72-independent-task-subscription-recovery-budget-issue-102)).
 
 Beyond the budget the request needs an operator. The same record write that saves the last wait also answers the request (attention, kind `subscription`), so no further planner request is ever made. The notice and the label cleanup follow.
 
@@ -791,7 +791,7 @@ The entry's status stays `pending`, so its category is `waiting-subscription`. T
 
 - **Reliable reset:** the next request is made 60 s after it, if the reset lies within `subscription_max_wait_seconds`.
 - **No reliable reset:** the next check is after `recheck_interval_seconds`, and never sooner than 60 s.
-- **Recheck budget:** review-specific, `github.review.subscription_max_rechecks` (default 36, 1..200). If the subscription is still exhausted at the last recheck, the review is ERROR. At the 900 s interval, 36 rechecks cover 9 h without a reliable reset time, longer than a 5-hour window. The task policy keeps `worker.retry.subscription.max_rechecks` (16) unchanged.
+- **Recheck budget:** review-specific, `github.review.subscription_max_rechecks` (default 36, 1..200). If the subscription is still exhausted at the last recheck, the review is ERROR. At the 900 s interval, 36 rechecks cover 9 h without a reliable reset time, longer than a 5-hour window. Task execution has its own budget, `worker.retry.subscription.max_rechecks` (36 since Issue #102) and `max_wait_seconds` ([worker-autonomy §7.2](worker-autonomy.md#72-independent-task-subscription-recovery-budget-issue-102)).
 - **Maximum wait:** a next request later than `subscription_max_wait_seconds` (default 7 days) after the entry's first notice also makes it ERROR.
 
 The ERROR is posted on the PR like any other, and the Worker is NEEDS_ATTENTION. Recovery is active only when `subscription_recovery` is true and `worker.retry.enabled` and `worker.retry.subscription.enabled` are both true. When it is off, a limited run uses its attempt as before, but the ERROR reason now names the real notice.
@@ -901,7 +901,7 @@ Each review entry gets at most one attempt, ever.
 While the attempt's task is re-opened and not yet verified, the Worker service treats the feature (still in `review`) like the active feature (`repair_record.repairing_features`). It runs the task through the ordinary launch path (worker-autonomy.md §5), with two differences:
 
 - the attempt's **brief** is appended to the task's own instructions (title, approved acceptance criteria, gates);
-- the attempt has its **own launch budget**, `github.repair.max_launches_per_attempt` (2, ceiling 2), instead of `worker.max_launches_per_task`, which is not raised (`repair_record.launch_budget`).
+- the attempt has its **own launch budget**, `github.repair.max_launches_per_attempt` (2, ceiling 2), instead of `worker.max_launches_per_task`, which is not raised (`repair_record.launch_budget`). Issue #102 does not exempt a repair agent's launch for a subscription limit: both launches count, whatever their outcome ([worker-autonomy §7.2](worker-autonomy.md#72-independent-task-subscription-recovery-budget-issue-102)).
 
 **The attempt's launch budget.**
 
