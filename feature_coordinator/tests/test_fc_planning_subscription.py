@@ -218,7 +218,7 @@ def test_a_limit_that_resets_after_more_than_five_hours_still_resumes(repo: Path
 def test_the_default_budget_covers_nine_hours_and_is_planning_s_own() -> None:
     config = recovery()
     assert (config.github.planning.subscription_max_rechecks, config.github.review.subscription_max_rechecks,
-            config.worker.subscription_max_rechecks) == (36, 36, 16)
+            config.worker.subscription_max_rechecks) == (36, 36, 36)  # Issue #102: the task policy's own 36
     request: dict[str, Any] = {}
     now, problem, notices = T0, "", 0
     while not problem and notices < 100:

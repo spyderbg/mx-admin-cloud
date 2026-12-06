@@ -64,8 +64,8 @@ from .config import ProjectConfig
 from .errors import ClaimError, CoordinatorError, GitConfigExecutionError, GitOperationError, LockBusyError
 from .locks import FileLock, ProcessIdentity
 from .model import Feature, FeatureState, Task, TaskState, transition_task, utc_now
-from .repair import launch_refusal
-from .repair_record import count_launch, repairing_features
+from .repair_record import repairing_features
+from .task_launch import begin_launch, finish_retry, launch_refusal, ordinary_used, recovery_record, with_progress
 from .store import atomic_write_json
 from .supervisor import RUN_TAG_ENV, stop_requested, tagged_processes, terminate_pids, wait_for_wake
 from .workspace import workspace_problems
@@ -393,7 +393,7 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
         schedules = {}
         for task_id, task in tasks.items():
             try:
-                schedules[task_id] = load_scheduling(self.store, task)
+                schedules[task_id] = recovery_record(self.store, task, self.cfg, now)  # Issue #102: up to date
             except CoordinatorError as exc:
                 schedules[task_id] = Scheduling(id=task_id, feature_id=task.feature_id, attention={
                     "category": CRITICAL, "reason": scrub(f"unreadable scheduling record: {exc}", 600),
@@ -598,7 +598,8 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
         settled, running = False, []
         for task_id, rec in schedules.items():
             flight = rec.in_flight
-            if not flight:
+            if not flight:  # Issue #102: a settlement interrupted between its record and the task's READY
+                settled = finish_retry(self.store, tasks[task_id], rec) or settled
                 continue
             if self.store.load_claim(task_id) or (flight.get("tag") and tagged_processes(LAUNCH_TAG_ENV,
                                                                                           flight["tag"])):
@@ -646,8 +647,8 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
     def _run_task(self, feature: Feature, task: Task) -> None:
         rec = load_scheduling(self.store, task)
         self._event("worker-task-selected", task=task.id, role=task.role, launches_so_far=rec.launches,
-                    attempts=rec.attempts)
-        refused = launch_refusal(self.coord, task, rec.launches, self.cfg.max_launches_per_task)  # W4.8.1: repairs
+                    ordinary=ordinary_used(rec), attempts=rec.attempts)
+        refused = launch_refusal(self.coord, task, rec, self.cfg, self.clock())  # W4.8.1: repairs; #102: policy
         if refused is not None:  # the launch budget (a repair attempt's own); a repair's PR or review changed
             self._apply(task.id, refused, None)
         if refused is not None or self._intake_changed(task):
@@ -658,16 +659,12 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
             return
         head = self.coord.git.rev_parse(f"refs/heads/{feature.branch}")  # before the write-ahead: may be refused (S2)
         foreign_before = self._foreign_dirty(task)
-        with self.store.transaction():  # write-ahead: counted BEFORE the agent can start
-            if not count_launch(self.store, task, self.config.github.repair.max_launches_per_attempt):
-                return  # W4.8.1: its repair attempt ended (abandoned) or used up its launches meanwhile
-            rec = load_scheduling(self.store, task)
-            rec.launches += 1
-            launch = rec.launches
-            tag = f"{self.instance}.{launch}"
-            rec.in_flight = {"launch": launch, "instance": self.instance, "started_at": utc_now(), "tag": tag,
-                             "worker_id": self.record.worker_id if self.record else ""}
-            self.store.save_record("scheduling", rec)
+        begun = begin_launch(self.coord, task, head, instance=self.instance,
+                             worker_id=self.record.worker_id if self.record else "",
+                             per_attempt=self.config.github.repair.max_launches_per_attempt)
+        if begun is None:  # write-ahead (Issue #102: a new launch identity, its baseline), BEFORE the agent can start
+            return  # W4.8.1: its repair attempt ended (abandoned) or used up its launches meanwhile
+        launch, tag = begun
         started = time.time()  # wall time: compared with run directories' modification times
         mark = len(self.store.events())
         profile = self.config.provider_for(task.role)
@@ -906,20 +903,23 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
     # -- outcomes ------------------------------------------------------------------------------------
 
     def _apply(self, task_id: str, outcome: Outcome, launch: int | None) -> None:
-        now = self.clock()
+        now, outcome = self.clock(), with_progress(self.coord, task_id, outcome, launch)  # Issue #102: exemption
         with self.store.transaction():
             task = self.store.load_task(task_id)
             rec = load_scheduling(self.store, task)
+            if launch is not None and (rec.in_flight or {}).get("launch") != launch:  # Issue #102: settled once
+                self._log(f"{task_id}: launch {launch} is not in flight (already settled): nothing is applied twice")
+                return
             actions = apply_outcome(rec, task, outcome, self.cfg, now, launch)
             if rec.attention and outcome.evidence.get("blocking_run_tags"):
                 rec.attention["blocking_run_tags"] = list(outcome.evidence["blocking_run_tags"])
             if rec.in_flight and (launch is None or rec.in_flight.get("launch") == launch):
                 rec.in_flight = None
+            self.store.save_record("scheduling", rec)  # Issue #102: the whole settlement first (finish_retry)
             if actions["ready"] and task.state is TaskState.FAILED:
                 transition_task(task, TaskState.READY, f"worker service: retry scheduled after a {outcome.category} "
                                                        "failure")
                 self.store.save_task(task)
-            self.store.save_record("scheduling", rec)
             kind = "worker-attention-required" if rec.attention else _OUTCOME_EVENTS.get(outcome.category,
                                                                                           "worker-outcome")
             self.store.append_event(kind, task=task_id, category=outcome.category, reason=scrub(outcome.reason, 500),

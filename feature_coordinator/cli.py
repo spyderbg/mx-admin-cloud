@@ -134,7 +134,8 @@ def cmd_config(args: argparse.Namespace, config: ProjectConfig) -> int:
     _print(f"  worker service: {'ENABLED' if w.autonomous_enabled else 'disabled'}; max_parallel {w.max_parallel}; "
            f"launches/task {w.max_launches_per_task}; transient {w.transient_max_attempts}x "
            f"({w.transient_initial_delay_seconds}-{w.transient_max_delay_seconds}s); subscription "
-           f"{w.subscription_max_rechecks}x{w.subscription_recheck_interval_seconds}s; validation auto-fix "
+           f"{w.subscription_max_rechecks}x{w.subscription_recheck_interval_seconds}s within "
+           f"{w.subscription_max_wait_seconds}s; validation auto-fix "
            f"{'on' if w.validation_auto_fix_enabled else 'off'}")
     return 0 if same else 1
 

@@ -164,7 +164,7 @@ Eligible tasks are taken in dependency order. Only an **activated** feature is c
 
 **W4.6.1 R2 AI review.** With `github.review.enabled`, a review step follows the publication pass (at most every `github.review.poll_interval_seconds`, never while paused). For a verified Draft PR it starts ONE separate reviewer process (Claude Code, subscription, no tools; `github review exec`), never waits for it, and collects its result on a later cycle: R1's validation, re-check and one advisory PR comment. The service shows **WAITING** while a review runs, waits for the reviewer or requests changes, and **NEEDS_ATTENTION** for an ERROR review; `worker status`, `health`, `waiting` and `attention` list the reviews. Pause cancels a running reviewer (its attempt is given back); a graceful stop asks it to stop and waits for it. The service never merges, approves or marks a PR ready ([github-intake §13.7](github-intake.md#137-automatic-review-by-the-worker-service-r2)).
 
-**W4.8.2 subscription recovery.** With `github.review.subscription_recovery` (off by default), a reviewer run in which Claude Code reported an exhausted subscription uses no attempt. The SAME review waits until the reset (the CLI's `resetsAt`, else its "resets 10:50am (Europe/Sofia)" notice, else `worker.retry.subscription.recheck_interval_seconds`) and resumes by itself from a fresh binding. No other reviewer request is made before then. The service is **WAITING** (`waiting-subscription`), not unhealthy. The wait is bounded by the review's own `github.review.subscription_max_rechecks` (36, i.e. 9 h at the 900 s interval; the task budget `max_rechecks` below is unchanged) and `github.review.subscription_max_wait_seconds`; beyond them the review is ERROR and needs an operator ([github-intake §13.8](github-intake.md#138-subscription-exhaustion-during-the-review-w482)).
+**W4.8.2 subscription recovery.** With `github.review.subscription_recovery` (off by default), a reviewer run in which Claude Code reported an exhausted subscription uses no attempt. The SAME review waits until the reset (the CLI's `resetsAt`, else its "resets 10:50am (Europe/Sofia)" notice, else `worker.retry.subscription.recheck_interval_seconds`) and resumes by itself from a fresh binding. No other reviewer request is made before then. The service is **WAITING** (`waiting-subscription`), not unhealthy. The wait is bounded by the review's own `github.review.subscription_max_rechecks` (36, i.e. 9 h at the 900 s interval; tasks have their own budget, §7.2) and `github.review.subscription_max_wait_seconds`; beyond them the review is ERROR and needs an operator ([github-intake §13.8](github-intake.md#138-subscription-exhaustion-during-the-review-w482)).
 
 **Issue #96 planning recovery.** With `github.planning.subscription_recovery` (off by default), a planner run in which Claude Code reported an exhausted subscription uses no attempt. The SAME `worker:plan` request waits until the reset, under the same timing rule as the review, and no planner runs for any Issue before then. It then resumes by itself once the request checks hold again. The service is **WAITING**, and healthy. The wait is bounded by planning's own `github.planning.subscription_max_rechecks` (36) and `subscription_max_wait_seconds`; beyond them the request needs an operator ([github-intake §12.14](github-intake.md#1214-subscription-exhaustion-during-planning-issue-96)).
 
@@ -177,14 +177,14 @@ Eligible tasks are taken in dependency order. Only an **activated** feature is c
 A second launch follows only an outcome §7 already retries by itself (transient, subscription, interrupted, cancelled). Failed gates or an integrity failure hold the task as for any task: `worker reset-retries` lets the agent try again within the same attempt while it has launches left. A PR a person merged or closed ends the attempt before its agent starts again; publication then verifies the merge as usual. An exhausted budget, a failed push or revalidation, or an agent that changed nothing is **NEEDS_ATTENTION**, with the PR, branch, commits and records kept. Publication waits while an attempt is open. The service never merges ([github-intake §14](github-intake.md#14-autonomous-pr-repair-w481)).
 
 **Pre-launch checks**, made without a model request:
-- the launch budget (`max_launches_per_task`, default 10, all categories together);
+- the ordinary launch budget (`max_launches_per_task`, default 10, all categories together; Issue #102: a launch exempted for a verified subscription limit does not count, §7.2), and a pending subscription retry's recovery deadline;
 - the CLI and its required flags (`probe_runner`);
 - the subscription login (`check_subscription`: never an API key);
 - the task's W3 checkpoint consistency.
 
 A failure here is classified like a launch outcome, and no agent starts.
 
-**Write-ahead.** `launches += 1` and an `in_flight` marker are saved **before** the spawn. The marker records the launch number, service instance, time and launch tag (`FC_WORKER_LAUNCH`). A crash at any point therefore leaves the launch counted. A crash cannot refund the budget or produce an uncounted second launch (test Q).
+**Write-ahead.** `launches += 1` and an `in_flight` marker are saved **before** the spawn. The marker records the launch number, service instance, time and launch tag (`FC_WORKER_LAUNCH`), and (Issue #102) the launch's baseline: the feature branch head, a digest of the task's checkpoints (ids and statuses), a digest of the uncommitted files outside the task's authorized paths per owning role (other roles' and unowned paths, by content), and what attribution needs (the event mark, the other roles holding a claim). A crash at any point therefore leaves the launch counted. A crash cannot refund the budget or produce an uncounted second launch (test Q). The launch number is the launch's identity and is never reused (§7.2).
 
 **Watching the launch.** The service:
 - refreshes its own heartbeat;
@@ -208,7 +208,7 @@ If the launch process died **holding its claim**, the outcome is `interrupted`. 
 | Category | Examples | Policy |
 | --- | --- | --- |
 | A **transient** | ECONNRESET/ETIMEDOUT, socket hang up, overloaded, HTTP 502/503/504/529, agent timeout, CLI temporarily missing, commit/verification deferred | Retry with backoff, `transient.max_attempts` (3), then NEEDS_ATTENTION |
-| B **subscription** | Claude Code (Issue #100): the limit its own stream-json envelope reported for this launch's failed run (`usage_limit_reached`, §7.1). Codex and other runners: "usage limit reached", "hit your usage limit", quota exhausted, out of credits | WAIT for the reported reset or a conservative recheck, `subscription.max_rechecks` (16), then NEEDS_ATTENTION. Never another provider, model or billing method |
+| B **subscription** | Claude Code (Issue #100): the limit its own stream-json envelope reported for this launch's failed run (`usage_limit_reached`, §7.1). Codex and other runners: "usage limit reached", "hit your usage limit", quota exhausted, out of credits | WAIT for the reported reset plus 60 s or a conservative recheck, within the task's recovery window (§7.2: `subscription.max_rechecks` (36) and `max_wait_seconds` (7 days) from the first notice), then NEEDS_ATTENTION. Never another provider, model or billing method |
 | C **validation** | "gates failed: […]" (a gate ran and failed) | NEEDS_ATTENTION by default. Optional auto-fix (off): redo the last step of a multi-step task, `validation.max_attempts` (2) |
 | D **critical** | API-key authentication, unknown auth method, model substitution, rejected changes (paths, symlinks), workspace/identity mismatch, Git conflicts, branch rewrite, foreign commits, unreadable state, launch budget exhausted, surviving agent processes; "gates could not run: […] (cause)": a required gate was blocked or errored (its sandbox or tool unavailable), so the code was never judged (W4.2.1: never treated as validation, never an AI redo) | NEEDS_ATTENTION at once, never retried |
 | **unknown** | Anything else | NEEDS_ATTENTION at once (fails closed) |
@@ -221,7 +221,8 @@ The patterns are deliberately narrow, and an unmatched message is `unknown`. The
 **Backoff.** The delay is `initial · 2^(n−1)`, capped at `max_delay` (defaults 60 s → 1800 s).
 
 **Persistence.** Each task has a `scheduling/<task>.json` record (schema v1, strict, revision-checked). It holds:
-- `launches`;
+- `launches`, every launch ever (Issue #102: the launch identity, never decremented, reused or reset);
+- `charge_base`, `exempt` and `subscription` (Issue #102, §7.2; written only once used): the ordinary charges and the subscription recovery window;
 - `attempts` per category;
 - `next_attempt_at`;
 - `waiting` (category, reason, since, until);
@@ -246,9 +247,9 @@ All of it survives restarts. A new service instance does not launch before `next
 
 **Retry requeue.** A retryable `FAILED` task is moved back to `READY` by the service (transition `failed → ready`, reason "worker service: retry scheduled after a … failure").
 
-**Reset.** `python -m feature_coordinator worker reset-retries TASK --apply` is the operator's explicit decision. It clears budgets, waits and attention, and moves a `FAILED` task back to `READY`. It is recorded in history and as the event `worker-retries-reset`.
+**Reset.** `python -m feature_coordinator worker reset-retries TASK --apply` is the operator's explicit decision. It clears budgets, waits and attention, and moves a `FAILED` task back to `READY`. It is recorded in history and as the event `worker-retries-reset`. Issue #102: it also ends the subscription recovery window and starts the ordinary budget again (`charge_base = launches`), but `launches` itself goes on, so launch numbers are never reused (before Issue #102 it was set back to 0).
 
-**Subscriptions.** For a Claude Code launch, the reset time comes from the CLI's own envelope (§7.1). For Codex and the other runners it comes from the text form `limit reached|<epoch>`. When that time lies within 7 days, the service waits until then. Otherwise it rechecks every `recheck_interval_seconds` (900). While waiting, the task stays `READY`, the service is `WAITING`, and nothing launches.
+**Subscriptions.** For a Claude Code launch, the reset time comes from the CLI's own envelope (§7.1). For Codex and the other runners it comes from the text form `limit reached|<epoch>`. When that time lies within `max_wait_seconds` (7 days), the service waits until 60 s after it (Issue #102). Otherwise it rechecks every `recheck_interval_seconds` (900). While waiting, the task stays `READY`, the service is `WAITING`, and nothing launches. The task's recovery window bounds it (§7.2).
 
 On the next attempt, the W3 checkpoints mean the task **continues with its next step**. Completed steps are not redone (test E: steps 1 and 2 are kept and only the interrupted step 2 runs again). Provider, model and authentication never change: the test asserts every launch used `claude` with the configured model.
 
@@ -256,7 +257,7 @@ Before every launch with the native-cli backend (the default), `check_subscripti
 
 ### 7.1 Claude Code subscription limits in task execution (Issue #100)
 
-> Status: **implemented and tested offline only** (fake CLIs, simulated clock; no model call, no subscription use). No new configuration key; the task policy, its defaults and its records are unchanged.
+> Status: **implemented and tested offline only** (fake CLIs, simulated clock; no model call, no subscription use). No new configuration key; the task policy, its defaults and its records were unchanged by Issue #100 (Issue #102 changed them: §7.2).
 
 **Why.** Claude Code reports an exhausted subscription as "You've hit your 5-hour limit · resets 1:50pm (Europe/Sofia)". The W4 pattern above does not match that text, so a task that hit it was `unknown` and needed an operator. The pattern also read text the model wrote: a model message that said "usage limit reached", in a failed run or in an earlier step of the launch, could make an unrelated failure a subscription wait.
 
@@ -289,20 +290,140 @@ The text patterns are never applied to a launch whose marker says `structured: t
 - the service's integrity checks before any classification (surviving agent processes, a rewritten branch, foreign commits, unexplained changes outside the role's paths, checkpoint conflicts, a claim still held);
 - the watchdog: a launch it stopped as hung is `transient`, also when the run reported a limit. This applies to every runner, and both in the service's own judgement and when an earlier instance's launch is settled at startup.
 
-**Timing (unchanged policy).** The outcome is the existing `subscription` outcome, scheduled by `apply_outcome`. The reset time is chosen in this order:
+**Timing.** The outcome is the existing `subscription` outcome, scheduled by `apply_outcome`. The reset time is chosen in this order:
 - the CLI's `resetsAt`;
 - else its notice ("resets 1:50pm (Europe/Sofia)"), read in that time zone relative to when the CLI reported it. A time in the past means the next day; a time that has just passed is ambiguous;
 - else none: the conservative `recheck_interval_seconds` (900).
 
-A reset beyond 7 days is not trusted either. Unlike the review and the planner (60 s), the task policy adds no margin after the reset: its timing is unchanged.
+A reset beyond `max_wait_seconds` (7 days) is not trusted either. Since Issue #102 the task policy, like the review and the planner, retries 60 s after a reliable reset (§7.2).
 
 **Persistence and restart.** The wait is the existing `scheduling/<task>.json` record (`next_attempt_at`, `waiting`), with the task `READY`. A restarted service does not launch before `next_attempt_at`. If an instance died after the launch ended but before it applied the outcome, the next instance settles that launch from its durable events: the same wait, and no second launch. Pause holds a due resumption; `worker stop` keeps the schedule for the next start.
 
-**Budget (existing, measured, not changed).** Without a reliable reset, `subscription.max_rechecks` (16) at 900 s would cover 4 h. That is less than a 5-hour window. Every recheck is a real agent launch, though, so `max_launches_per_task` (10) ends it first. A task's first notice is followed by at most 9 rechecks; 2.5 h after it, the 11th launch is refused (`launch budget exhausted`, CRITICAL). Both counters accumulate over the task's life until `worker reset-retries`. Changing these budgets needs a separate decision. A reliable reset time (`resetsAt`, or a readable notice) needs one wait only.
+**Budget.** Before Issue #102, `subscription.max_rechecks` (16) at 900 s would have covered 4 h, but every recheck was an ordinary agent launch, so `max_launches_per_task` (10) ended the fallback 2.5 h after the first notice. Issue #102 gives the task its own recovery budget (§7.2): 36 rechecks (9 h) within 7 days of the first notice, and a recheck that changed nothing uses no ordinary launch. A reliable reset time (`resetsAt`, or a readable notice) needs one wait only.
 
 **Other runners.** Codex, the OpenAI-compatible runner, a disabled role's runner and the in-process runners record no evidence, and their markers say `structured: false`. Their behaviour is unchanged. Recognizing a Codex limit remains a text heuristic over its `turn.failed`/`error` events and final messages, so a model message there can still match. Codex's real limit wording has never been observed. The Claude Code text form `Claude AI usage limit reached|<epoch>` (older CLIs) is no longer recognized for a Claude Code launch: such a run is `unknown` (NEEDS_ATTENTION), which is safe.
 
-**Rollback.** No record format changes: the new event and the marker's new `structured` field are ignored by older code, which then handles a Claude Code limit as `unknown`, as before. A marker without `structured` (written by older code) never binds a limit. A deploy happens only with no launch in flight, so no launch is started by one version and settled by the other.
+**Rollback (Issue #100).** No record format changes: the new event and the marker's new `structured` field are ignored by older code, which then handles a Claude Code limit as `unknown`, as before. A marker without `structured` (written by older code) never binds a limit. A deploy happens only with no launch in flight, so no launch is started by one version and settled by the other. Rolling back past Issue #102 needs the record step in §7.2.
+
+### 7.2 Independent task subscription recovery budget (Issue #102)
+
+> Status: **implemented and tested offline only** (scripted runners and the fake Claude Code CLI, simulated clock; no model call, no subscription use). Code: `task_budget.py` (the policy), `task_launch.py` (the service's side).
+
+**Why.** Every subscription recheck is a real agent launch. Before Issue #102 each one used the ordinary launch budget (`max_launches_per_task`, 10), so a task gave up 2.5 h after the first notice: well inside a 5-hour window. The AI review and the planner already wait 36 rechecks within 7 days.
+
+**Launch identity and budgets** (`scheduling/<task>.json`):
+
+| Field | Meaning |
+| --- | --- |
+| `launches` | Every agent launch, counted by the write-ahead **before** it can start. Its number is the launch's identity: process tag `<instance>.<launch>`, `worker-agent-started` marker, launch log, event binding. Never decremented, reused or reset, not even by `worker reset-retries` |
+| `charge_base` | `launches` at the last operator reset |
+| `exempt` | The launches after `charge_base` exempted from the ordinary budget, ascending and unique |
+| ordinary (derived) | `launches − charge_base − len(exempt)`, checked against `max_launches_per_task` before every launch. The write-ahead charges it, so a crash never refunds anything; only the settlement can exempt a launch |
+| `subscription` | The recovery window: `since` (first notice after the last operator reset), `deadline`, `max_rechecks`, `notices`, the next retry (`until`), `pending` (a subscription retry is due), `exhausted` (why it stopped), the last notice's reset time, source and message |
+
+**Exemption.** A settled launch is exempted only when all of these hold:
+- it is the launch in flight (`in_flight.launch`); the settlement clears `in_flight` in the same write, and the service settles only a launch that is in flight, so a launch is exempted at most once;
+- its outcome is the subscription limit Claude Code's own envelope reported for **this** launch (§7.1, `evidence["subscription_limit"]`). The legacy text heuristics of Codex, the OpenAI-compatible runner and the in-process runners never exempt;
+- nothing outranked the limit: authentication, security, ownership and integrity checks, cancellation, timeouts, the watchdog and gates all win first (§7.1 *Precedence*), so such a launch is never a subscription outcome at all;
+- it is not a repair agent's launch (W4.8.1 keeps its own cap);
+- its **workspace is verified unchanged outside the task's authorized paths**: the uncommitted files of other roles and of unowned paths are exactly as at its write-ahead (paths and content digests per owning role; a link is compared by its target and never followed). Outcomes:
+  - **Unexplained change → integrity failure.** A *new* such file is already one (`service._judge`). An edit of a file that was already uncommitted before the launch is now one too: no role that ran concurrently explains it. The settlement (`task_launch.with_progress`) turns the subscription outcome, structured or legacy, into CRITICAL: operator attention, no automatic retry, and the launch keeps its ordinary charge.
+  - **Concurrent role's change → attributed, not exempt.** The workflow's own attribution rule decides (W2, `workflow._concurrent_roles`): a role that claimed during the launch, or already held a claim at its start. A change in such a role's paths is attributed to it, never an integrity failure, but the exemption is refused (without isolation, nothing tells which agent wrote it). No role explains an unowned path. The Worker service runs in sequential mode, so another role's claim is refused while its launch runs and this case does not arise there.
+  - **Unverifiable → exemption refused, no integrity verdict.** A file there that cannot be read, a checkout that cannot be inspected, or an incomplete baseline: the launch keeps its charge and the wait continues;
+- it made **no progress**: the feature branch head and the task's checkpoints (every checkpoint's id and status) are exactly as at its write-ahead. A launch that created a commit, or completed a step (a checkpoint recorded or settled, a `no-changes` one included), keeps its ordinary charge. So does a launch without a recorded baseline (written by older code).
+
+**Partial authorized work** (operator decision). Uncommitted edits within the task's authorized paths (its role's paths and grants: `classify_uncommitted` → `own`) are not progress. By themselves, they never prevent an exemption.
+- They are never discarded to obtain one: they stay in place while the task waits.
+- The next launch resumes from them through the existing mechanisms: a multi-step task's step prompt lists them (W3, the leftovers of an interrupted attempt), and a single run continues in the role's paths.
+- Only the coordinator's role-scoped commit ever commits them.
+- The operator accepts the bound: up to `max_rechecks` + 1 (37) exempt launches per window may each leave partial uncommitted work. The recheck budget and the 7-day deadline still end the recovery.
+
+The history entry of every subscription outcome says why: `charge: exempt` or `charge: ordinary: <reason>`. Completed checkpoints are never touched; the next launch continues with the remaining steps.
+
+**Recovery window.** It uses the shared timing (`subscription_limit.retry_at`, as the review and the planner):
+- **Reliable reset** (Claude Code's `resetsAt` or its readable notice; for the other runners `limit reached|<epoch>`) within `max_wait_seconds`: the retry is 60 s after it.
+- **No reliable reset:** the retry is `recheck_interval_seconds` (900 s, at least 60 s) after the notice.
+
+The task needs an operator (SUBSCRIPTION attention, `worker reset-retries` after checking the subscription) when any of these holds:
+- **Rechecks:** still exhausted at the last of `max_rechecks` rechecks (36: the first notice plus 36 rechecks; at the 900 s interval the last is exactly 9 h after the first notice, and a subscription back by then still recovers).
+- **Window:** a next retry later than `max_wait_seconds` (7 days) after the first notice. A retry exactly at the deadline is still allowed.
+- **Pending retry refused:** right before a pending retry would start, the whole recovery policy in force is checked again (`task_budget.pending_problem`, from `task_launch.launch_refusal`). The retry never starts when any of these holds:
+  - recovery was disabled meanwhile (`worker.retry.enabled` or `worker.retry.subscription.enabled`);
+  - the recheck it would be lies beyond `max_rechecks` (reduced meanwhile). With N notices so far the pending retry is recheck N, so the last permitted recheck (N = `max_rechecks`) still starts;
+  - the deadline passed before it could start (the service was paused, stopped or down meanwhile), or the retry's time lies beyond a deadline that was shortened meanwhile;
+  - its first notice could not be established (a migrated older record, below).
+
+  A refused retry uses no launch identity, ordinary charge, subscription notice or failure count. Its history entry has no launch, and its `worker-attention-required` event says `launch: null`. Health shows the task as needing attention, with the reason and the operator action, even before the service records it. Re-enabling recovery later starts nothing: the operator decides (`worker reset-retries`).
+
+The bounds are fixed at the first notice; a configuration change can only shorten a running window. The service writes shortened bounds (`deadline`, `max_rechecks`) into the window at its next cycle, and at startup even while paused (`task_launch.recovery_record`). A later restart with a larger configuration therefore never extends them. Every subscription outcome counts in the window, structured or legacy. The window survives restarts, pause, stop, cancellation, an unavailable runner and repeated limits. Only `worker reset-retries` starts a new one; a restart never resets anything. A retry stays pending, so the deadline is checked before every later launch, until a launch completes its work (verified, failed gates, or a dependency); a cancelled, interrupted or transient launch does not end it. Per task, between two operator resets, at the defaults:
+- at most `max_launches_per_task` + `max_rechecks` + 1 = 47 launches (10 ordinary, at most 37 exempt);
+- no wait beyond 7 days after the first notice.
+
+**Persistence and crash consistency.** One scheduling record write holds the whole settlement: the exemption, the window, the wait or attention, the category counter, the history entry, and `in_flight` cleared. It is written **before** the task's `failed → ready` transition. A crash between the two leaves a `FAILED` task whose record schedules a retry; the next cycle makes it `READY` once (`worker-settlement-completed`), never early. A crash before the write leaves the launch in flight, and it is settled from its durable events after the restart, exactly once. A crash after the write-ahead and before the spawn is `interrupted`; the launch stays charged and its number is not reused. Each of these boundaries is fault-injected in `test_fc_task_subscription_budget.py`.
+
+**Reporting.** For each task, `worker status`, `worker waiting` and `worker attention` print one line:
+
+```
+launches 22 (ordinary 0/10, 10 left; subscription-exempt 22); subscription rechecks 21/36 (15 left), first notice …, deadline … (…s left); next retry …
+```
+
+`worker health --json` gives the same as `budget`: `total_launches`, `ordinary_used`, `ordinary_limit`, `ordinary_remaining`, `exempt_launches`, and `subscription` (`first_notice`, `deadline`, `notices`, `rechecks_used`, `rechecks_limit`, `rechecks_remaining`, `next_retry`, `elapsed_seconds`, `remaining_seconds`, `pending`, `expired`, `exhausted`, `refused`, `legacy`, `unverified`). `refused` says why the policy in force refuses the pending retry (`null`: it does not). A task whose window is exhausted, or whose pending retry is refused, is `needs-attention`, never healthy waiting, and `worker health` exits 1. `worker attention` prints the reason and the action (`worker reset-retries` after checking the subscription), and the budget line ends in `REFUSED (needs an operator): <why>`.
+
+**Automatic PR Repair (W4.8.1, unchanged).** A repair agent's launch is never exempted. The attempt's own budget, `github.repair.max_launches_per_attempt` (2, ceiling 2), is counted in the same write-ahead and never refunded; `max_launches_per_task` is not consulted for it, as before. A repair agent therefore gets through a subscription limit only if its second launch finds the subscription available; otherwise the attempt's third launch is refused and the task needs an operator. The window and the deadline also apply to it, which only makes it stricter. Widening repair execution needs a separate decision.
+
+**Configuration.**
+- `worker.retry.subscription.max_rechecks`: the default is now 36 (was 16). An explicit value, such as an existing `16`, is kept.
+- `worker.retry.subscription.max_wait_seconds`: new, default 604800, validated to 3600..691200.
+- `recheck_interval_seconds` (900) and `max_launches_per_task` (10) are unchanged.
+
+A configuration without the new key loads unchanged, but one that sets it is refused by older code (unknown worker key).
+
+**Compatibility and migration.**
+- A record written before Issue #102 loads unchanged. The missing fields mean no reset since, no exemption and no window, so every historical launch stays charged; no exemption is ever inferred.
+- If such a record already counted subscription outcomes (`attempts.subscription`, N since its last operator reset), they seed the window conservatively (`legacy: true`): no exemption is inferred, the N notices count, and the first notice comes from durable evidence only. The sources are its history after the last `operator-reset` entry, the event log's subscription outcomes of the task after its last `worker-retries-reset`, and its wait. Only a source that shows all N counts, and `since` is the earliest time there (never later than the real first notice). When no source shows all N, the first notice cannot be established and no fresh window is assumed: the window is `unverified`, with no time left, and the task needs an operator.
+- A record with a **pending** subscription retry (its wait is `subscription`) is migrated before that retry can start: at the service's first cycle, also at startup (`migrated` records when, `until` the retry's time). Its retry then passes the same checks as any other (above). An expired window, a recheck beyond `max_rechecks` or an unestablished first notice never starts an agent; a window within its bounds resumes at the retry's time.
+- A record without a pending subscription retry stays untouched, so older code still reads it; its next notice seeds the window from its history in the same way. Tasks without a pending subscription retry run as before.
+- An `in_flight` launch written by older code has no baseline and is never exempted.
+- The new fields are written only once used (a reset, an exemption, a window). A record untouched by them stays byte-compatible, so older, strict code still reads it.
+- Behaviour changes for every task:
+  - `worker reset-retries` no longer zeroes `launches`;
+  - a reliable reset gets the 60 s margin, for the legacy `limit reached|<epoch>` form too;
+  - a recheck interval below 60 s is raised to 60 s.
+- Deploy only with no launch in flight (as before), and with the Worker stopped.
+
+**Rollback (exact procedure).**
+1. `python -m feature_coordinator worker stop`, then wait until `worker status` shows OFFLINE.
+2. Confirm that no launch is in flight: `grep -l '"in_flight": {' STATE/scheduling/*.json` prints nothing.
+3. Remove the three new fields from every record that has them. Everything else is kept, including the revision:
+
+   ```bash
+   python3 - STATE <<'EOF'
+   import json, pathlib, sys
+   for path in sorted(pathlib.Path(sys.argv[1], "scheduling").glob("*.json")):
+       data = json.loads(path.read_text(encoding="utf-8"))
+       if {"charge_base", "exempt", "subscription"} & data.keys():
+           for key in ("charge_base", "exempt", "subscription"):
+               data.pop(key, None)
+           path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+           print("stripped", path.name)
+   EOF
+   ```
+
+   A record migrated with a pending retry is one of them. Older code then charges every launch in `launches` (conservative). A task whose total reached `max_launches_per_task` needs `worker reset-retries` before it runs again. The window is dropped; older code bounds subscription waits by `attempts.subscription` and its own `max_rechecks`.
+4. Remove `worker.retry.subscription.max_wait_seconds` from the project configuration. To keep the old recheck budget, set `max_rechecks: 16` explicitly, or rely on the older default.
+5. Deploy the older code and start the Worker.
+
+A record left unstripped is refused by older code (unknown fields): only its task is held, as an unreadable record, until it is stripped.
+
+**Limitations.**
+- **Per task, not per episode.** The budget lasts between operator resets. A task that recovered and hits a limit again days later shares its first window, so it may need `worker reset-retries` sooner than a fresh task.
+- **Production `max_launches_per_task: 1`.** A launch that has already completed a step or created a commit before the limit keeps its ordinary charge. In production it can therefore still exhaust the ordinary launch budget: its recheck is refused (CRITICAL, launch budget exhausted), as before Issue #102. This concerns a multi-step task whose launch completed a step; a launch that only left uncommitted edits within its paths is exempt (above).
+- **What the exemption checks see.** They see the checkout only: the branch, the checkpoint record, and the uncommitted files outside the task's paths. Git-ignored files and changes outside the checkout are not seen; the agent's sandbox confines its tools. Partial uncommitted work within the task's paths is deliberately not progress, and the window bounds it.
+- **Integrity scope of the content comparison.** It runs at the settlement of a subscription limit only: an edit of an already uncommitted file outside the paths during a launch that ended otherwise is left to the existing checks. Those are the service's new-path check and, in production, the native backend's per-run comparison by content, which rejects the run and holds the checkout. Changes are compared per owning role, so a role's paths are judged as a whole. A change inside a concurrent role's paths cannot be told apart from this agent's (the native backend's documented limitation; the Worker service admits no concurrent role).
+- **Legacy runners.** Legacy text-only limits are counted in the window but never exempted. For Codex and the other runners, the ordinary budget still ends the fallback first (2.5 h at the defaults).
+- **Repair.** The repair cap allows a repair agent one recheck per attempt (above).
+- **No shared availability.** There is no unified subscription availability yet: the task, the AI review and the planner each wait and recheck on their own schedule and budget.
+- **Clock.** The service's clock governs: a forward jump can end a window early, and the deadline never moves later.
 
 ## 8. Recovery
 
@@ -379,7 +500,7 @@ After the deadline (`recovery.stop_orphans_after_deadline`, default true), it st
 **Retries after a termination.**
 - A hung agent (agent deadline) or a hung launch (watchdog) is **transient**: exponential backoff and `retry.transient.max_attempts`, then NEEDS_ATTENTION.
 - A crash or restart is `interrupted`, a graceful stop is `cancelled`; neither uses the budget.
-- Launches stay counted in every case (`max_launches_per_task`).
+- Launches stay counted in every case (`launches`, and the ordinary budget `max_launches_per_task`; only a verified subscription limit without progress is exempt from the latter, §7.2).
 - Budgets are never reset by a restart.
 - Completed W3 checkpoints are kept, and the task resumes at the interrupted step.
 
@@ -428,7 +549,7 @@ After the deadline (`recovery.stop_orphans_after_deadline`, default true), it st
 | `python -m feature_coordinator worker pause [--reason R]` / `resume` | Stop / restart scheduling new work. An active agent finishes its bounded run. SIGUSR1 wakes the service at once |
 | `python -m feature_coordinator worker stop` | Graceful stop: SIGTERM to the verified service process. It cancels the active agent (completed checkpoints stay; the interrupted step runs again later) and exits 0 |
 | `python -m feature_coordinator worker stop --after-current` | Let the active task finish, then exit (nothing new starts) |
-| `python -m feature_coordinator worker reset-retries TASK [--apply]` | Clear a task's budgets, waits and attention (dry run without `--apply`) |
+| `python -m feature_coordinator worker reset-retries TASK [--apply]` | Clear a task's budgets, waits, attention and subscription recovery window (dry run without `--apply`); the launch count goes on (§7.2) |
 | `python -m feature_coordinator [--state-dir DIR] [--project-config FILE] [--tracker github] worker systemd-unit [--config FILE]` | Print the unit for this checkout. `--config` defaults to the global `--project-config` (two different files are refused); an explicit `--state-dir` and `--tracker` are kept in `ExecStart` (without them: the default state directory and the local tracker). Nothing is installed |
 
 Control commands write `flags/worker-control.json` and signal only the **recorded** service process, after re-verifying its identity. The request stays recorded either way:
@@ -524,7 +645,7 @@ What is never logged:
 **Retention (guidance).** Growth comes from four places:
 - **the journal**, bounded by journald (`SystemMaxUse`);
 - **`events.jsonl`** (append-only): about 2.4 KB per launch in the soak, 107 KB and 658 events for 45 launches;
-- **`logs/work-<task>.<launch>.log`**, at most `max_launches_per_task` per task;
+- **`logs/work-<task>.<launch>.log`**, one per launch: at most `max_launches_per_task` ordinary launches plus `subscription.max_rechecks` + 1 exempt ones per task between operator resets (§7.2);
 - **`runs/<task>.<n>/`**, the W2 run directories. **These keep the agent CLI's full output stream (a transcript) as evidence.** That is pre-existing W2 behaviour, not changed in W4. The fake agents used about 19 KB per run; real agents write far more.
 
 Prune `runs/` and `logs/` only for **integrated** features with no attention record and no unresolved recovery. Never prune for a task in NEEDS_ATTENTION or with a pending checkpoint. Archive `events.jsonl` at a quiet time (service stopped). No automatic deletion is implemented.
@@ -539,11 +660,11 @@ worker:
   max_parallel: 1                    # service: must be 1; `work` default
   idle_poll_seconds: 30
   heartbeat_seconds: 30
-  max_launches_per_task: 10          # hard cap, all categories
+  max_launches_per_task: 10          # ordinary launches, all categories (a verified limit without progress: exempt)
   retry:
     enabled: true
     transient: {max_attempts: 3, initial_delay_seconds: 60, max_delay_seconds: 1800}
-    subscription: {enabled: true, recheck_interval_seconds: 900, max_rechecks: 16}
+    subscription: {enabled: true, recheck_interval_seconds: 900, max_rechecks: 36, max_wait_seconds: 604800}
     validation: {auto_fix_enabled: false, max_attempts: 2}
   recovery: {auto_recover_safe: true, stop_on_conflict: true, stop_orphans_after_deadline: true}
   startup: {failure_limit: 3}
@@ -566,6 +687,28 @@ worker:
 - **N** explicit parallel mode (a rendezvous proves real overlap), while the service still refuses parallelism;
 - **O** idle: no unapproved work, one bounded sleep per cycle;
 - **operations and safety:** disabled mode refused; read-only status and health (state files byte-identical); reset; secrets redacted; per-task isolation of broken state; a failing cycle; the **accelerated long run** (four tasks with transient and subscription failures, a pause, a restart and an attention case; invariants checked after every cycle).
+
+**Issue #102: `test_fc_task_subscription_budget.py`** (85 tests, in-process, simulated clock; the publication rig for the repair case). Covered:
+- **recovery:** a fallback recovery 5.5 h after the first notice with the ordinary budget still 10 (22 exempt rechecks, one ordinary launch); all 36 rechecks and the exact 9-hour boundary, which still recovers, and attention one recheck later, also after a restart 30 days on; a reliable reset plus 60 s; the 7-day window, including a retry exactly at the deadline; a reset beyond the window not trusted; configuration changes that only ever shorten a running window;
+- **restart and resume after the deadline:** no retry, SUBSCRIPTION attention, and health not healthy even before the service records it; also after a cancelled retry, or a transient retry after a temporarily unavailable provider;
+- **partial authorized work:** with production `max_launches_per_task: 1`, a launch that edited its own files and then hit a genuine limit is exempt; the edits stay in place, and the same task resumes from them after the reset and commits them. Repeated limits with partial edits are ended by the 36 rechecks or the deadline, never by the ordinary budget, and every edit is kept. A completed step without a commit, and a commit alone, are progress. An edit of an already uncommitted file of another role or of an unowned path, and a retargeted outside link, are integrity failures: CRITICAL attention, no retry even 8 days on, the ordinary charge kept. The same holds for a legacy text-only limit. A new outside file is an integrity failure too. Untouched outside files and an unchanged link (never followed) keep the exemption. A concurrent role's change, by a claim during the launch or one held at its start, is attributed to it: no integrity failure, no exemption. An earlier, finished run explains nothing, and no role explains an unowned path. The Worker service refuses another role's claim during its launch (sequential mode). An unreadable outside file, or an incomplete baseline, refuses the exemption without an integrity verdict. Two restarts after a crash before the settlement write keep the edits and the window, with no duplicate launch or refund;
+- **the ordinary budget:** still enforced (transient failures; exempt limits, one after a partial edit, do not count); legacy text-only evidence never exempted; mixed ordinary and subscription failures sharing one window; a multi-step launch that completed a step keeps its charge, while its immediate recheck is exempt and completed steps never run again;
+- **pause, stop, cancellation, an unavailable provider and reset-retries:** the window survives the first four; a cancelled retry keeps its charge; a reset starts new budgets while launch numbers go on; unique launch identities across exemptions, resets and a crash before the spawn;
+- **fault injection** (`SimulatedCrash`) at each new persistence boundary: before the settlement write, between the settlement and the task's transition, before the settlement's event, and while completing an interrupted settlement. Also a duplicate settlement, an in-flight launch written by older code, an uninspectable checkout, and progress judged only against the launch in flight;
+- **records:** an older record read conservatively and written back compatibly; its subscription count seeding the window; the strict reader refusing malformed budget fields; an unreadable record holding only its task;
+- **configuration:** the documented example; an explicit `max_rechecks: 16` kept; `max_wait_seconds` validation;
+- **reporting:** status, waiting, health `--json` and attention, and the exhausted case;
+- **other budgets:** the AI review and the planner keep their own budgets and cooldowns; a repair agent's launches are marked and never exempted, and end at the repair cap (2 of 2) with production `max_launches_per_task: 1`, also when it left partial edits within its paths;
+- **rollback:** the procedure documented in §7.2 run on a real state directory.
+
+**PR #103 review: `test_fc_task_subscription_pending.py`** (38 tests, in-process, simulated clock). Covered:
+- **the policy in force before a pending retry:** recovery disabled while the task waits (subscription recovery, then the general retry policy) starts no agent after a restart, nor 8 days later with recovery enabled again. A `max_rechecks` reduced below the pending recheck refuses it, while the exact last permitted recheck still runs and recovers. Shortened bounds are written at a paused restart, and a restart with the longer configuration after the shortened deadline starts nothing. A deadline shortened before the retry's time is reported at once and refused at that time. Unit tables cover every boundary;
+- **nothing consumed:** a refused retry takes no launch number (after `reset-retries` the next launch is the next number), no ordinary charge, no notice and no failure count;
+- **reporting:** health (reason, action, `refused`) before the service refuses; `worker attention`, `status` and `health` at their default configuration; attention and `waiting` after the refusal;
+- **legacy records:** a pending retry beyond its deadline, beyond `max_rechecks`, with a first notice its evidence does not show, or with older notices only before an operator reset starts no agent. One within its bounds resumes at its time: first notice from its history, the event log, after an operator reset, or its wait alone. A migration happens once, infers no exemption and keeps the retry's time. An unestablished first notice never gets a window from now. A legacy count its history no longer shows needs an operator at its next notice;
+- **unaffected:** a fresh task under the tightest policy with recovery off; a legacy record whose pending retry is transient (never migrated, still readable by older code); a recovered window past its deadline.
+
+The existing suites were updated only where Issue #102 changes behaviour by design: the 60 s margin after a reliable reset, the default of 36 rechecks, and `reset-retries` keeping `launches`.
 
 **`test_fc_service_process.py`** (11 tests). It uses real `python -m feature_coordinator worker start` processes, the native-cli backend with the fake agent CLI, real Git, signals and SIGKILLs:
 - **C** service and launch SIGKILLed at a step boundary: the restart resumes with only step 3, and the launch is counted twice;
@@ -748,7 +891,8 @@ The steps match tests E and A and the soak run. The example is **not** a real-ag
   - **Affected:** the optional `execution_backend: bwrap` with Codex, because Codex's own command sandbox would be nested inside ours. `test_fc_launchers.py::test_codex_own_sandbox_works_nested_inside_ours` is skipped there with an explicit reason, but only when a probe in the same Frontend sandbox demonstrates the restriction; any other failure still fails it ([agent-ownership §5](agent-ownership.md#5-residual-risks-operator-decisions-in-phase-status), item 6).
   - **Not affected:** the default `native-cli` backend, which runs the agents outside the coordinator's sandbox, and the gates, which are top-level sandboxes.
   - **Not exercised by real agents:** Codex's command sandbox under `native-cli`. In W4.2, Codex ran no shell command; it made one file change.
-- **Subscription reset times** are trusted only in the machine-readable `|<epoch>` form. Otherwise the service rechecks conservatively.
+- **Subscription reset times** are trusted only in the machine-readable `|<epoch>` form (Codex and the other runners) or from Claude Code's own envelope (§7.1). Otherwise the service rechecks conservatively.
+- **The subscription recovery budget (Issue #102)** is per task between operator resets, not per episode, and has the limitations listed in §7.2.
 - **Watchdog limits** (W4.1):
   - The hung-launch threshold is long by design (4630 s by default).
   - A process that clears its environment *and* leaves its session cannot be found by run tag (no cgroup tracking without systemd).

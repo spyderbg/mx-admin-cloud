@@ -260,9 +260,9 @@ def test_the_retry_rule_is_shared_with_the_task_policy() -> None:
     assert retry_at(None, 1000.0, interval_seconds=900, horizon_seconds=7200) == (1900.0, False)
     assert retry_at(999.0, 1000.0, interval_seconds=900, horizon_seconds=7200) == (1900.0, False)   # in the past
     assert retry_at(9000.0, 1000.0, interval_seconds=900, horizon_seconds=7200) == (1900.0, False)  # too far away
-    worker = default_config().worker  # the W4 task policy decides with it, unchanged
+    worker = default_config().worker  # the W4 task policy decides with it (Issue #102: with the same 60 s margin)
     task = Task(id="t-1", feature_id="f", role="backend", title="t", state=TaskState.FAILED)
-    for reported, expected in ((T0 + 3600, T0 + 3600), (None, T0 + worker.subscription_recheck_interval_seconds),
+    for reported, expected in ((T0 + 3600, T0 + 3660), (None, T0 + worker.subscription_recheck_interval_seconds),
                                (T0 + 8 * 86400, T0 + worker.subscription_recheck_interval_seconds)):
         rec = review_worker_scheduling(task)
         apply_outcome(rec, task, Outcome(SUBSCRIPTION, "limit", retry_at=reported), worker, T0, 1)
@@ -458,9 +458,9 @@ def test_the_wait_is_bounded_by_the_maximum_waiting_time(repo: Path, state_dir: 
 
 
 def test_without_a_reliable_reset_the_default_budget_waits_nine_hours() -> None:
-    """36 rechecks x the 900 s interval: longer than a 5-hour window, still bounded; the task budget is untouched."""
+    """36 rechecks x the 900 s interval: longer than a 5-hour window, still bounded; the task budget is separate."""
     config = recovery()
-    assert (config.github.review.subscription_max_rechecks, config.worker.subscription_max_rechecks) == (36, 16)
+    assert (config.github.review.subscription_max_rechecks, config.worker.subscription_max_rechecks) == (36, 36)
     entry: dict[str, Any] = {"subscription_wait": None}
     now, problem, checks = T0, "", []
     while not problem:
@@ -789,7 +789,7 @@ def test_recovery_is_off_by_default_and_documented() -> None:
     data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))["github"]["review"]
     assert (data["subscription_recovery"], data["subscription_max_wait_seconds"],
             data["subscription_max_rechecks"]) == (False, 604800, 36)
-    assert default_config().worker.subscription_max_rechecks == 16  # the task policy's budget is unchanged
+    assert default_config().worker.subscription_max_rechecks == 36  # Issue #102: the task policy's own budget
     assert recovery().github.review.subscription_recovery is True
 
 
