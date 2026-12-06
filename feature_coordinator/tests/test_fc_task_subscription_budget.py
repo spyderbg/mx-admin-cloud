@@ -945,7 +945,7 @@ def test_status_health_waiting_and_attention_show_the_budgets(repo: Path, state_
                           "first_notice": iso(T0), "deadline": iso(T0 + 7 * DAY), "notices": 1, "rechecks_used": 0,
                           "rechecks_limit": 1, "rechecks_remaining": 1, "next_retry": iso(T0 + RECHECK),
                           "elapsed_seconds": 0, "remaining_seconds": 7 * DAY, "pending": True, "expired": False,
-                          "exhausted": None, "legacy": False}}
+                          "exhausted": None, "refused": None, "legacy": False, "unverified": False}}
     rig.service(until=state_is("NEEDS_ATTENTION"), max_cycles=10).run()  # the only recheck: still exhausted
     rig.clock.now = T0 + RECHECK
     report = health_report(rig.coord.store, rig.config, rig.clock.now)

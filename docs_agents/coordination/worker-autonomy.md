@@ -347,9 +347,15 @@ The history entry of every subscription outcome says why: `charge: exempt` or `c
 The task needs an operator (SUBSCRIPTION attention, `worker reset-retries` after checking the subscription) when any of these holds:
 - **Rechecks:** still exhausted at the last of `max_rechecks` rechecks (36: the first notice plus 36 rechecks; at the 900 s interval the last is exactly 9 h after the first notice, and a subscription back by then still recovers).
 - **Window:** a next retry later than `max_wait_seconds` (7 days) after the first notice. A retry exactly at the deadline is still allowed.
-- **Deadline passed:** a pending retry could not start before the deadline, because the service was paused, stopped or down meanwhile. It is never started; health shows the task as needing attention even before the service records it.
+- **Pending retry refused:** right before a pending retry would start, the whole recovery policy in force is checked again (`task_budget.pending_problem`, from `task_launch.launch_refusal`). The retry never starts when any of these holds:
+  - recovery was disabled meanwhile (`worker.retry.enabled` or `worker.retry.subscription.enabled`);
+  - the recheck it would be lies beyond `max_rechecks` (reduced meanwhile). With N notices so far the pending retry is recheck N, so the last permitted recheck (N = `max_rechecks`) still starts;
+  - the deadline passed before it could start (the service was paused, stopped or down meanwhile), or the retry's time lies beyond a deadline that was shortened meanwhile;
+  - its first notice could not be established (a migrated older record, below).
 
-The bounds are fixed at the first notice; a configuration change can only shorten a running window. Every subscription outcome counts in the window, structured or legacy. The window survives restarts, pause, stop, cancellation, an unavailable runner and repeated limits. Only `worker reset-retries` starts a new one; a restart never resets anything. A retry stays pending, so the deadline is checked before every later launch, until a launch completes its work (verified, failed gates, or a dependency); a cancelled, interrupted or transient launch does not end it. Per task, between two operator resets, at the defaults:
+  A refused retry uses no launch identity, ordinary charge, subscription notice or failure count. Its history entry has no launch, and its `worker-attention-required` event says `launch: null`. Health shows the task as needing attention, with the reason and the operator action, even before the service records it. Re-enabling recovery later starts nothing: the operator decides (`worker reset-retries`).
+
+The bounds are fixed at the first notice; a configuration change can only shorten a running window. The service writes shortened bounds (`deadline`, `max_rechecks`) into the window at its next cycle, and at startup even while paused (`task_launch.recovery_record`). A later restart with a larger configuration therefore never extends them. Every subscription outcome counts in the window, structured or legacy. The window survives restarts, pause, stop, cancellation, an unavailable runner and repeated limits. Only `worker reset-retries` starts a new one; a restart never resets anything. A retry stays pending, so the deadline is checked before every later launch, until a launch completes its work (verified, failed gates, or a dependency); a cancelled, interrupted or transient launch does not end it. Per task, between two operator resets, at the defaults:
 - at most `max_launches_per_task` + `max_rechecks` + 1 = 47 launches (10 ordinary, at most 37 exempt);
 - no wait beyond 7 days after the first notice.
 
@@ -361,7 +367,7 @@ The bounds are fixed at the first notice; a configuration change can only shorte
 launches 22 (ordinary 0/10, 10 left; subscription-exempt 22); subscription rechecks 21/36 (15 left), first notice …, deadline … (…s left); next retry …
 ```
 
-`worker health --json` gives the same as `budget`: `total_launches`, `ordinary_used`, `ordinary_limit`, `ordinary_remaining`, `exempt_launches`, and `subscription` (`first_notice`, `deadline`, `notices`, `rechecks_used`, `rechecks_limit`, `rechecks_remaining`, `next_retry`, `elapsed_seconds`, `remaining_seconds`, `pending`, `expired`, `exhausted`, `legacy`). A task whose window is exhausted, or whose pending retry is past its deadline, is `needs-attention`, never healthy waiting, and `worker health` exits 1.
+`worker health --json` gives the same as `budget`: `total_launches`, `ordinary_used`, `ordinary_limit`, `ordinary_remaining`, `exempt_launches`, and `subscription` (`first_notice`, `deadline`, `notices`, `rechecks_used`, `rechecks_limit`, `rechecks_remaining`, `next_retry`, `elapsed_seconds`, `remaining_seconds`, `pending`, `expired`, `exhausted`, `refused`, `legacy`, `unverified`). `refused` says why the policy in force refuses the pending retry (`null`: it does not). A task whose window is exhausted, or whose pending retry is refused, is `needs-attention`, never healthy waiting, and `worker health` exits 1. `worker attention` prints the reason and the action (`worker reset-retries` after checking the subscription), and the budget line ends in `REFUSED (needs an operator): <why>`.
 
 **Automatic PR Repair (W4.8.1, unchanged).** A repair agent's launch is never exempted. The attempt's own budget, `github.repair.max_launches_per_attempt` (2, ceiling 2), is counted in the same write-ahead and never refunded; `max_launches_per_task` is not consulted for it, as before. A repair agent therefore gets through a subscription limit only if its second launch finds the subscription available; otherwise the attempt's third launch is refused and the task needs an operator. The window and the deadline also apply to it, which only makes it stricter. Widening repair execution needs a separate decision.
 
@@ -374,7 +380,9 @@ A configuration without the new key loads unchanged, but one that sets it is ref
 
 **Compatibility and migration.**
 - A record written before Issue #102 loads unchanged. The missing fields mean no reset since, no exemption and no window, so every historical launch stays charged; no exemption is ever inferred.
-- If such a record already counted subscription outcomes (`attempts.subscription`), its next notice seeds the window conservatively (`legacy: true`): those notices count, and `since` is the earliest time the record still shows.
+- If such a record already counted subscription outcomes (`attempts.subscription`, N since its last operator reset), they seed the window conservatively (`legacy: true`): no exemption is inferred, the N notices count, and the first notice comes from durable evidence only. The sources are its history after the last `operator-reset` entry, the event log's subscription outcomes of the task after its last `worker-retries-reset`, and its wait. Only a source that shows all N counts, and `since` is the earliest time there (never later than the real first notice). When no source shows all N, the first notice cannot be established and no fresh window is assumed: the window is `unverified`, with no time left, and the task needs an operator.
+- A record with a **pending** subscription retry (its wait is `subscription`) is migrated before that retry can start: at the service's first cycle, also at startup (`migrated` records when, `until` the retry's time). Its retry then passes the same checks as any other (above). An expired window, a recheck beyond `max_rechecks` or an unestablished first notice never starts an agent; a window within its bounds resumes at the retry's time.
+- A record without a pending subscription retry stays untouched, so older code still reads it; its next notice seeds the window from its history in the same way. Tasks without a pending subscription retry run as before.
 - An `in_flight` launch written by older code has no baseline and is never exempted.
 - The new fields are written only once used (a reset, an exemption, a window). A record untouched by them stays byte-compatible, so older, strict code still reads it.
 - Behaviour changes for every task:
@@ -401,7 +409,7 @@ A configuration without the new key loads unchanged, but one that sets it is ref
    EOF
    ```
 
-   Older code then charges every launch in `launches` (conservative). A task whose total reached `max_launches_per_task` needs `worker reset-retries` before it runs again. The window is dropped; older code bounds subscription waits by `attempts.subscription` and its own `max_rechecks`.
+   A record migrated with a pending retry is one of them. Older code then charges every launch in `launches` (conservative). A task whose total reached `max_launches_per_task` needs `worker reset-retries` before it runs again. The window is dropped; older code bounds subscription waits by `attempts.subscription` and its own `max_rechecks`.
 4. Remove `worker.retry.subscription.max_wait_seconds` from the project configuration. To keep the old recheck budget, set `max_rechecks: 16` explicitly, or rely on the older default.
 5. Deploy the older code and start the Worker.
 
@@ -692,6 +700,13 @@ worker:
 - **reporting:** status, waiting, health `--json` and attention, and the exhausted case;
 - **other budgets:** the AI review and the planner keep their own budgets and cooldowns; a repair agent's launches are marked and never exempted, and end at the repair cap (2 of 2) with production `max_launches_per_task: 1`, also when it left partial edits within its paths;
 - **rollback:** the procedure documented in §7.2 run on a real state directory.
+
+**PR #103 review: `test_fc_task_subscription_pending.py`** (38 tests, in-process, simulated clock). Covered:
+- **the policy in force before a pending retry:** recovery disabled while the task waits (subscription recovery, then the general retry policy) starts no agent after a restart, nor 8 days later with recovery enabled again. A `max_rechecks` reduced below the pending recheck refuses it, while the exact last permitted recheck still runs and recovers. Shortened bounds are written at a paused restart, and a restart with the longer configuration after the shortened deadline starts nothing. A deadline shortened before the retry's time is reported at once and refused at that time. Unit tables cover every boundary;
+- **nothing consumed:** a refused retry takes no launch number (after `reset-retries` the next launch is the next number), no ordinary charge, no notice and no failure count;
+- **reporting:** health (reason, action, `refused`) before the service refuses; `worker attention`, `status` and `health` at their default configuration; attention and `waiting` after the refusal;
+- **legacy records:** a pending retry beyond its deadline, beyond `max_rechecks`, with a first notice its evidence does not show, or with older notices only before an operator reset starts no agent. One within its bounds resumes at its time: first notice from its history, the event log, after an operator reset, or its wait alone. A migration happens once, infers no exemption and keeps the retry's time. An unestablished first notice never gets a window from now. A legacy count its history no longer shows needs an operator at its next notice;
+- **unaffected:** a fresh task under the tightest policy with recovery off; a legacy record whose pending retry is transient (never migrated, still readable by older code); a recovered window past its deadline.
 
 The existing suites were updated only where Issue #102 changes behaviour by design: the 60 s margin after a reliable reset, the default of 36 rechecks, and `reset-retries` keeping `launches`.
 

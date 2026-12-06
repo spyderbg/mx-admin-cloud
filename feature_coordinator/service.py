@@ -65,7 +65,7 @@ from .errors import ClaimError, CoordinatorError, GitConfigExecutionError, GitOp
 from .locks import FileLock, ProcessIdentity
 from .model import Feature, FeatureState, Task, TaskState, transition_task, utc_now
 from .repair_record import repairing_features
-from .task_launch import begin_launch, finish_retry, launch_refusal, ordinary_used, with_progress
+from .task_launch import begin_launch, finish_retry, launch_refusal, ordinary_used, recovery_record, with_progress
 from .store import atomic_write_json
 from .supervisor import RUN_TAG_ENV, stop_requested, tagged_processes, terminate_pids, wait_for_wake
 from .workspace import workspace_problems
@@ -393,7 +393,7 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
         schedules = {}
         for task_id, task in tasks.items():
             try:
-                schedules[task_id] = load_scheduling(self.store, task)
+                schedules[task_id] = recovery_record(self.store, task, self.cfg, now)  # Issue #102: up to date
             except CoordinatorError as exc:
                 schedules[task_id] = Scheduling(id=task_id, feature_id=task.feature_id, attention={
                     "category": CRITICAL, "reason": scrub(f"unreadable scheduling record: {exc}", 600),
@@ -648,7 +648,7 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
         rec = load_scheduling(self.store, task)
         self._event("worker-task-selected", task=task.id, role=task.role, launches_so_far=rec.launches,
                     ordinary=ordinary_used(rec), attempts=rec.attempts)
-        refused = launch_refusal(self.coord, task, rec, self.cfg, self.clock())  # W4.8.1: repairs; #102: deadline
+        refused = launch_refusal(self.coord, task, rec, self.cfg, self.clock())  # W4.8.1: repairs; #102: policy
         if refused is not None:  # the launch budget (a repair attempt's own); a repair's PR or review changed
             self._apply(task.id, refused, None)
         if refused is not None or self._intake_changed(task):

@@ -215,7 +215,7 @@ def cmd_worker_attention(args: argparse.Namespace, config: ProjectConfig) -> int
         if task.get("budget"):  # Issue #102
             _print(f"  {budget_line(task['budget'])}")
         default = f"see `python -m feature_coordinator recover {task['task']}`"
-        _print(f"  action: {attention.get('action', default)}")
+        _print(f"  action: {attention.get('action') or task.get('action') or default}")
     reviews = [r for r in report.get("reviews", []) if r.get("feature_state") == "review" and r["category"] in (
         "error", "unreadable")]
     for review in reviews:  # W4.6.1 R2: an ERROR review is never retried automatically

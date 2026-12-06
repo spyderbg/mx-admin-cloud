@@ -37,13 +37,19 @@ Recovery window, with the shared timing of subscription_limit.retry_at (as the A
 retry is a reliable reset plus RESET_MARGIN_SECONDS, else `worker.retry.subscription.recheck_interval_seconds` (at
 least MIN_RECHECK_SECONDS). Its bounds are fixed at the first notice, and a configuration change can only shorten them:
 still exhausted at the last of `max_rechecks` rechecks (the first notice, then that many more), a next retry later than
-`max_wait_seconds` after the first notice, or a pending retry that could not start before that deadline (the service
-paused, stopped or down meanwhile: `deadline_problem`) → operator attention (SUBSCRIPTION). Every subscription outcome
-counts, structured or legacy. The window survives restarts, pause, stop, cancellation, an unavailable runner and
-repeated limits; only `worker reset-retries` (`operator_reset`) starts a new one. A retry stays pending, so its
-deadline applies before every later launch, until a launch completes its work (PROVES_AVAILABLE). A record written
-before Issue #102 is migrated conservatively: no exemption is inferred, and its earlier subscription count seeds the
-window (`_legacy_window`).
+`max_wait_seconds` after the first notice → operator attention (SUBSCRIPTION). Every subscription outcome counts,
+structured or legacy. The window survives restarts, pause, stop, cancellation, an unavailable runner and repeated
+limits; only `worker reset-retries` (`operator_reset`) starts a new one. A retry stays pending until a launch completes
+its work (PROVES_AVAILABLE), and the whole policy in force applies right before every launch while it does
+(`pending_problem`, task_launch.launch_refusal): recovery disabled meanwhile, the recheck it would be beyond
+`max_rechecks`, its window's deadline passed (the service paused, stopped or down meanwhile) or earlier than the
+retry's time → it never starts (SUBSCRIPTION attention; REFUSED: no launch, charge, notice or failure counted).
+Bounds the configuration shortens are written into the window before anything is decided from it (`update_window`,
+every cycle of the service), so a later, larger configuration never extends them again.
+A record written before Issue #102 is migrated conservatively: no exemption is inferred, and its earlier subscription
+count seeds the window (`legacy_window`), its first notice taken only from durable evidence that shows all of them —
+else no fresh window is assumed (`unverified`: never retried automatically). One with a pending retry is migrated
+before that retry can start (`update_window`).
 
 Crash consistency: the settlement (charges, exemption, window, wait, attention, history) is ONE scheduling record
 write, made before the task's FAILED → READY transition; task_launch.finish_retry completes a crash between the two.
@@ -52,7 +58,7 @@ write, made before the task's FAILED → READY transition; task_launch.finish_re
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from .subscription_limit import (
     LIMIT_DETAIL, MIN_RECHECK_SECONDS, RESET_MARGIN_SECONDS, SubscriptionLimit, iso, retry_at, scrub,
@@ -61,7 +67,7 @@ from .subscription_limit import (
 SUBSCRIPTION = "subscription"           # autonomy's outcome categories (autonomy imports this module)
 PROGRESS = "launch_progress"            # Outcome.evidence: why the launch made progress ([]: none)
 WORKSPACE = "launch_workspace"          # Outcome.evidence: why its workspace is unverified ([]: verified)
-EXPIRED = "recovery_expired"            # Outcome.evidence of a retry refused after its window's deadline
+REFUSED = "recovery_refused"            # Outcome.evidence of a pending retry refused before its launch
 # only a launch settled with one of these proved the subscription available again (the agent completed its work):
 # it ends a pending retry; any other outcome (cancelled, interrupted, transient, ...) leaves it pending
 PROVES_AVAILABLE = ("success", "validation", "dependency")
@@ -134,18 +140,63 @@ def effective_bounds(window: Mapping[str, Any], config: Any) -> tuple[float, int
             min(int(window["max_rechecks"]), config.subscription_max_rechecks))
 
 
-def deadline_problem(rec: Any, config: Any, now: float) -> str:
-    """Why the task's pending subscription retry may not start any more ('' : it may, or none is pending): its window's
-    deadline has passed — also after a long pause, stop or downtime (task_launch.launch_refusal)."""
+def pending_problem(rec: Any, config: Any, now: float) -> str:
+    """Why the task's pending subscription retry may not start under the policy in force ('' : it may, or none is
+    pending) — right before every launch (task_launch.launch_refusal), so a retry scheduled under a laxer policy never
+    starts: recovery disabled meanwhile; a first notice that could not be established (a migrated record); the recheck
+    it would be beyond `max_rechecks` (the last permitted one still starts); its window's deadline passed — also after a
+    long pause, stop or downtime — or earlier than the retry's time."""
     window = rec.subscription
     if not window or not window.get("pending"):
         return ""
-    deadline, _rechecks = effective_bounds(window, config)
-    if now <= deadline:
-        return ""
-    return (f"the subscription recovery window ended {iso(deadline)} (worker.retry.subscription.max_wait_seconds after "
-            f"the first notice {window.get('since')}) before the pending retry could start (the service was paused, "
-            "stopped or down meanwhile)")
+    (deadline, max_rechecks), since = effective_bounds(window, config), window.get("since")
+    notices, until = int(window["notices"]), window.get("until_epoch")
+    checks = ((not (config.retry_enabled and config.subscription_enabled),
+               "subscription recovery was disabled (worker.retry.enabled / worker.retry.subscription.enabled) while a "
+               "retry was pending"),
+              (bool(window.get("unverified")), str(window.get("unverified"))),
+              (notices > max_rechecks, f"the pending retry would be recheck {notices}, beyond worker.retry."
+                                       f"subscription.max_rechecks ({max_rechecks}) since the first notice {since}"),
+              (now > deadline, f"the subscription recovery window ended {iso(deadline)} (worker.retry.subscription."
+                               f"max_wait_seconds after the first notice {since}) before the pending retry could start "
+                               "(the service was paused, stopped or down meanwhile)"),
+              (_number(until) and until > deadline, f"the pending retry ({iso(until)}) lies beyond the subscription "
+                                                    f"recovery deadline {iso(deadline)} (worker.retry.subscription."
+                                                    f"max_wait_seconds after the first notice {since})"))
+    return next((why for failed, why in checks if failed), "")
+
+
+def legacy_pending(rec: Any) -> bool:
+    """A record written before Issue #102 whose task waits for a subscription retry: it has no window yet."""
+    return rec.subscription is None and not rec.charge_base and not rec.attention \
+        and (rec.waiting or {}).get("category") == SUBSCRIPTION
+
+
+def _shortened(window: Mapping[str, Any], config: Any) -> tuple[float, int] | None:
+    """The window's bounds under the configuration in force when they are shorter than recorded (None: they are not)."""
+    bounds = effective_bounds(window, config)
+    return None if bounds == (float(window["deadline_epoch"]), int(window["max_rechecks"])) else bounds
+
+
+def window_outdated(rec: Any, config: Any) -> bool:
+    """Whether update_window would change *rec* (a cheap check, without the event log)."""
+    return legacy_pending(rec) if rec.subscription is None else _shortened(rec.subscription, config) is not None
+
+
+def update_window(rec: Any, config: Any, now: float, events: Sequence[Mapping[str, Any]]) -> bool:
+    """Bring the task's recovery window up to date before anything is decided from it (task_launch.recovery_record):
+    a legacy pending retry gets its window (legacy_window, with the event log's *events*), and bounds the configuration
+    shortens are written into it, so a later, larger configuration never extends them. True if *rec* changed."""
+    migrated = legacy_pending(rec)
+    if migrated:
+        rec.subscription = legacy_window(rec, max(rec.attempts.get(SUBSCRIPTION, 0), 1), now, config, rec.history,
+                                         events)
+        rec.subscription.update(until=iso(rec.next_attempt_at), until_epoch=rec.next_attempt_at, migrated=iso(now))
+    bounds = _shortened(rec.subscription, config) if rec.subscription else None
+    if bounds is None:
+        return migrated
+    rec.subscription.update(deadline=iso(bounds[0]), deadline_epoch=bounds[0], max_rechecks=bounds[1])
+    return True
 
 
 # -- the settlement: exemption and window (autonomy.apply_outcome, inside the service's settlement write) ----------
@@ -192,25 +243,47 @@ def _epoch(stamp: Any) -> float | None:
         return None
 
 
-def _legacy_window(rec: Any, prior: int, now: float, config: Any) -> dict[str, Any] | None:
-    """A record from before Issue #102 that already counted subscription outcomes: its window starts at the earliest
-    time it still shows (an earlier first notice is never later than that), with those notices."""
+def _after_reset(entries: Sequence[Mapping[str, Any]], is_reset: Any) -> Sequence[Mapping[str, Any]]:
+    """The entries after the last operator reset among them (all of them if none is there)."""
+    last = max((i for i, entry in enumerate(entries) if is_reset(entry)), default=-1)
+    return entries[last + 1:]
+
+
+def legacy_window(rec: Any, prior: int, now: float, config: Any,  # pylint: disable=too-many-arguments
+                  history: Sequence[Mapping[str, Any]],
+                  events: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any] | None:
+    """A record from before Issue #102 that counted *prior* subscription outcomes since its last operator reset, with
+    those notices. Its window starts at the first of them, taken from durable evidence only: its *history*, the task's
+    *events* (the event log) and its wait, each since the last reset — from a source that shows all *prior* (the
+    earliest time there, never later than the real first notice). When none does, the first notice cannot be
+    established, and no fresh window is assumed: the window is `unverified`, with no time left (deadline = since)."""
     if prior <= 0 or rec.charge_base:
         return None
-    stamps = [_epoch(h.get("at")) for h in rec.history[:-1] if h.get("category") == SUBSCRIPTION] \
-        or [_epoch(h.get("at")) for h in rec.history[:-1]]
-    if (rec.waiting or {}).get("category") == SUBSCRIPTION:
-        stamps.append(_epoch(rec.waiting.get("since")))
-    since = min([s for s in stamps if s is not None] or [now])
-    return {"since_epoch": since, "deadline_epoch": since + config.subscription_max_wait_seconds,
-            "max_rechecks": config.subscription_max_rechecks, "notices": prior, "pending": True, "legacy": True}
+    since_reset = _after_reset(events, lambda e: e.get("kind") == "worker-retries-reset" and e.get("task") == rec.id)
+    wait = rec.waiting or {}
+    sources = [[_epoch(h.get("at")) for h in _after_reset(history, lambda h: h.get("category") == "operator-reset")
+                if h.get("category") == SUBSCRIPTION],
+               [_epoch(e.get("at")) for e in since_reset
+                if e.get("task") == rec.id and e.get("category") == SUBSCRIPTION],
+               [_epoch(wait.get("since"))] if wait.get("category") == SUBSCRIPTION else []]
+    shown = [min(times) for times in sources if len(times) >= prior and None not in times]
+    first = min(shown) if shown else None
+    since = first if first is not None else min([t for times in sources for t in times if t is not None] or [now])
+    deadline = since + config.subscription_max_wait_seconds if first is not None else since
+    window = {"since": iso(since), "since_epoch": since, "deadline": iso(deadline), "deadline_epoch": deadline,
+              "max_rechecks": config.subscription_max_rechecks, "notices": prior, "pending": True, "legacy": True}
+    if first is None:
+        window["unverified"] = (f"the first of its {prior} subscription notices (a record written before Issue #102) "
+                                "cannot be established from its history, the event log or its wait: no fresh "
+                                "recovery window is assumed")
+    return window
 
 
 def subscription_window(rec: Any, outcome: Any, config: Any, now: float, launch: int | None,  # pylint: disable=too-many-arguments
                         prior: int) -> tuple[float, str, str]:
     """Record a subscription outcome in the task's recovery window: (next retry, how it was timed, problem — '' : the
     task waits). *prior*: the record's subscription failures before this one (a legacy window's seed)."""
-    before = rec.subscription or _legacy_window(rec, prior, now, config)
+    before = rec.subscription or legacy_window(rec, prior, now, config, rec.history[:-1])
     window = dict(before or {"since_epoch": now, "deadline_epoch": now + config.subscription_max_wait_seconds,
                              "max_rechecks": config.subscription_max_rechecks, "notices": 0})
     deadline, max_rechecks = effective_bounds(window, config)
@@ -219,12 +292,14 @@ def subscription_window(rec: Any, outcome: Any, config: Any, now: float, launch:
     until, reliable = retry_at(reset or None, now, horizon_seconds=config.subscription_max_wait_seconds,
                                interval_seconds=max(config.subscription_recheck_interval_seconds, MIN_RECHECK_SECONDS),
                                margin_seconds=RESET_MARGIN_SECONDS)
-    expired = bool(outcome.evidence.get(EXPIRED))
+    expired = bool(outcome.evidence.get(REFUSED))
     notices = int(window["notices"]) + (0 if expired else 1)
     if expired:
         problem = outcome.reason
     elif not (config.retry_enabled and config.subscription_enabled):
         problem = "subscription recovery is disabled (worker.retry.enabled / worker.retry.subscription.enabled)"
+    elif window.get("unverified"):
+        problem = str(window["unverified"])
     elif notices > max_rechecks:
         problem = (f"the subscription stayed unavailable beyond {max_rechecks} rechecks (worker.retry.subscription."
                    f"max_rechecks; {notices} limit notices since {iso(since)})")
@@ -269,7 +344,8 @@ def budget_view(rec: Any, config: Any, now: float) -> dict[str, Any]:
             "elapsed_seconds": round(now - float(window["since_epoch"])),
             "remaining_seconds": round(max(deadline - now, 0)), "pending": pending,
             "expired": pending and now > deadline, "exhausted": window.get("exhausted"),
-            "legacy": bool(window.get("legacy"))}
+            "refused": pending_problem(rec, config, now) or None, "legacy": bool(window.get("legacy")),
+            "unverified": bool(window.get("unverified"))}
     return view
 
 
@@ -280,7 +356,7 @@ def budget_line(view: Mapping[str, Any]) -> str:
     sub = view.get("subscription")
     if sub:
         state = ("EXHAUSTED: " + str(sub["exhausted"]) if sub["exhausted"] else
-                 "deadline passed: needs an operator" if sub["expired"] else
+                 f"REFUSED (needs an operator): {sub['refused']}" if sub.get("refused") else
                  f"next retry {sub['next_retry'] or '-'}" if sub["pending"] else "recovered")
         text += (f"; subscription rechecks {sub['rechecks_used']}/{sub['rechecks_limit']} "
                  f"({sub['rechecks_remaining']} left), first notice {sub['first_notice']}, deadline {sub['deadline']}"

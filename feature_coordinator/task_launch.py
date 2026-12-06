@@ -3,8 +3,11 @@
   begin_launch    the write-ahead, BEFORE the agent can start: a due repair agent counted in its attempt (W4.8.1), the
                   next launch number (the launch identity: never decremented, reused or reset), charged to the ordinary
                   budget, and `in_flight` with the launch's baseline — what it may change only by making progress
+  recovery_record a task's scheduling record with its recovery window brought up to date (task_budget.update_window)
+                  before the service decides anything from it — every cycle and right before a launch: a legacy
+                  pending retry migrated, bounds the configuration shortens persisted (never extended again)
   launch_refusal  right before a launch: the ordinary budget (a due repair agent: its attempt's own), then a pending
-                  subscription retry past its recovery window's deadline
+                  subscription retry the recovery policy in force no longer allows (task_budget.pending_problem)
   with_progress   at settlement of a subscription limit: whether the launch kept its workspace outside the task's
                   authorized paths unchanged, and whether it made progress (the feature branch, the task's checkpoints)
                   since its baseline — a launch that changed the one or made the other keeps its ordinary charge. An
@@ -26,16 +29,19 @@ import subprocess
 from pathlib import Path
 from typing import Any, Mapping
 
-from .autonomy import CRITICAL, Outcome, load_scheduling
+from .autonomy import CRITICAL, Outcome, Scheduling, load_scheduling
 from .checkpoints import classify_uncommitted
 from .errors import CoordinatorError
 from .model import FeatureState, TaskState, transition_task, utc_now
 from .repair import launch_refusal as budget_refusal
 from .repair_record import count_launch
 from .subscription_limit import iso, scrub
-from .task_budget import EXPIRED, PROGRESS, SUBSCRIPTION, WORKSPACE, deadline_problem, ordinary_used, trusted_limit
+from .task_budget import (
+    PROGRESS, REFUSED, SUBSCRIPTION, WORKSPACE, ordinary_used, pending_problem, trusted_limit, update_window,
+    window_outdated,
+)
 
-__all__ = ["begin_launch", "finish_retry", "launch_refusal", "ordinary_used", "with_progress"]
+__all__ = ["begin_launch", "finish_retry", "launch_refusal", "ordinary_used", "recovery_record", "with_progress"]
 
 
 def _digest(value: Any) -> str:
@@ -164,13 +170,29 @@ def with_progress(coord: Any, task_id: str, outcome: Any, launch: int | None) ->
     return dataclasses.replace(outcome, evidence={**outcome.evidence, **changes})
 
 
+def recovery_record(store: Any, task: Any, config: Any, now: float) -> Scheduling:
+    """*task*'s scheduling record with its recovery window up to date (task_budget.update_window: a legacy pending retry
+    migrated with the event log's evidence, bounds the configuration shortens written into the window), persisted in
+    one write when anything changed — before the service decides anything from it (service._schedules: every cycle,
+    before a launch, and at startup). A record with nothing to bring up to date is not written."""
+    rec = load_scheduling(store, task)
+    if not window_outdated(rec, config):
+        return rec
+    with store.transaction():
+        rec = load_scheduling(store, task)
+        if update_window(rec, config, now, store.events()):
+            store.save_record("scheduling", rec)
+    return rec
+
+
 def launch_refusal(coord: Any, task: Any, rec: Any, config: Any, now: float) -> Outcome | None:
-    """Right before the service launches *task*: None, or the autonomy.Outcome that refuses it — the ordinary budget
-    (repair.launch_refusal: a due repair agent's own budget instead), then a pending subscription retry whose recovery
-    window's deadline has passed (task_budget.deadline_problem: SUBSCRIPTION attention, never started)."""
+    """Right before the service launches *task* (*rec*: up to date, recovery_record): None, or the autonomy.Outcome that
+    refuses it — the ordinary budget (repair.launch_refusal: a due repair agent's own budget instead), then a pending
+    subscription retry the recovery policy in force no longer allows (task_budget.pending_problem: SUBSCRIPTION
+    attention, never started; REFUSED: it uses no launch identity, charge, notice or failure count)."""
     refused = budget_refusal(coord, task, ordinary_used(rec), config.max_launches_per_task)
-    expired = deadline_problem(rec, config, now) if refused is None else ""
-    return Outcome(SUBSCRIPTION, expired, evidence={EXPIRED: True}) if expired else refused
+    problem = pending_problem(rec, config, now) if refused is None else ""
+    return Outcome(SUBSCRIPTION, problem, evidence={REFUSED: True}) if problem else refused
 
 
 def finish_retry(store: Any, task: Any, rec: Any) -> bool:

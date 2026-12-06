@@ -68,7 +68,7 @@ from .locks import ProcessIdentity
 from .model import Task, TaskState, utc_now, validate_dag
 from .store import StateStore
 from .subscription_limit import LIMIT_DETAIL, TASK_EVIDENCE_EVENT, SubscriptionLimit
-from .task_budget import budget_view, compact, record_problem, settle_launch, subscription_window
+from .task_budget import REFUSED, budget_view, compact, record_problem, settle_launch, subscription_window
 
 SCHEDULING_SCHEMA = 1
 SERVICE_SCHEMA = 1
@@ -478,7 +478,10 @@ def apply_outcome(rec: Scheduling, task: Task, outcome: Outcome, config: WorkerC
         rec.waiting = ({"category": EXTERNAL, "reason": outcome.reason, "since": iso(now), "until": None}
                        if outcome.category == EXTERNAL else None)
         return actions
-    rec.attempts[outcome.category] = failures = rec.attempts.get(outcome.category, 0) + 1
+    prior = rec.attempts.get(outcome.category, 0)
+    if not outcome.evidence.get(REFUSED):  # Issue #102: a pending retry refused before its launch is no failure
+        rec.attempts[outcome.category] = prior + 1
+    failures = rec.attempts.get(outcome.category, 0)
 
     def wait_until(when: float, why: str) -> None:
         rec.next_attempt_at = when
@@ -497,7 +500,7 @@ def apply_outcome(rec: Scheduling, task: Task, outcome: Outcome, config: WorkerC
             attention(f"transient failures exceeded the retry budget ({config.transient_max_attempts}): "
                       f"{outcome.reason}")
     elif outcome.category == SUBSCRIPTION:  # Issue #102: the task's own persistent recovery window
-        when, how, problem = subscription_window(rec, outcome, config, now, launch, failures - 1)
+        when, how, problem = subscription_window(rec, outcome, config, now, launch, prior)
         if problem:
             attention(problem)
         else:
@@ -595,10 +598,11 @@ def health_report(store: StateStore, config: ProjectConfig, now: float) -> dict[
                      "status": task_status(task, rec, claim, now), "launches": rec.launches,
                      "attempts": dict(rec.attempts), "next_attempt_at": iso(rec.next_attempt_at),
                      "waiting": rec.waiting, "attention": rec.attention, "budget": budget}
-            if (budget["subscription"] or {}).get("expired") and entry["status"] in ("ready", "waiting-retry",
-                                                                                    "waiting-subscription"):
-                entry.update(status="needs-attention", reason="its subscription recovery window has ended: the "
-                                                              "service holds it for an operator before any retry")
+            refused = (budget["subscription"] or {}).get("refused")  # the policy in force: the service refuses it
+            if refused and entry["status"] in ("ready", "waiting-retry", "waiting-subscription"):
+                entry.update(status="needs-attention", action=OPERATOR_ACTIONS[SUBSCRIPTION],
+                             reason=f"its pending subscription retry may not start: {refused} — the service holds it "
+                                    "for an operator before any retry")
             if claim is not None:
                 view = claim_view(claim, config.runtime)
                 entry["claim"] = {"pid": view["holder_pid"], "progress": claim.get("checkpoint", {}),
