@@ -229,6 +229,10 @@ worker:
       recheck_interval_seconds: 900
       max_rechecks: 36                   # Issue #102: per task; 36 x 900 s = 9 h without a reliable reset time
       max_wait_seconds: 604800           # Issue #102: the recovery window from the first notice (3600..691200)
+      shared: false                      # Issue #104: true shares one cooldown and single probe per Claude Code
+                                         # subscription account across tasks, planner and AI review (needs
+                                         # retry.enabled and subscription.enabled; local budgets stay; activation
+                                         # is an operator decision: docs_agents/coordination/subscription-availability.md)
     validation:                          # failing gates: operator attention unless auto-fix is enabled
       auto_fix_enabled: false
       max_attempts: 2

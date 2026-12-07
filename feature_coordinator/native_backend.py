@@ -63,7 +63,7 @@ import os
 import secrets
 import subprocess
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -102,6 +102,7 @@ from .python_env import PythonInterpreter
 from .runners import RunContext, RunRequest, RunResult
 from .sandbox import SandboxBuilder
 from .subscription_limit import LIMIT_DETAIL
+from .subscription_scope import account_identity
 from .supervisor import RUN_TAG_ENV, kill_tagged, supervise
 from .workspace import git_operation_in_progress
 
@@ -144,11 +145,13 @@ def native_environment(interpreter: PythonInterpreter | None = None, *, tag: str
 
 @dataclass(frozen=True)
 class SubscriptionCheck:
-    """What a CLI's status command says about its login (never the raw output)."""
+    """What a CLI's status command says about its login (never the raw output). Issue #104: `identity`, the digest of
+    the verified account (subscription_scope.account_identity; '' when not established) — memory only."""
 
     ok: bool
     method: str
     detail: str = ""
+    identity: str = field(default="", repr=False, compare=False)
 
 
 def _claude_status(data: Mapping[str, Any]) -> SubscriptionCheck:
@@ -161,7 +164,8 @@ def _claude_status(data: Mapping[str, Any]) -> SubscriptionCheck:
         return SubscriptionCheck(False, f"API key ({method})", "Claude Code is using API-key authentication; "
                                  "only the claude.ai subscription is permitted (no pay-per-token billing)")
     if method == "claude.ai" and provider == "firstParty":
-        return SubscriptionCheck(True, f"claude.ai subscription ({plan or 'plan not reported'})")
+        return SubscriptionCheck(True, f"claude.ai subscription ({plan or 'plan not reported'})",
+                                 identity=account_identity(data) or "")
     return SubscriptionCheck(False, f"undetermined (authMethod {method or '?'}, apiProvider {provider or '?'})",
                              "cannot determine that Claude Code bills the subscription; operator confirmation "
                              "is required before any model request")
@@ -363,6 +367,17 @@ class NativeCliRunner:  # pylint: disable=too-many-instance-attributes,too-few-p
         """Issue #100: Claude Code reports a subscription limit in its own stream-json envelope (`LIMIT_DETAIL`)."""
         return self.kind is ProviderKind.CLAUDE_CODE
 
+    @property
+    def shared_subscription(self) -> bool:
+        """Issue #104: covered by the shared subscription availability (task_availability): Claude Code on its
+        subscription login."""
+        return self.kind is ProviderKind.CLAUDE_CODE
+
+    def fresh_identity(self) -> str:
+        """Issue #104: the verified account of a FRESH subscription check (preliminary checks: no run uses it)."""
+        check = self.auth_check(self.kind, self.probe().resolved, self.environment())
+        return check.identity if check.ok else ""
+
     def environment(self, interpreter: PythonInterpreter | None = None, tag: str = "") -> dict[str, str]:
         """native_environment(), with a hardened Codex's Worker-dedicated CODEX_HOME."""
         env = native_environment(interpreter, tag=tag)
@@ -392,6 +407,7 @@ class NativeCliRunner:  # pylint: disable=too-many-instance-attributes,too-few-p
 
     def run(self, request: RunRequest) -> RunResult:  # pylint: disable=too-many-locals,too-many-return-statements,too-many-branches
         """Launch the CLI for one task in the workspace, supervise it and judge what it changed."""
+        self._auth = None  # Issue #104: every run verifies its own login (its identity binds the shared admission)
         reason = self._unavailable()
         if reason:
             return RunResult(self.name, "unavailable", error=reason)
@@ -524,7 +540,7 @@ class NativeCliRunner:  # pylint: disable=too-many-instance-attributes,too-few-p
             heartbeat=(lambda: ctx.heartbeat(dict(beat))) if ctx.heartbeat else None,
             heartbeat_interval=runtime.heartbeat_interval_seconds, cancelled=ctx.cancelled,
             grace_seconds=runtime.terminate_grace_seconds, on_start=on_start,
-            launch_gate=(lambda: ctx.launch_gate(inventory)) if ctx.launch_gate else None)
+            launch_gate=(lambda: ctx.launch_gate(inventory, tag)) if ctx.launch_gate else None)
 
     def _judge(self, request: RunRequest, ctx: RunContext, launcher: Any, model: str,  # pylint: disable=too-many-arguments,too-many-locals
                before: WorkspaceState, sup: Any, leftovers: list[int], writable: list[str]) -> RunResult:

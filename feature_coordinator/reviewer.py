@@ -37,6 +37,11 @@ W4.7 M4 integration review and older records read it as before); after every che
 Code reported is added as `details["subscription_limit"]` (subscription_limit.claude_stream_limit: only the CLI's
 own event fields count, never model text). review.py decides what it means.
 
+Issue #104: with shared availability active, the request carries a Gate (component_availability.py): right after
+THIS run's login check and before the CLI starts it admits the attempt for the verified account — or the run returns
+`cancelled` with `details["shared_deferral"]` (nothing started; the status set is unchanged, so older code gives the
+attempt back too). A foreground run's CLI then carries its own FC_RUN_TAG (a Worker attempt's carries FC_REVIEW_RUN).
+
 What no-tools mode does and does not give: the MODEL cannot read, write or run anything — it only sees the
 prompt the coordinator assembled (review_context.py), so it cannot reach the GitHub login, the state directory
 or the checkout, and it cannot post a comment, push or merge. The Claude Code PROGRAM itself is not confined:
@@ -78,6 +83,7 @@ class ReviewRequest:  # pylint: disable=too-many-instance-attributes
     timeout_seconds: float
     heartbeat: Callable[[], None] | None = None
     cancelled: Callable[[], bool] | None = None
+    gate: Any = None                  # Issue #104: component_availability.Gate (None: no shared availability check)
 
 
 @dataclass
@@ -220,7 +226,17 @@ class ClaudeCodeReviewer:  # pylint: disable=too-few-public-methods
         """The model passed to the CLI ('' = the CLI's default)."""
         return "" if self.cfg.model == "default" else self.cfg.model
 
-    def review(self, request: ReviewRequest) -> ReviewResult:  # pylint: disable=too-many-return-statements
+    def fresh_identity(self) -> str:
+        """Issue #104: the verified subscription account of a login check made now ('' : none) — preliminary checks."""
+        profile = self.config.providers.get(self.cfg.provider)
+        if not isinstance(profile, CliRunnerProfile) or profile.kind is not ProviderKind.CLAUDE_CODE:
+            return ""
+        probe = self._probe(profile)
+        auth = self._auth_check(ProviderKind.CLAUDE_CODE, probe.resolved, native_environment(source=self._environ)) \
+            if probe.ok else None
+        return str(auth.identity or "") if auth is not None and auth.ok else ""
+
+    def review(self, request: ReviewRequest) -> ReviewResult:  # pylint: disable=too-many-return-statements,too-many-branches
         """One bounded, subscription-only, no-tools review request (see the module docstring)."""
         profile = self.config.providers.get(self.cfg.provider)
         if not isinstance(profile, CliRunnerProfile) or profile.kind is not ProviderKind.CLAUDE_CODE:
@@ -242,6 +258,12 @@ class ClaudeCodeReviewer:  # pylint: disable=too-few-public-methods
         argv = planner_argv(probe.resolved, model=self.model, budget_usd=self.config.runtime.claude_max_budget_usd,
                             schema=request.schema)
         env = {**env, "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+        if request.gate is not None:  # Issue #104: THIS run's verified account, right before the CLI starts
+            deferral = request.gate.admit(auth, request.run_dir, self.model)
+            if deferral:
+                return ReviewResult("cancelled", error=deferral, details={"auth": auth.method,
+                                                                          "shared_deferral": deferral})
+            env = {**env, **request.gate.env}
         stdout = request.run_dir / "stdout.jsonl"
         sup = self._run(argv, cwd=work, env=env, stdout_path=stdout, stderr_path=request.run_dir / "stderr.log",
                         stdin_path=prompt, timeout_seconds=request.timeout_seconds, heartbeat=request.heartbeat,

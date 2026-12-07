@@ -18,7 +18,9 @@
   4. stops when nothing runs and nothing can start. Each task is launched at most
      `max_attempts` times per Worker run (default 1), so a deferred task — provider
      unavailable, operator stop, commit deferred — is reported instead of being retried
-     indefinitely (no unbounded model calls);
+     indefinitely (no unbounded model calls). Issue #104: a launch the shared subscription availability
+     deferred before it made any model request uses no attempt; the task is reported as deferred (until when,
+     why) and not launched again in this run — no waiting, no busy loop, no failure recorded;
   5. on SIGTERM/SIGINT it asks every running task to stop gracefully (each launch process
      then stops its agent: SIGTERM → grace → SIGKILL) and waits for them.
 
@@ -42,6 +44,7 @@ from .checkpoints import progress_line
 from .errors import CoordinatorError, LockBusyError
 from .model import FeatureState, Task, TaskState
 from .supervisor import stop_requested
+from .task_availability import foreground_deferral
 from .workspace import require_workspace
 from .workspace_hold import describe, hold_of
 
@@ -88,6 +91,7 @@ class WorkReport:
     recovered: list[str] = field(default_factory=list)          # W3: stale claims reclaimed at start
     orphaned: dict[str, list[int]] = field(default_factory=dict)  # W3: dead worker, agent still alive
     held: str = ""  # Security S1: why the checkout went on hold (no task was started after that)
+    deferred: dict[str, str] = field(default_factory=dict)  # Issue #104: deferred before any model request (no attempt)
 
     @property
     def all_verified(self) -> bool:
@@ -139,7 +143,7 @@ class FeatureWorker:  # pylint: disable=too-many-instance-attributes,too-few-pub
         busy |= {c.get("role") for c in self.coord.store.list_claims().values()}  # launched by someone else
         chosen: list[Task] = []
         for task in tasks.values():
-            if task.state is not TaskState.READY or task.id in running:
+            if task.state is not TaskState.READY or task.id in running or task.id in report.deferred:
                 continue
             if not self.coord.config.role(task.role).enabled:
                 report.skipped[task.id] = f"role {task.role!r} is disabled"
@@ -173,7 +177,7 @@ class FeatureWorker:  # pylint: disable=too-many-instance-attributes,too-few-pub
         for task_id, pids in report.orphaned.items():
             self.echo(f"NOT recovered {task_id}: agent process(es) {pids} of its interrupted run are still running")
 
-    def _run(self, feature_id: str) -> WorkReport:  # pylint: disable=too-many-locals
+    def _run(self, feature_id: str) -> WorkReport:  # pylint: disable=too-many-locals,too-many-branches
         feature = self.coord.store.load_feature(feature_id)
         if feature.state is not FeatureState.ACTIVE:
             raise CoordinatorError(f"feature {feature_id!r} is {feature.state.value}, not active")
@@ -182,6 +186,7 @@ class FeatureWorker:  # pylint: disable=too-many-instance-attributes,too-few-pub
         self._recover(feature.task_ids, report)
         running: dict[str, tuple[Handle, int, float]] = {}
         attempts: dict[str, int] = {}
+        marks: dict[str, int] = {}  # events before each launch (Issue #104: was it deferred before any model request?)
         while True:
             if self.stop() and not report.stopped:
                 report.stopped = True
@@ -194,6 +199,13 @@ class FeatureWorker:  # pylint: disable=too-many-instance-attributes,too-few-pub
                     continue
                 del running[task_id]
                 task = self.coord.store.load_task(task_id)
+                deferral = foreground_deferral(self.coord.store.events()[marks.get(task_id, 0):], task_id)
+                if deferral is not None and task.state is TaskState.READY:
+                    attempts[task_id] -= 1  # no model request was made: the attempt is given back
+                    report.deferred[task_id] = (f"deferred by the shared subscription availability until "
+                                                f"{deferral['until'] or 'a probe settles'}: {deferral['reason']}")
+                    self.echo(f"deferred {task_id}: {report.deferred[task_id]} (no attempt used)")
+                    continue
                 report.launches.append(TaskOutcome(task_id, task.role, attempt, code, task.state.value,
                                                    round(time.monotonic() - began, 1)))
                 self.echo(f"done  {task_id}: {task.state.value} (exit {code})")
@@ -205,6 +217,7 @@ class FeatureWorker:  # pylint: disable=too-many-instance-attributes,too-few-pub
             started = [] if report.stopped or hold is not None else self._eligible(tasks, running, attempts, report)
             for task in started:
                 attempts[task.id] = attempts.get(task.id, 0) + 1
+                marks[task.id] = len(self.coord.store.events())
                 steps = progress_line(self.coord.store, task)
                 self.echo(f"start {task.id} ({task.role} → {self.coord.config.provider_for(task.role).name}, "
                           f"model {self.coord.config.model_for(task.role) or 'CLI default'})"

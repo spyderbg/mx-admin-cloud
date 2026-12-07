@@ -138,6 +138,7 @@ class WorkerConfig:  # pylint: disable=too-many-instance-attributes
     subscription_recheck_interval_seconds: int = 900
     subscription_max_rechecks: int = 36       # Issue #102: 36 x 900 s = 9 h without a reliable reset time
     subscription_max_wait_seconds: int = 604800  # Issue #102: the recovery window from the first notice (3600..691200)
+    subscription_shared: bool = False         # Issue #104: shared availability (subscription_scope.activation_problem)
     validation_auto_fix_enabled: bool = False  # OFF by default: redo the last step of a multi-step task
     validation_max_attempts: int = 2
     auto_recover_safe: bool = True            # W3 safe recovery (stale claims, settled checkpoints) at service start
@@ -154,6 +155,7 @@ WORKER_KEYS: Mapping[tuple[str, ...], str] = {
     ("retry", "transient", "initial_delay_seconds"): "transient_initial_delay_seconds",
     ("retry", "transient", "max_delay_seconds"): "transient_max_delay_seconds",
     ("retry", "subscription", "enabled"): "subscription_enabled",
+    ("retry", "subscription", "shared"): "subscription_shared",
     ("retry", "subscription", "recheck_interval_seconds"): "subscription_recheck_interval_seconds",
     ("retry", "subscription", "max_rechecks"): "subscription_max_rechecks",
     ("retry", "subscription", "max_wait_seconds"): "subscription_max_wait_seconds",

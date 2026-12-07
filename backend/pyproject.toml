@@ -21,6 +21,7 @@ exclude = ["tests*", "*test*", "*__tests__*"]
 
 [tool.pylint.format]
 max-line-length = 120
+max-module-lines = 3000
 
 [tool.pylint.similarities]
 ignore-imports = "yes"

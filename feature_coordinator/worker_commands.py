@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +77,8 @@ def cmd_work(args: argparse.Namespace, config: ProjectConfig) -> int:  # pylint:
            f"{'; STOPPED by request' if report.stopped else ''}")
     for task_id, why in report.skipped.items():
         _print(f"  not run: {task_id}: {why}")
+    for task_id, why in report.deferred.items():
+        _print(f"  DEFERRED: {task_id}: {why} (no model request, no attempt used; run `work` again later)")
     if report.held:
         _print(f"  workspace on hold: {report.held}")
     if report.recovered:
@@ -91,14 +94,20 @@ def cmd_work(args: argparse.Namespace, config: ProjectConfig) -> int:  # pylint:
 
 def cmd_subscription_smoke(args: argparse.Namespace, config: ProjectConfig) -> int:
     """The bounded real-subscription smoke test (native_smoke.py); --apply needs operator approval."""
-    from .native_smoke import run_smoke, smoke_plan, write_smoke_config  # pylint: disable=import-outside-toplevel
+    from .native_smoke import (  # pylint: disable=import-outside-toplevel
+        run_smoke, smoke_admission, smoke_identity, smoke_plan, write_smoke_config,
+    )
     state = _state(args, config)
     workdir = Path(args.workdir) if args.workdir else \
         state / "subscription-smoke" / utc_now().replace(":", "").replace("-", "")[:15]
     plan = smoke_plan(config, workdir)
+    plan["shared_availability"] = shared = smoke_admission(config, state, smoke_identity(config), time.time())  # B5
     _print(json.dumps(plan, indent=2))
     blockers = [f"{role}: {entry.get('authentication', 'CLI unavailable')}" for role, entry in plan["roles"].items()
                 if not (entry.get("cli_ok") and entry.get("authentication_ok"))]
+    if shared["verdict"] == "defer":  # Issue #104: the operator's shared cooldown is never bypassed (no force flag)
+        blockers.append(f"shared subscription availability ({shared.get('scope') or 'scope unknown'}): "
+                        f"{shared['reason']} — no model request is made")
     for blocker in blockers:
         _print(f"BLOCKER: {blocker}")
     if not args.apply:
@@ -107,9 +116,11 @@ def cmd_subscription_smoke(args: argparse.Namespace, config: ProjectConfig) -> i
         return 1 if blockers else 0
     if blockers:
         return 1
+    shared_state = state if shared["active"] else None  # B5: the launches admit against the operator's state
     workdir.mkdir(parents=True, exist_ok=False)
     base = Path(args.project_config) if getattr(args, "project_config", None) else EXAMPLE_CONFIG_PATH
-    result = run_smoke(write_smoke_config(workdir / "smoke-config.yaml", base), workdir, _print)
+    result = run_smoke(write_smoke_config(workdir / "smoke-config.yaml", base), workdir, _print,
+                       shared_state=shared_state)
     _print(json.dumps(result, indent=2))
     _print(f"subscription smoke test: {'PASSED' if result['passed'] else 'FAILED'}")
     return 0 if result["passed"] else 1

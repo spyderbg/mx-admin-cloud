@@ -53,19 +53,23 @@ from typing import Any, Callable
 
 from .autonomy import (
     AVAILABLE, BUSY, CANCELLED, CRITICAL, EXIT_ALREADY_RUNNING, EXIT_DO_NOT_RESTART, INTERRUPTED, NEEDS_ATTENTION,
-    OFFLINE, PAUSED, RECOVERING, STOPPING, SUBSCRIPTION, SUCCESS, TRANSIENT, UNKNOWN, WAITING, Outcome, Scheduling,
-    ServiceRecord, apply_outcome, blocking_survivors, claim_view, classify, eligible_tasks, epoch, hung_after_seconds,
-    iso, load_scheduling, load_service, new_service_record, process_start_epoch, read_control, reports_limits,
-    safe_identity, scrub, task_status,
+    NOT_FAILURES, OFFLINE, PAUSED, RECOVERING, STOPPING, SUBSCRIPTION, SUCCESS, TRANSIENT, UNKNOWN, WAITING, Outcome,
+    Scheduling, ServiceRecord, apply_outcome, blocking_survivors, claim_view, classify, eligible_tasks, epoch,
+    hung_after_seconds, iso, load_scheduling, load_service, new_service_record, process_start_epoch, read_control,
+    reports_limits, safe_identity, scrub, task_status,
 )
-from .checkpoints import classify_uncommitted, inspect, load_record, recover_task
+from .checkpoints import classify_uncommitted, load_record, recover_task
 from .claims import drop_exclusive, heartbeat_age, hold_exclusive, orphaned_agents
 from .config import ProjectConfig
-from .errors import ClaimError, CoordinatorError, GitConfigExecutionError, GitOperationError, LockBusyError
+from .errors import ClaimError, CoordinatorError, GitOperationError, LockBusyError
 from .locks import FileLock, ProcessIdentity
 from .model import Feature, FeatureState, Task, TaskState, transition_task, utc_now
 from .repair_record import repairing_features
-from .task_launch import begin_launch, finish_retry, launch_refusal, ordinary_used, recovery_record, with_progress
+from .task_availability import candidates as shared_candidates, settle as settle_shared
+from .task_launch import (
+    begin_launch, checkpoint_problem, finish_retry, launch_refusal, ordinary_used, preflight, recovery_record,
+    with_progress,
+)
 from .store import atomic_write_json
 from .supervisor import RUN_TAG_ENV, stop_requested, tagged_processes, terminate_pids, wait_for_wake
 from .workspace import workspace_problems
@@ -115,6 +119,7 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
         self._publication: tuple[str, str] | None = None  # W4.3.3: what a published feature waits for
         self._waits: dict[str, Any] = {}  # W4.6.1 R2: each GitHub step's idle state (combined: _publication)
         self._intake_watch_at = 0.0           # W4.3.1: the last re-read of a running task's approved Issue
+        self._identity = ""                   # Issue #104: the verified login identity of the last preflight
 
     # -- the whole lifetime ------------------------------------------------------------------
 
@@ -286,11 +291,12 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
                                              f"{blocking}; no agent is started while they may modify the workspace")
             self._idle(self.cfg.idle_poll_seconds)
             return
-        candidates = eligible_tasks(self.config, tasks, schedules, now)
+        candidates, shared = shared_candidates(  # Issue #104: deferred by the shared subscription availability
+            self.coord, eligible_tasks(self.config, tasks, schedules, now), schedules, now)
         if candidates and not hold_problems(self.store, self.coord.root, self.config):  # S1: inventory, then launch
             self._run_task(feature, candidates[0])
             return
-        state, reason, wake = self._waiting_state(feature, tasks, schedules, now)
+        state, reason, wake = shared or self._waiting_state(feature, tasks, schedules, now)
         self._set_state(state, reason)
         self._idle(min(self.cfg.idle_poll_seconds, max(wake - now, 0.01)) if wake else self.cfg.idle_poll_seconds)
 
@@ -586,7 +592,7 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
                 if task.state is TaskState.VERIFIED or self.store.load_claim(task.id) or not task.steps \
                         or schedules[task.id].attention:
                     continue
-                problem = self._checkpoint_problem(task)
+                problem = checkpoint_problem(self.coord, task)
                 if problem:
                     self._apply(task.id, problem, None)
         self._event("worker-recovery-done", features=[f.id for f in active])
@@ -653,6 +659,7 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
             self._apply(task.id, refused, None)
         if refused is not None or self._intake_changed(task):
             return
+        self._identity = ""
         pre = self._preflight(task)
         if pre is not None:
             self._apply(task.id, pre, None)
@@ -661,7 +668,8 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
         foreign_before = self._foreign_dirty(task)
         begun = begin_launch(self.coord, task, head, instance=self.instance,
                              worker_id=self.record.worker_id if self.record else "",
-                             per_attempt=self.config.github.repair.max_launches_per_attempt)
+                             per_attempt=self.config.github.repair.max_launches_per_attempt, identity=self._identity,
+                             now=self.clock())
         if begun is None:  # write-ahead (Issue #102: a new launch identity, its baseline), BEFORE the agent can start
             return  # W4.8.1: its repair attempt ended (abandoned) or used up its launches meanwhile
         launch, tag = begun
@@ -685,34 +693,10 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
         self._beat(self.clock(), force=True)
 
     def _preflight(self, task: Task) -> Outcome | None:
-        """Before an agent may start: its CLI and subscription login (never an API key), and the
-        task's checkpoint consistency. No model request."""
-        runner = self.coord.runners.get(task.role)
-        if hasattr(runner, "probe"):  # the real Claude Code / Codex runners (mocks and remote runners: no CLI)
-            from .launchers import probe_runner  # pylint: disable=import-outside-toplevel
-            from .native_backend import check_subscription, native_environment  # pylint: disable=import-outside-toplevel
-            profile = self.config.provider_for(task.role)
-            probe = probe_runner(profile)
-            if not probe.ok:
-                if not probe.resolved:
-                    return Outcome(TRANSIENT, probe.error or f"{profile.executable} is not installed")
-                return Outcome(CRITICAL, probe.error or f"{probe.resolved} lacks required flags "
-                                                        f"{list(probe.missing_flags)}")
-            if self.config.runtime.execution_backend == "native-cli":
-                auth = check_subscription(profile.kind, probe.resolved, native_environment())
-                if not auth.ok:
-                    return Outcome(CRITICAL, f"subscription authentication: {auth.method} — {auth.detail}")
-        return self._checkpoint_problem(task) if task.steps else None
-
-    def _checkpoint_problem(self, task: Task) -> Outcome | None:
-        """W3 consistency of a multi-step task's checkpoints (an unreadable record is CRITICAL for this task only)."""
-        try:
-            conflicts = inspect(self.coord, task.id).conflicts
-        except GitConfigExecutionError:  # the checkout's problem (workspace_problems: NEEDS_ATTENTION), not the task's
-            return None
-        except CoordinatorError as exc:
-            return Outcome(CRITICAL, f"checkpoint state unreadable: {exc}")
-        return Outcome(CRITICAL, "recovery conflict: " + "; ".join(conflicts)) if conflicts else None
+        """Before an agent may start: task_launch.preflight (no model request); Issue #104: the login's verified
+        identity is kept for the shared admission of this launch (begin_launch)."""
+        pre, self._identity = preflight(self.coord, self.config, task)
+        return pre
 
     def _watch(self, task: Task, handle: Any, launch: int) -> tuple[int | None, set[str], dict[str, Any] | None]:  # pylint: disable=too-many-branches
         """Wait for the launch: heartbeats, the claim's progress, graceful stop, the watchdog.
@@ -854,7 +838,7 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
                                + (f"{remaining} could not be stopped)" if remaining else "stopped by the service)"))
             blocking = sorted(tags) if remaining else []
         if after.steps:
-            conflict = self._checkpoint_problem(task)
+            conflict = checkpoint_problem(self.coord, task)
             problems += [conflict.reason] if conflict else []
         if problems:
             return Outcome(CRITICAL, "; ".join(problems), evidence={"blocking_run_tags": blocking} if blocking else {})
@@ -904,6 +888,7 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
 
     def _apply(self, task_id: str, outcome: Outcome, launch: int | None) -> None:
         now, outcome = self.clock(), with_progress(self.coord, task_id, outcome, launch)  # Issue #102: exemption
+        settle_shared(self.coord, task_id, outcome, launch, now)  # Issue #104: the shared record first (ledger first)
         with self.store.transaction():
             task = self.store.load_task(task_id)
             rec = load_scheduling(self.store, task)
@@ -936,7 +921,7 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
                                                        f"{actions['redo_step']}: {why}"), None)
         if self.record is not None:
             self.record.counters[outcome.category] = self.record.counters.get(outcome.category, 0) + 1
-            if outcome.category not in (SUCCESS, "dependency", "cancelled", "interrupted", "external"):
+            if outcome.category not in NOT_FAILURES:  # Issue #104: a shared deferral is not an error either
                 self.record.last_error = {"task": task_id, "category": outcome.category,
                                           "reason": scrub(outcome.reason, 500), "at": utc_now()}
             checkpoint = self._last_checkpoint(task_id)

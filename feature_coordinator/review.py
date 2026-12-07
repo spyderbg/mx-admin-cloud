@@ -27,7 +27,12 @@ whose result a later service step collects through the SAME judgement below. One
      back (after `unavailable_wait_seconds` of unavailability: ERROR); a refused run (a rule violation) is ERROR at
      once; an invalid or contradictory answer uses the attempt, and when none is left the entry is ERROR. W4.8.2
      (`subscription_recovery`): a run that reports an exhausted Claude Code subscription gives the attempt back and
-     the SAME entry waits for the reset; no reviewer runs anywhere before it (review_subscription.py);
+     the SAME entry waits for the reset; no reviewer runs anywhere before it (review_subscription.py). Issue #104
+     (component_availability.py, opt-in): a cooling or probing shared subscription defers every reviewer run before
+     an attempt is counted; the reviewer admits its attempt at its own launch boundary (a late deferral gives the
+     attempt back and leaves the entry's own wait as it was); its limit is recorded for every component first; only a
+     validated answer (REQUEST_CHANGES included) resolves a probe; an entry the shared cooldown holds past its own
+     maximum wait is ERROR without a model request. Shared availability never approves or merges anything;
   6. a valid answer is checked AGAIN before it is recorded (`recheck`: the reviewer may have run for minutes): the
      PR re-read and still the publisher's verified, open candidate, the binding re-derived (head, merge base,
      approval, plan) and unchanged. A stale answer is kept as history only (the entry is invalidated with the
@@ -62,6 +67,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, NoReturn
 
+from .component_availability import (
+    DEFERRAL_DETAIL, OBSERVATION_DETAIL, Gate, closing, covered, forget_identities, gate_for, passed, precheck,
+    reconcile,
+)
 from .errors import (
     CoordinatorError,
     GitHubError,
@@ -80,7 +89,7 @@ from .model import Feature, FeatureState, utc_now
 from .plan_digest import canonical_json, plan_sha256
 from .publish import PullRequestPublisher
 from .review_context import ReviewContext, build_context, independence, merge_base, provider_kind
-from .review_process import attempt_processes, load_context, load_result
+from .review_process import REVIEW_TAG_ENV, attempt_processes, load_context, load_result
 from .review_result import Review, decide, render_comment, render_invalidation, validate_output
 from .review_subscription import (
     COOLDOWN_FLAG,
@@ -96,6 +105,7 @@ from .review_subscription import (
     wait_text,
 )
 from .reviewer import ReviewRequest, ReviewResult, Reviewer
+from .subscription_deferrals import deferral, note_deferrals
 
 REVIEW_RECORD_SCHEMA = 1
 ENTRY_STATUSES = ("pending", "running", "complete", "invalidated")
@@ -264,6 +274,7 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
         self.reviewer = reviewer
         self.faults = set(faults)
         self.clock = clock
+        self.shared_deferrals: dict[str, dict[str, Any]] = {}  # Issue #104 (B5): reviews the shared availability defers
 
     def _fault(self, name: str) -> None:
         if name in self.faults:
@@ -288,7 +299,12 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
                 report.deferred.append("another review run is in progress")
                 return report
         try:
+            if apply:  # Issue #104: a foreground reviewer run cut short before its limit was recorded
+                reconcile(self.store, self.config, "review", now=self.clock())
             self.run_held(feature_id, report, apply=apply, retry=retry)
+            if apply:  # B5: this feature's deferral as the reports show it (none while not covered)
+                note_deferrals(self.store, "review", self.shared_deferrals if covered(self.config, "review") else {},
+                               keys=[f"review:{feature_id}"])
         finally:
             if lock is not None:
                 lock.release()
@@ -582,15 +598,27 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
         while (entry := self._now(feature_id, key))["attempts"] < self.cfg.max_attempts:
             attempt = entry["attempts"] + 1
             run_dir = self.store.root / "runs" / "review" / key / f"attempt-{attempt}"
-            self._resume(feature_id, key)
+            resumed = self._resume(feature_id, key)
             self._update(feature_id, key, lambda e, a=attempt, d=run_dir: e.update(  # counted BEFORE the run
                 attempts=a, status="running", running={"attempt": a, "started_at": utc_now(), "run_dir": str(d)}))
             self._fault(f"crash-after-attempt-counted:{feature_id}")
             run_dir.mkdir(parents=True, exist_ok=True)
-            result = reviewer.review(ReviewRequest(key=key, prompt=context.prompt, schema=context.schema,
-                                                   run_dir=run_dir, timeout_seconds=self.cfg.timeout_seconds))
+            gate = gate_for(self.store, self.config, "review", key, f"review {key} attempt {attempt} (foreground)",
+                            clock=self.clock)  # Issue #104: None unless shared availability covers the reviewer
+            try:
+                result = reviewer.review(ReviewRequest(key=key, prompt=context.prompt, schema=context.schema,
+                                                       run_dir=run_dir, timeout_seconds=self.cfg.timeout_seconds,
+                                                       gate=gate))
+            except BaseException:
+                if gate is not None:
+                    gate.settle("inconclusive", "the review run ended before the reviewer's result was judged",
+                                mark=False)
+                raise
+            shared = gate.record(result.details) if gate is not None else None  # ledger first
+            if shared:
+                result.details[OBSERVATION_DETAIL] = shared
             report.reviewer_runs += 1
-            last = self._handle(feature_id, key, attempt, result, context, report)
+            last = self._handle(feature_id, key, attempt, result, context, report, gate=gate, resumed=resumed)
             if last is None:
                 return
         self._complete(feature_id, key, "ERROR", f"no valid review in {self.cfg.max_attempts} attempt(s); last: "
@@ -601,14 +629,24 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
         raise NotImplementedError
 
     def _handle(self, feature_id: str, key: str, attempt: int, result: ReviewResult,  # pylint: disable=too-many-arguments
-                context: ReviewContext, report: ReviewReport) -> str | None:
+                context: ReviewContext, report: ReviewReport, *, gate: Gate | None = None,
+                resumed: bool = False) -> str | None:
         """One reviewer result — of a run here or of a Worker reviewer process. None: no further attempt now (given
         back, refused, a valid answer recorded, held or stale); else the attempt was used without a valid answer
-        (logged) and why is returned."""
+        (logged) and why is returned. Issue #104 (*gate*): the run's shared settlement, ledger first."""
         log = {"attempt": attempt, "status": result.status, "error": sanitize(result.error, 600),
                "details": {k: result.details.get(k) for k in ("auth", "cli_version", "model", "reported_model",
                                                               "api_key_source", "exit_code", "duration_seconds")
                            if k in result.details}, "ended_at": utc_now()}
+        deferred = result.status == "cancelled" and bool(result.details.get(DEFERRAL_DETAIL))
+        if gate is not None and not deferred:  # (a deferred attempt never started: nothing to settle)
+            gate.observe_again(result.details.get(OBSERVATION_DETAIL))
+            if result.status != "ok":
+                gate.settle("inconclusive", f"the reviewer run ended {result.status}")
+        if deferred:  # Issue #104: nothing started
+            forget_identities()
+            self._given_back(feature_id, key, result, {**log, "status": "shared-deferral"}, report, resumed=resumed)
+            return None
         if result.status in ("unavailable", "cancelled"):
             self._given_back(feature_id, key, result, log, report)
             return None
@@ -622,7 +660,7 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
             if recovery_enabled(self.config):
                 self._subscription(feature_id, key, limit, log, report)
                 return None
-        if result.status == "ok" and self._judge(feature_id, key, result, context, log, report):
+        if result.status == "ok" and self._judge(feature_id, key, result, context, log, report, gate):
             return None
         self._log(feature_id, key, log)
         return log["error"] or result.status
@@ -665,7 +703,8 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
         if watchdog.get("kind") == "deadline" and result.status != "ok":
             result = ReviewResult("timeout", error=f"the reviewer process was stopped at its deadline "
                                                    f"({watchdog.get('reason')})", details=result.details)
-        return self._handle(feature_id, key, int(running["attempt"]), result, context, report)
+        return self._handle(feature_id, key, int(running["attempt"]), result, context, report, resumed=bool(
+            running.get("resumed")), gate=closing(self.store, self.config, running, REVIEW_TAG_ENV, self.clock))
 
     @staticmethod
     def _interrupted(entry: dict[str, Any]) -> None:
@@ -729,22 +768,59 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
         times = [float(t) for t in ((wait or {}).get("until_epoch"), (flag or {}).get("until_epoch")) if t]
         until = max((t for t in times if t > now), default=None)
         if until is None:
-            return False
+            return self._shared_hold(feature_id, key, wait, report, now)
         report.status = "waiting-subscription"
         report.deferred.append(f"{feature_id}: no reviewer runs before {iso(until)} ({local_time(until)}): the Claude "
                                f"Code subscription is exhausted ({(wait or flag or {}).get('message') or 'limit'}); "
                                "no attempt was used")
         return True
 
-    def _resume(self, feature_id: str, key: str) -> None:
-        """An attempt starts for an entry that waited for the subscription: it no longer waits (kept as history)."""
-        if active_wait(self._now(feature_id, key)) is not None:
-            self._update(feature_id, key, lambda e: e["subscription_wait"].update(resumed_at=utc_now()),
-                         event=("review-subscription-resumed", {}))
+    def _shared_hold(self, feature_id: str, key: str, wait: Mapping[str, Any] | None, report: ReviewReport,
+                     now: float) -> bool:
+        """Issue #104: True while the shared subscription availability defers the reviewer (no attempt counted); an
+        entry still in its own subscription wait that this holds past that wait's maximum is ERROR (no model
+        request)."""
+        decision = precheck(self.store, self.config, "review", lambda: self.reviewer or self._default_reviewer(),
+                            now)
+        if decision is None:
+            return False
+        if wait is not None and passed(wait, self.cfg.subscription_max_wait_seconds, now):
+            self._complete(feature_id, key, "ERROR", (
+                f"the Claude Code subscription is still unavailable ({decision.reason}) and the review's own wait "
+                f"ended: at most {self.cfg.subscription_max_wait_seconds}s from its first limit notice "
+                f"({wait.get('since')}; github.review.subscription_max_wait_seconds). An operator decides "
+                f"(`github review retry {feature_id} "
+                "--reason … --apply` once the subscription is available)"), report)
+            return True
+        report.status = "waiting-subscription"
+        report.deferred.append(f"{feature_id}: no reviewer runs now: {decision.reason} (shared subscription "
+                               "availability); no attempt was used")
+        self.note_shared(feature_id, decision, wait, now)
+        return True
 
-    def _given_back(self, feature_id: str, key: str, result: ReviewResult, log: dict[str, Any],
-                    report: ReviewReport) -> None:
-        """Unavailable or cancelled: nothing was judged; the attempt is given back (bounded by the wait)."""
+    def note_shared(self, feature_id: str, decision: Any, wait: Mapping[str, Any] | None, now: float) -> None:
+        """Issue #104 (B5): remember that the shared availability defers this feature's review (`shared_deferrals`)."""
+        cand = self.store.load_feature(feature_id).pull_request
+        pr = cand.number if cand is not None else None
+        local = {"until": wait.get("until"), "deadline": iso(float(wait["since_epoch"]) +
+                                                             self.cfg.subscription_max_wait_seconds)} if wait else {}
+        self.shared_deferrals[f"review:{feature_id}"] = deferral(
+            "review", f"AI review of PR #{pr} ({feature_id})", decision, now, feature=feature_id, pr=pr, local=local)
+
+    def _resume(self, feature_id: str, key: str) -> bool:
+        """An attempt starts for an entry that waited for the subscription: it no longer waits (kept as history).
+        True: it waited until now (a late shared deferral of this attempt restores it: `_given_back`)."""
+        if active_wait(self._now(feature_id, key)) is None:
+            return False
+        self._update(feature_id, key, lambda e: e["subscription_wait"].update(resumed_at=utc_now()),
+                     event=("review-subscription-resumed", {}))
+        return True
+
+    def _given_back(self, feature_id: str, key: str, result: ReviewResult, log: dict[str, Any],  # pylint: disable=too-many-arguments
+                    report: ReviewReport, *, resumed: bool = False) -> None:
+        """Unavailable or cancelled: nothing was judged; the attempt is given back (bounded by the wait). Issue #104
+        (*resumed*): an attempt the shared availability deferred before its CLI started leaves the entry's own
+        subscription wait waiting again."""
         now = self.clock()
 
         def back(e: dict[str, Any]) -> None:
@@ -752,7 +828,9 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
             e.update(attempts=max(e["attempts"] - 1, 0), running=None, status="pending")
             if result.status == "unavailable" and not e["unavailable_since"]:
                 e["unavailable_since"] = {"at": utc_now(), "epoch": now}
-        entry = self._update(feature_id, key, back, event=("review-deferred", {"status": result.status,
+            if resumed and isinstance(e.get("subscription_wait"), dict):
+                e["subscription_wait"]["resumed_at"] = None
+        entry = self._update(feature_id, key, back, event=("review-deferred", {"status": log["status"],
                                                                                "error": log["error"][:300]}))
         since = entry["unavailable_since"]
         waited = now - float(since["epoch"]) if since else 0.0
@@ -765,13 +843,17 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
                                "(no attempt used; run again later)")
 
     def _judge(self, feature_id: str, key: str, result: ReviewResult, context: ReviewContext,  # pylint: disable=too-many-arguments
-               log: dict[str, Any], report: ReviewReport) -> bool:
-        """Validate an answer; True when the entry is complete."""
+               log: dict[str, Any], report: ReviewReport, gate: Gate | None = None) -> bool:
+        """Validate an answer; True when the entry is complete. Issue #104: only a valid answer (REQUEST_CHANGES
+        included) is the probe's success — recorded before the review is (ledger first); anything else inconclusive."""
         entry = self._update(feature_id, key, lambda e: e.update(unavailable_since=None))
         output_sha = hashlib.sha256(json.dumps(result.output, sort_keys=True, ensure_ascii=False,
                                                default=str).encode("utf-8")).hexdigest()
         review, problems = validate_output(result.output, head_sha=entry["binding"]["head_sha"], files=context.files,
                                            max_findings=self.cfg.max_findings)
+        valid = review is not None and decide(review, context.notes)[0] != "ERROR"
+        if gate is not None:
+            gate.settle("success" if valid else "inconclusive", "the reviewer's answer was invalid")
         if review is not None:
             outcome, reason = decide(review, context.notes)
             if outcome != "ERROR":

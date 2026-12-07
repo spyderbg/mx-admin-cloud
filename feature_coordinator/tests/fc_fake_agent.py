@@ -331,8 +331,12 @@ def status():
         print({"subscription": "Logged in using ChatGPT", "api-key": "Logged in using an API key - sk-***",
                "none": "Not logged in"}.get(auth, "Something else"))
         return 0 if auth in ("subscription", "api-key") else 1
+    # the account fields of the verified schema (Issue #104); a control file's `account` overrides them (None removes)
+    account = {"email": "not-a-real@example.invalid", "orgId": "00000000-0000-4000-8000-000000000000",
+               "orgName": "Not A Real Org", "storedLoginOrganizationUuid": "00000000-0000-4000-8000-000000000000",
+               **control().get("account", {})}
     data = {"subscription": {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
-                             "subscriptionType": "pro", "email": "not-a-real@example.invalid"},
+                             "subscriptionType": "pro", **{k: v for k, v in account.items() if v is not None}},
             "api-key": {"loggedIn": True, "authMethod": "api_key", "apiProvider": "firstParty"},
             "none": {"loggedIn": False, "authMethod": "none", "apiProvider": "firstParty"}}
     print(json.dumps(data.get(auth, {"loggedIn": True, "authMethod": "something-new", "apiProvider": "firstParty"}),

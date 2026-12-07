@@ -25,6 +25,7 @@ testpaths = ["tests"]
 
 [tool.pylint.format]
 max-line-length = 120
+max-module-lines = 3000
 
 [tool.pylint.design]
 max-args = 10

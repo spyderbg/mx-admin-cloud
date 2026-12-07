@@ -21,6 +21,9 @@ plus its scheduling record; FAILED → READY is used only when the policy schedu
 Outcome categories (classify):
 
   success / dependency / cancelled / interrupted / external   — not failures, no budget used
+  deferred      Issue #104: the shared subscription availability deferred the launch inside its S1 launch gate, before
+                the agent started (task_availability.launch_deferral) — not a failure, no notice; its ordinary charge
+                is exempt when nothing changed (task_budget.deferral_exemption_problem)
   transient     network errors, a CLI briefly missing, an agent timeout, a deferred commit —
                 bounded exponential backoff (initial · 2^(n-1), capped), then attention
   subscription  a usage limit was reported — WAITING; the next attempt at the reset time the CLI
@@ -68,7 +71,10 @@ from .locks import ProcessIdentity
 from .model import Task, TaskState, utc_now, validate_dag
 from .store import StateStore
 from .subscription_limit import LIMIT_DETAIL, TASK_EVIDENCE_EVENT, SubscriptionLimit
-from .task_budget import REFUSED, budget_view, compact, record_problem, settle_launch, subscription_window
+from .task_availability import launch_deferral
+from .task_budget import (
+    DEFERRAL, DEFERRED, REFUSED, budget_view, compact, record_problem, settle_launch, subscription_window,
+)
 
 SCHEDULING_SCHEMA = 1
 SERVICE_SCHEMA = 1
@@ -81,7 +87,7 @@ EXIT_DO_NOT_RESTART = 78    # EX_CONFIG: persistent startup failure; systemd Res
 SUCCESS, DEPENDENCY, CANCELLED, INTERRUPTED, EXTERNAL = "success", "dependency", "cancelled", "interrupted", "external"
 TRANSIENT, SUBSCRIPTION, VALIDATION = "transient", "subscription", "validation"
 CRITICAL, UNKNOWN = "critical", "unknown"
-NOT_FAILURES = (SUCCESS, DEPENDENCY, CANCELLED, INTERRUPTED, EXTERNAL)
+NOT_FAILURES = (SUCCESS, DEPENDENCY, CANCELLED, INTERRUPTED, EXTERNAL, DEFERRED)
 
 # Service states (conceptual W4 states; OFFLINE is derived when the recorded process is gone).
 AVAILABLE, BUSY, WAITING, PAUSED, RECOVERING = "AVAILABLE", "BUSY", "WAITING", "PAUSED", "RECOVERING"
@@ -426,6 +432,10 @@ def classify(before: Task, after: Task, events: Sequence[Mapping[str, Any]], *, 
             return Outcome(TRANSIENT, last_reason)
         return Outcome(UNKNOWN, last_reason or "failed without a recognized reason")
     # READY (deferred) or unchanged
+    deferral = launch_deferral(events, launch)  # Issue #104: deferred inside its launch gate, before the agent started
+    if deferral is not None:
+        return Outcome(DEFERRED, f"deferred before its agent started (shared subscription availability): "
+                                 f"{deferral['reason']}", evidence={DEFERRAL: deferral})
     if "run-cancelled" in kinds:
         return Outcome(CANCELLED, str(kinds["run-cancelled"].get("error") or "stopped"))
     if "runner-unavailable" in kinds:
@@ -566,7 +576,12 @@ def task_status(task: Task, rec: Scheduling | None, claim: Mapping[str, Any] | N
 def health_report(store: StateStore, config: ProjectConfig, now: float) -> dict[str, Any]:  # pylint: disable=too-many-locals
     """Read-only, structured health: the service (alive? responsive? state), the current agent,
     every task's scheduling status, what waits and what needs an operator; W4.6.1 R2: the AI reviews (an ERROR
-    review of a feature in review needs an operator); Issue #96: plan requests and the subscription (`plans`)."""
+    review of a feature in review needs an operator); Issue #96: plan requests and the subscription (`plans`);
+    Issue #104 (B5): the shared subscription availability (`subscription`: a cooldown or a probe is a healthy wait, a
+    ready task it holds back is `waiting-shared`; an unreadable record or an unattributable probe needs an operator)."""
+    from .subscription_report import shared_view  # pylint: disable=import-outside-toplevel
+    shared = shared_view(store, config, now)
+    held = {str(e.get("task")): e for e in shared["deferred"] if e.get("component") == "task"}
     record = load_service(store)
     claims = store.list_claims()
     identity = safe_identity(record.identity) if record and record.identity else None
@@ -598,8 +613,10 @@ def health_report(store: StateStore, config: ProjectConfig, now: float) -> dict[
                      "status": task_status(task, rec, claim, now), "launches": rec.launches,
                      "attempts": dict(rec.attempts), "next_attempt_at": iso(rec.next_attempt_at),
                      "waiting": rec.waiting, "attention": rec.attention, "budget": budget}
+            if entry["status"] == "ready" and task.id in held:  # Issue #104: no launch, charge or notice used
+                entry.update(status="waiting-shared", shared=held[task.id])
             refused = (budget["subscription"] or {}).get("refused")  # the policy in force: the service refuses it
-            if refused and entry["status"] in ("ready", "waiting-retry", "waiting-subscription"):
+            if refused and entry["status"] in ("ready", "waiting-retry", "waiting-subscription", "waiting-shared"):
                 entry.update(status="needs-attention", action=OPERATOR_ACTIONS[SUBSCRIPTION],
                              reason=f"its pending subscription retry may not start: {refused} — the service holds it "
                                     "for an operator before any retry")
@@ -612,14 +629,14 @@ def health_report(store: StateStore, config: ProjectConfig, now: float) -> dict[
                 entry["blocking_processes"] = blocking
             tasks.append(entry)
     attention = [t for t in tasks if t["status"] == "needs-attention"]
-    waiting = [t for t in tasks if t["status"] in ("waiting-retry", "waiting-subscription")]
+    waiting = [t for t in tasks if t["status"] in ("waiting-retry", "waiting-subscription", "waiting-shared")]
     from .planning_subscription import SUBSCRIPTION_ATTENTION, cooldown, planning_view  # pylint: disable=import-outside-toplevel
     from .review_worker import review_view  # pylint: disable=import-outside-toplevel
     reviews = review_view(store)
     plans = planning_view(store)  # Issue #96: plan requests waiting for the subscription (healthy) or stopped waiting
     healthy = alive and state not in (UNRESPONSIVE, NEEDS_ATTENTION) and not attention and not any(
         r.get("feature_state") == "review" and r["category"] in ("error", "unreadable") for r in reviews) \
-        and not any(p["category"] == SUBSCRIPTION_ATTENTION for p in plans)
+        and not any(p["category"] == SUBSCRIPTION_ATTENTION for p in plans) and shared["healthy"]
     return {"worker_id": record.worker_id if record else None, "state": state,
             "diagnosis": diagnose(state, record if alive else None, tasks, waiting),
             "recorded_state": record.state if record else None, "reason": record.reason if record else "",
@@ -631,10 +648,10 @@ def health_report(store: StateStore, config: ProjectConfig, now: float) -> dict[
             "last_checkpoint": record.last_checkpoint if record else None,
             "counters": record.counters if record else {}, "tasks": tasks, "waiting": waiting,
             "attention": attention, "pending": sum(t["status"] in ("ready", "waiting-retry", "waiting-subscription",
-                                                                    "interrupted", "orphaned", "running")
-                                                   for t in tasks),
+                                                                    "waiting-shared", "interrupted", "orphaned",
+                                                                    "running") for t in tasks),
             "control": read_control(store), "reviews": reviews, "plans": plans,
-            "planning_cooldown": cooldown(store, now), "healthy": healthy}
+            "planning_cooldown": cooldown(store, now), "subscription": shared, "healthy": healthy}
 
 
 def blocking_survivors(rec: Scheduling | None) -> list[int]:

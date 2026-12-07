@@ -1,0 +1,169 @@
+# Unified Subscription Availability — Deployment, Activation and Rollback Runbook (Issue #104)
+
+**Status:** prepared, **not executed**. Each phase needs the operator's approval; activation (phase B) is a separate decision from the deployment (phase A). Architecture and semantics: [subscription-availability.md](subscription-availability.md).
+
+**What must not change:** `worker.max_launches_per_task: 1`, provider selection, authentication (subscription logins, no API keys), the independent recovery budgets (`max_rechecks`, `max_wait_seconds`, planning and review recovery settings), the Automatic PR Repair limits, the native hardening settings and sandbox permissions. Native hardening is **not** a prerequisite for activation.
+
+**No model requests.** Nothing in this runbook sends a model request: `claude auth status` (inside the commands below) is a local login check.
+
+## Placeholders
+
+Copy them from the installed unit (`systemctl --user cat mx-admin-worker`, [operations §11](operations.md#11-test-environment-relocation-updating-the-desktop-worker-2026-10-30)):
+
+| Placeholder | Meaning |
+|---|---|
+| `<CODE>` | the service's `WorkingDirectory` (the Worker code worktree) |
+| `<PY>` | the interpreter in `ExecStart` |
+| `<REPO>`, `<STATE>`, `<CFG>` | `--repo`, `--state-dir`, `--project-config` from `ExecStart` |
+| `<SHA>` | the full approved merge commit |
+| `<EVID>` | a new evidence directory, e.g. `~/i104-deploy-evidence-<date>` |
+
+Run every CLI command from `<CODE>` with the service's global options; run pre-start checks with `python -B` and `PYTHONDONTWRITEBYTECODE=1`, so the service's own `.pyc` writes remain the evidence that it loaded the new code:
+
+```sh
+FC=(env PYTHONDONTWRITEBYTECODE=1 <PY> -B -m feature_coordinator --repo <REPO> --state-dir <STATE> --project-config <CFG>)
+```
+
+## A. Deploy the reviewed code with shared availability disabled
+
+**A1. Verify the approved merge commit.**
+```sh
+git -C <REPO> fetch origin
+git -C <REPO> rev-parse origin/dev               # must equal <SHA>
+git -C <REPO> merge-base --is-ancestor <SHA> origin/dev && echo ancestor-ok
+git -C <REPO> show --stat <SHA> | head -50        # the reviewed Issue #104 merge
+```
+Stop on any mismatch.
+
+**A2. Pause the Worker.** The pause is a persistent flag (`flags/worker-control.json`): it survives the stop and the start, so the Worker starts PAUSED in A8.
+```sh
+"${FC[@]}" worker pause --reason "Issue #104 deployment"
+"${FC[@]}" worker status                          # PAUSED; an active agent may still finish
+```
+
+**A3. Confirm nothing covered is still active.** Wait until all of these hold:
+```sh
+"${FC[@]}" worker status                          # no current agent, no claim
+"${FC[@]}" github review status                   # no reviewer process "running"
+"${FC[@]}" github planning status                 # no planner run in progress
+"${FC[@]}" integration schedule                   # no integration stage running
+ls <STATE>/claims                                 # empty
+systemctl --user status mx-admin-worker           # the cgroup shows the service process only (no agent, planner, reviewer)
+```
+Do not stop processes by name (no `pkill`). If something still runs, wait for it.
+
+**A4. Stop the Worker.**
+```sh
+systemctl --user stop mx-admin-worker
+systemctl --user is-active mx-admin-worker        # inactive
+```
+
+**A5. Back up configuration and state (read-only copies).**
+```sh
+mkdir -p <EVID> && chmod 700 <EVID>
+cp -p <CFG> <EVID>/project-config.before.yaml && sha256sum <CFG> > <EVID>/config.sha256
+(cd <STATE> && find . -type f ! -path './locks/*' -exec sha256sum {} +) > <EVID>/state-manifest.before.txt
+tar -C <STATE> -cpf <EVID>/state-before.tar --exclude=./locks .
+git -C <CODE> rev-parse HEAD > <EVID>/code-before.txt
+journalctl --user -u mx-admin-worker -n 0 --show-cursor > <EVID>/journal-cursor.txt
+```
+
+**A6. Deploy the reviewed code.**
+```sh
+git -C <CODE> checkout --detach <SHA>
+git -C <CODE> rev-parse HEAD                      # <SHA>
+```
+
+**A7. Validate the configuration with shared availability disabled.** The configuration must not contain `worker.retry.subscription.shared` yet (or contain `false`).
+```sh
+"${FC[@]}" config --config <CFG>                  # valid
+grep -n 'shared:' <CFG> || echo "shared key absent (default false)"
+"${FC[@]}" worker subscription status             # INACTIVE — worker.retry.subscription.shared is false
+"${FC[@]}" doctor                                 # state directory checks (no --apply)
+```
+Confirm unchanged: `max_launches_per_task: 1`, providers, hardening, repair limits (diff against `<EVID>/project-config.before.yaml`: no difference).
+
+**A8. Start the Worker (it is still PAUSED) and verify its health.**
+```sh
+systemctl --user start mx-admin-worker
+"${FC[@]}" worker status                          # PAUSED
+"${FC[@]}" worker health --json                   # healthy; "subscription": {"active": false, ...}
+"${FC[@]}" worker attention                       # nothing
+ls -l --time-style=full-iso <CODE>/feature_coordinator/__pycache__/subscription_report*.pyc   # written at the start
+```
+Expected state difference against A5: only `events.jsonl` (appended), `flags/agent-exclusive.json`, `service/worker.json`, `worker-startup.json`. No `subscription/` directory.
+
+At this point the deployment can be accepted with shared availability **disabled**; phase B may follow later.
+
+## B. Activate shared availability (separate operator approval)
+
+**B1. Pause, confirm idle and stop** exactly as A2–A4. Back up the configuration again (`<EVID>/project-config.before-activation.yaml`).
+
+**B2. Enable it.** Add exactly one key; change nothing else:
+```yaml
+worker:
+  retry:
+    subscription:
+      shared: true
+```
+```sh
+"${FC[@]}" config --config <CFG>                  # valid
+diff <EVID>/project-config.before-activation.yaml <CFG>    # only the one added line
+```
+
+**B3. Validate activation and the subscription identity without a model request.**
+```sh
+"${FC[@]}" worker subscription status             # "active"; no scope recorded yet (the key appears at the first covered launch)
+"${FC[@]}" worker subscription-smoke              # DRY RUN only, never --apply:
+                                                   #  roles: cli_ok and authentication_ok true (claude auth status: the subscription)
+                                                   #  shared_availability: active true, verdict "allow"
+```
+The smoke dry run runs `claude auth status` only. Never add `--apply` here: that would make real model requests.
+
+**B4. Start (still PAUSED) and verify.**
+```sh
+systemctl --user start mx-admin-worker
+"${FC[@]}" worker health --json                   # healthy; subscription.active true, readable true, attention []
+"${FC[@]}" worker status
+"${FC[@]}" worker waiting
+"${FC[@]}" worker attention                       # nothing
+```
+
+**B5. Resume normal operation.**
+```sh
+"${FC[@]}" worker resume
+"${FC[@]}" worker status                          # AVAILABLE / BUSY as work arrives
+```
+After the first covered Claude Code launch, `worker subscription status` shows one scope (`claude-code #xxxxxxxx: AVAILABLE`), and `<STATE>/subscription/scope.key` exists (mode 0600).
+
+## M. Monitoring
+
+| Check | Expected | If not |
+|---|---|---|
+| `worker health --json` → `subscription` | `active: true`, `readable: true`, `healthy: true` | see attention |
+| `worker subscription status` | `AVAILABLE`, or a `COOLING` / `PROBE-DUE` / `PROBING` wait that ends by itself | a wait needs no action; never `reset-retries` for it |
+| `worker attention` | empty | `unreadable` → `worker subscription rebuild --reason …` (dry run, then `--apply`); `probe-ownership-unknown` → verify none of the probe runs, then `worker subscription clear '<shown>' --reason …` (dry run, then `--apply`) |
+| `worker waiting` | deferred items name their scope, state and local deadline | a component past its own deadline ends in its existing attention outcome |
+| events.jsonl | `subscription-*` events only at real limits, probes, clears | — |
+
+An early end of a real cooldown (a plan upgrade, a verified reset) is only ever `worker subscription clear SCOPE --reason … --apply`, after a dry run.
+
+## D. Disable shared availability (feature off, same code)
+
+1. Pause, confirm idle and stop (A2–A4).
+2. Set `worker.retry.subscription.shared: false` (or remove the key). `config --config <CFG>`: valid.
+3. Start, check `worker subscription status` (INACTIVE) and `worker health`, then `worker resume`.
+
+The record, key and events stay on disk, inert. Local recovery works exactly as before Issue #104.
+
+## R. Roll back to the pre-Issue #104 code
+
+1. Pause, confirm idle and stop (A2–A4).
+2. **Remove `worker.retry.subscription.shared` from `<CFG>`** (also when it is `false`): the older loader refuses the unknown key and would exit 78 without starting. `diff` against the A5 backup: identical.
+3. `git -C <CODE> checkout --detach <PREVIOUS SHA>` (from `<EVID>/code-before.txt`).
+4. Validate with the older code: `"${FC[@]}" config --config <CFG>` (valid), `"${FC[@]}" worker status` (no error).
+5. Start; verify `worker status`, `worker health`, `worker attention`; then `worker resume`.
+
+Nothing in the state directory needs removal: older code never reads `subscription/`, reads flags by name only, and treats the new events, the `deferred` history entries and `shared_deferral` reviewer details as free-form. Restoring `<EVID>/state-before.tar` is **not** part of a rollback (it would discard work recorded since); it exists for forensic comparison only.
+
+Rolling forward again: repeat phase A (and B if wanted); the record is found unchanged.

@@ -41,12 +41,14 @@ again, e.g. after the Issue was reopened).
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from .subscription_limit import SubscriptionLimit, next_wait
 
 WAITING_SUBSCRIPTION = "waiting-subscription"     # a plan request's category while it waits
+WAITING_SHARED = "waiting-shared"                  # Issue #104 (B5): a request the shared availability defers
 SUBSCRIPTION_ATTENTION = "subscription-attention"  # its category once it stopped waiting (an operator decides)
 ATTENTION_KIND = "subscription"                    # PlanRecord.attention["kind"] of such a request
 
@@ -163,7 +165,12 @@ def wait_text(wait: Mapping[str, Any]) -> str:
 
 def planning_view(store: Any) -> list[dict[str, Any]]:
     """The PENDING plan requests that wait for the subscription, and those that stopped waiting (operator attention);
-    read-only, local, never Issue text. The cooldown itself is `cooldown` (it may outlast every pending request)."""
+    read-only, local, never Issue text. The cooldown itself is `cooldown` (it may outlast every pending request).
+    Issue #104 (B5): an authorized request the shared availability defers is `waiting-shared` — a fresh one (no local
+    wait) from what the planning pass recorded (subscription_deferrals.py), one whose own wait is pending carries it as
+    `shared`."""
+    from .subscription_deferrals import current  # pylint: disable=import-outside-toplevel
+    shared = {e.get("issue"): e for e in current(store, "planning", time.time()).values()}  # B6: ledger-backed only
     rows = []
     for raw in store.list_records("plan"):
         request = raw.get("request") if isinstance(raw.get("request"), Mapping) else {}
@@ -177,7 +184,11 @@ def planning_view(store: Any) -> list[dict[str, Any]]:
             continue
         rows.append({"issue": raw.get("issue_number"), "feature": raw.get("id"), "category": category,
                      "request": request.get("id"), "actor": request.get("actor"), "attempts": raw.get("attempts"),
-                     "wait": dict(wait or {}), "reason": attention.get("reason", "")})
+                     "wait": dict(wait or {}), "reason": attention.get("reason", ""),
+                     "shared": shared.pop(raw.get("issue_number"), None) if category == WAITING_SUBSCRIPTION else None})
+    rows += [{"issue": issue, "feature": entry.get("feature"), "category": WAITING_SHARED,
+              "request": entry.get("label_event"), "actor": entry.get("actor"), "attempts": 0, "wait": {},
+              "reason": "", "shared": entry} for issue, entry in shared.items()]
     return sorted(rows, key=lambda r: (r["issue"] or 0))
 
 
@@ -190,7 +201,16 @@ def planning_state(rows: list[dict[str, Any]]) -> tuple[str, str] | None:
         return "NEEDS_ATTENTION", "; ".join(stopped)
     waits = [f"the plan request of #{r['issue']} {wait_text(r['wait'])}" for r in rows
              if r["category"] == WAITING_SUBSCRIPTION]
+    waits += [f"the plan request of #{r['issue']} {shared_text(r['shared'])}" for r in rows
+              if r["category"] == WAITING_SHARED]
     return ("WAITING", "; ".join(waits)) if waits else None
+
+
+def shared_text(entry: Mapping[str, Any]) -> str:
+    """Issue #104 (B5): one phrase for a request the shared availability defers (no attempt used)."""
+    return (f"is deferred by the shared Claude Code subscription availability ({entry.get('scope') or 'scope unknown'} "
+            f"{str(entry.get('state') or '').lower()}" + (f" until {entry['until']}" if entry.get("until") else "")
+            + "; no planner attempt used, it resumes by itself)")
 
 
 def cooldown_line(cool: Mapping[str, Any]) -> str:
@@ -202,11 +222,19 @@ def cooldown_line(cool: Mapping[str, Any]) -> str:
 
 def status_lines(row: Mapping[str, Any], indent: str = "  ") -> list[str]:
     """`worker status` / `worker waiting` / `worker attention` lines for one plan request (never Issue text)."""
-    wait = row.get("wait") or {}
+    wait, shared = row.get("wait") or {}, row.get("shared") or {}
+    held = [f"{indent}Shared availability: {shared_text(shared)} (since {shared.get('since')})"] if shared else []
+    if row["category"] == WAITING_SHARED:
+        local = shared.get("local") or {}
+        return [f"{row['feature']}:", f"{indent}Planning: WAITING_SHARED (authorized request: label event "
+                f"{row['request']} by {row['actor']}; no planner attempt used; it resumes by itself)", *held,
+                f"{indent}Local recovery: " + (f"its own wait until {local.get('until')}, at most until "
+                                                f"{local.get('deadline')}" if local else "none (no local wait)"),
+                f"{indent}action: none — the request stays authorized and unanswered; nothing is reset or cleared"]
     if row["category"] == WAITING_SUBSCRIPTION:
         return [f"{row['feature']}:", f"{indent}Planning: WAITING_SUBSCRIPTION (pending authorized request: label "
                 f"event {row['request']} by {row['actor']}; it resumes by itself)",
-                f"{indent}Resume after: {wait.get('until')} ({local_time(_until(wait))})",
+                f"{indent}Resume after: {wait.get('until')} ({local_time(_until(wait))})", *held,
                 f"{indent}Planner attempts consumed: {row['attempts']}",
                 f"{indent}Limit notices: {wait.get('notices')} (since {wait.get('since')}; "
                 f"{'reset reported by Claude Code' if wait.get('reliable') else 'conservative recheck'})",

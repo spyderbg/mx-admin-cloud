@@ -1,7 +1,8 @@
 """W4.5 commands: `python -m feature_coordinator github planning …` — label-driven Issue planning (intake_plan.py).
 
     github planning status [--json]      the local plan records: version, status, tasks, approval (read-only;
-                                         no GitHub request)
+                                         no GitHub request); Issue #104 (B5): the authorized plan requests the shared
+                                         subscription availability defers, also those with no plan record yet
     github planning show NUMBER [--json] one Issue's plan record with every version (read-only, local)
     github planning labels [--apply]     create the four `worker:*` labels that are missing (never edits one;
                                          dry run unless --apply)
@@ -13,6 +14,7 @@ Planning itself runs inside the intake poll (`github intake poll --apply`, or th
 from __future__ import annotations
 
 import argparse
+import time
 from typing import Any
 
 from .config import ProjectConfig
@@ -20,8 +22,10 @@ from .github_commands import _emit, _state, _tracker  # pylint: disable=protecte
 from .intake import feature_id_for
 from .intake_plan import ensure_worker_labels
 from .planning import PlanRecord, load_plan
-from .planning_subscription import ATTENTION_KIND, pending_wait, wait_text
+from .planning_subscription import ATTENTION_KIND, pending_wait, shared_text, wait_text
 from .store import StateStore
+from .component_availability import covered
+from .subscription_deferrals import current
 
 
 def _row(record: PlanRecord) -> dict[str, Any]:
@@ -59,17 +63,37 @@ def _subscription_line(record: PlanRecord) -> str:
             + (f"; {sub['ended']}" if sub["state"] == "withdrawn" else "") + ")")
 
 
+def _shared_line(entry: dict[str, Any] | None) -> str:
+    """Issue #104 (B5): the shared availability's hold on an authorized request ('' : none)."""
+    if not entry:
+        return ""
+    local = entry.get("local") or {}
+    return (f"\n       shared: WAITING_SHARED — {shared_text(entry)} since {entry.get('since')}; label event "
+            f"{entry.get('label_event')} by {entry.get('actor')}; local recovery: "
+            + (f"its own wait until {local.get('until')}, at most until {local.get('deadline')}" if local else "none"))
+
+
 def cmd_status(args: argparse.Namespace, config: ProjectConfig) -> int:
-    """Every local plan record (read-only)."""
+    """Every local plan record, and every authorized request the shared availability defers (read-only)."""
     store = StateStore(_state(args, config))
     rows = sorted((_row(PlanRecord.from_dict(raw)) for raw in store.list_records("plan")), key=lambda r: r["issue"])
     records = {raw["id"]: PlanRecord.from_dict(raw) for raw in store.list_records("plan")}
+    held = {e.get("issue"): e for e in (current(store, "planning", time.time()) if covered(config, "planning")
+                                        else {}).values()}  # B6: only what the ledger still backs
+    for row in rows:
+        row["shared"] = held.pop(row["issue"], None)
+    fresh = [{"issue": issue, "feature": entry.get("feature"), "status": "waiting-shared", "version": None,
+              "tasks": [], "attention": None, "approval": None, "subscription": None, "shared": entry}
+             for issue, entry in held.items()]  # deferred before anything was recorded for them
     lines = [f"#{r['issue']:<5} {r['status']:9s} v{r['version'] or '-'} {', '.join(r['tasks']) or '-'}"
-             + _subscription_line(records[r["feature"]])
+             + _subscription_line(records[r["feature"]]) + _shared_line(r["shared"])
              + (f"\n       attention: {r['attention']}" if r["attention"] else "")
              + (f"\n       approved by {r['approval'].get('actor')} (approval sha256 "
                 f"{str(r['approval'].get('approval_sha256'))[:16]}…)" if r["approval"] else "")
-             for r in rows] or ["no planned Issues"]
+             for r in rows]
+    lines += [f"#{r['issue']:<5} waiting-shared (no plan record yet){_shared_line(r['shared'])}" for r in fresh]
+    rows = sorted([*rows, *fresh], key=lambda r: r["issue"] or 0)
+    lines = lines or ["no planned Issues"]
     if not config.github.planning.enabled:
         lines.append("note: github.planning.enabled is false — `worker:*` labels are not acted on")
     _emit(args, rows, lines)
