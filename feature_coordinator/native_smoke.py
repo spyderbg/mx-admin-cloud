@@ -133,9 +133,9 @@ def smoke_admission(config: ProjectConfig, state_dir: Path, identity: str, now: 
     is created; each launch's own gate decides authoritatively). verdict: allow | probe | defer."""
     from .store import StateStore  # pylint: disable=import-outside-toplevel
     from .subscription_availability import ALLOW, AVAILABLE, DEFER, Admission  # pylint: disable=import-outside-toplevel
-    from .subscription_ledger import held  # pylint: disable=import-outside-toplevel
+    from .subscription_ledger import held, scope_for  # pylint: disable=import-outside-toplevel
     from .subscription_limit import iso  # pylint: disable=import-outside-toplevel
-    from .subscription_scope import activation_problem, redacted, scope_for  # pylint: disable=import-outside-toplevel
+    from .subscription_scope import activation_problem, redacted  # pylint: disable=import-outside-toplevel
     inactive = activation_problem(config)
     if inactive:
         return {"active": False, "verdict": ALLOW, "reason": inactive}

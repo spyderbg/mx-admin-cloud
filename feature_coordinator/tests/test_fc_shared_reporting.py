@@ -200,7 +200,8 @@ def test_an_unreadable_record_is_rebuilt_only_by_an_operator(store: StateStore,
     out = capsys.readouterr().out
     assert "dry run" in out and "COOLING after the rebuild" in out and snapshot(store.root) == before
     assert cli_main([*base, "--apply"]) == 0
-    assert "rebuilt" in capsys.readouterr().out and list(path.parent.glob("availability.json.unreadable-*"))
+    kept = [p.read_text() for p in path.parent.glob("availability.json.aside-*")]
+    assert "rebuilt" in capsys.readouterr().out and kept == ["{"]   # the unreadable original is kept
     assert load(store).rebuilt_epoch and shared_view(store, enabled(), time.time())["scopes"][0]["kind"] == "cooling"
     [event] = [e for e in store.events() if e["kind"] == "subscription-rebuilt"]
     assert event["reason"] == "disk error" and event["actor"].startswith("operator (")

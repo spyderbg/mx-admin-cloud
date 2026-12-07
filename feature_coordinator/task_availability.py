@@ -60,12 +60,12 @@ from .repair_record import agent_attempt, load_repair
 from .subscription_availability import AVAILABLE, DEFER, PROBE, Admission, admission, observation, observation_id, view
 from .subscription_deferrals import deferral, note_deferrals
 from .subscription_ledger import (
-    admit, complete_clears, load, observe, recover_probes, release, release_holder, start_probe,
+    admit, complete_clears, load, observe, recover_probes, release, release_holder, scope_for, start_probe,
 )
 from .subscription_limit import LIMIT_DETAIL, TASK_EVIDENCE_EVENT, SubscriptionLimit, iso, scrub
 from .subscription_runs import ADMITTED_EVENT, admitted, recover, relative_run, unsettled
 from .subscription_runs import settled as mark_settled
-from .subscription_scope import IdentityCache, activation_problem, redacted, scope_for
+from .subscription_scope import IdentityCache, activation_problem, redacted
 from .supervisor import RUN_TAG_ENV
 from .task_budget import effective_bounds, ordinary_used, pending_problem
 

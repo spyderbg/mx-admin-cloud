@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import os
 import stat
 from pathlib import Path
 from typing import Any
@@ -23,9 +22,10 @@ from feature_coordinator.errors import ConfigError, StateDirError
 from feature_coordinator.native_backend import SubscriptionCheck, _claude_status, check_subscription
 from feature_coordinator.providers import ProviderKind
 from feature_coordinator.store import StateStore
+from feature_coordinator.subscription_ledger import load_key, scope_for
 from feature_coordinator.subscription_scope import (
-    KEY_BYTES, IdentityCache, account_identity, activation_problem, directory, identity_problem, load_key, redacted,
-    scope_for, scope_id, valid_scope,
+    KEY_BYTES, IdentityCache, account_identity, activation_problem, directory, identity_problem, redacted, scope_id,
+    valid_scope,
 )
 
 from fc_helpers import EXAMPLE_CONFIG
@@ -141,7 +141,7 @@ def test_an_unsafe_key_fails_closed(store: StateStore, tmp_path: Path, damage: s
         path.write_bytes(b"x" * (KEY_BYTES - 1))
     elif damage == "link":
         target = tmp_path / "elsewhere.key"
-        target.write_bytes(os.urandom(KEY_BYTES))
+        target.write_bytes(path.read_bytes())  # the same key elsewhere: refused as a link, not by its fingerprint
         target.chmod(0o600)
         path.unlink()
         path.symlink_to(target)

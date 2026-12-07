@@ -35,11 +35,21 @@ an inconclusive end through `release`. Only `release(success)` by the current ho
 the generation the probe was authorized against — a newer observation stays. Cancellation, timeouts, malformed output,
 unrelated failures and abandoned probes are never a recovery; an unknown holder changes nothing.
 
-Corruption. An unreadable or invalid record raises StateDirError and callers fail closed. `rebuild` (an operator
-decision) moves it aside and replays events.jsonl in order — observations with their original generations, clears and
-recoveries, reservations — then adds component evidence under the acceptance rules. Rebuilt evidence may be
-incomplete, so the rebuilt record's `rebuilt_epoch` keeps every scope out of AVAILABLE until a probe granted after the
-rebuild succeeds or an operator clears.
+Initialization (PR #105 review). The record is written BEFORE its scope key: `_save` writes the first record with the
+new key's check (`key_check`), then `subscription-initialized`, then the key (O_EXCL). So a key never exists without
+its record: an ABSENT record is a first initialization only while no key, no set-aside record and no earlier shared
+event exists (`missing_problem`); anything else fails closed. A key is created only while nothing durable depends on
+an earlier one (`key_dependency`: a scope in the record, or an event naming a scope since the last initialization) —
+an interrupted initialization is completed, a lost key never regenerated (subscription_scope.SubscriptionKeyError).
+
+Corruption. An unreadable, invalid or missing record raises StateDirError and callers fail closed. `rebuild` (an
+operator decision, under the coordinator lock and decided again there) keeps the original aside, then replaces it in
+ONE atomic write — the record is never absent — by a replay of events.jsonl in order (observations with their original
+generations, clears and recoveries, reservations) plus the run-bound component evidence under the acceptance rules
+(subscription_runs.run_evidence). It is refused while a covered run admitted before the record broke still runs
+(nothing new is admitted while it is unreadable). Rebuilt evidence may still be incomplete, so the rebuilt record's
+`rebuilt_epoch` keeps every scope out of AVAILABLE until a probe granted after the rebuild succeeds or an operator
+clears. A lost key is restored from a backup, or replaced by `rebuild(new_key=True)`: no scope, every account probes.
 """
 
 from __future__ import annotations
@@ -52,12 +62,17 @@ from .errors import StateDirError
 from .issue_sync import SimulatedCrash
 from .locks import ProcessIdentity
 from .model import utc_now
+from .store import atomic_write_json
 from .subscription_availability import (
     COMPONENTS, HOLDER, PROBE, PROBING, RECORD_ID, AvailabilityRecord, Admission, acceptance, admission, counted,
     describe, identity_problem, new_scope, observation_problem, probe_problem, prune, tags_problem, view,
 )
 from .subscription_limit import iso, scrub
-from .subscription_scope import directory, ensure_directory, redacted, valid_scope
+from .subscription_scope import (
+    KEY_BYTES, SubscriptionKeyError, checked_key, directory, ensure_directory, key_check, key_path, redacted,
+    valid_scope, write_key,
+)
+from .subscription_scope import scope_id as derive_scope
 from .supervisor import tagged_processes
 
 RELEASE_OUTCOMES = ("success", "inconclusive")
@@ -69,20 +84,125 @@ ABANDONED_EVENT = "subscription-probe-abandoned"
 CLEAR_INTENT_EVENT = "subscription-clear-requested"
 CLEARED_EVENT = "subscription-cleared"
 RECOVERED_EVENT = "subscription-recovered"
+INITIALIZED_EVENT = "subscription-initialized"
+REBUILT_EVENT = "subscription-rebuilt"
+ASIDE = ".aside-"                       # `availability.json.aside-<time>`: a record (or key) an operator recovery kept
 
 
 # -- the record --------------------------------------------------------------------------------------------------------
 
 def load(store: Any) -> AvailabilityRecord:
-    """The shared availability (an empty one when none was written yet). Unreadable or invalid: StateDirError."""
+    """The shared availability (an empty one before its first initialization). StateDirError (fail closed) when it is
+    unreadable or invalid, or missing although earlier state shows it was initialized (`missing_problem`);
+    SubscriptionKeyError when the scope key it depends on is missing, unreadable or another key."""
     raw = store.load_record("subscription", RECORD_ID)
-    return AvailabilityRecord.from_dict(raw) if raw is not None else AvailabilityRecord()
+    if raw is None:
+        problem = missing_problem(store)
+        if problem:
+            raise (StateDirError if os.path.lexists(key_path(store.root)) else SubscriptionKeyError)(problem)
+        return AvailabilityRecord()
+    record = AvailabilityRecord.from_dict(raw)
+    checked_key(store.root, record.key_check, lambda: key_dependency(store, record.scopes))
+    return record
 
 
-def _save(store: Any, record: AvailabilityRecord) -> None:
+def _events(store: Any) -> list[dict[str, Any]]:
+    try:
+        return store.events()
+    except (OSError, ValueError) as exc:
+        raise StateDirError(f"events.jsonl cannot be read: {scrub(exc, 200)}") from exc
+
+
+def key_dependency(store: Any, scopes: Mapping[str, Any], events: Sequence[Mapping[str, Any]] | None = None) -> str:
+    """What durable state depends on the CURRENT scope key ('' : nothing — it may be created): a scope in the record,
+    or an events.jsonl line naming a scope since the key was last (re)initialized (a run bound to it, an observation,
+    a deferral). Read only when the key is absent."""
+    if scopes:
+        return f"the shared record holds {len(scopes)} scope(s) derived under it"
+    named = False
+    for event in _events(store) if events is None else events:
+        kind = str(event.get("kind"))
+        if kind == INITIALIZED_EVENT:
+            named = False
+        elif kind.startswith("subscription-") and valid_scope(event.get("scope")):
+            named = True
+    return "events.jsonl records subscription state under it" if named else ""
+
+
+def missing_problem(store: Any, events: Sequence[Mapping[str, Any]] | None = None) -> str:
+    """Why an ABSENT record is not a first initialization ('' : it is one): its key exists (the record is always
+    written before its key), an earlier record was set aside, or events.jsonl shows earlier shared state."""
+    folder = directory(store.root)
+    if os.path.lexists(key_path(store.root)):
+        return ("the shared availability record is missing although its scope key exists (previously initialized "
+                "state): `worker subscription rebuild`")
+    if folder.is_dir() and any(folder.glob(f"{RECORD_ID}.json{ASIDE}*")):
+        return ("the shared availability record is missing; an earlier one was set aside: `worker subscription "
+                "rebuild`")
+    for event in _events(store) if events is None else events:
+        kind = str(event.get("kind"))
+        if kind in (INITIALIZED_EVENT, REBUILT_EVENT) or (kind.startswith("subscription-")
+                                                            and valid_scope(event.get("scope"))):
+            return ("the shared availability record and its scope key are missing, but events.jsonl records earlier "
+                    "shared state: restore both from a backup, or `worker subscription rebuild --new-key`")
+    return ""
+
+
+def _save(store: Any, record: AvailabilityRecord, faults: set[str] | None = None) -> None:
+    """Write *record* (revision-checked). Every writer `load`s first in the same transaction, so an absent key here
+    means nothing durable depends on one: this write initializes it — the record with the new key's check FIRST, then
+    `subscription-initialized`, then the key (O_EXCL). A crash in between leaves a record with no scope and no key:
+    the next initialization replaces its check (nothing was derived under the lost key)."""
     ensure_directory(store.root)
+    fresh = None
+    if not os.path.lexists(key_path(store.root)):
+        fresh = secrets.token_bytes(KEY_BYTES)
+        record.key_check = key_check(fresh)
+    elif not record.key_check:
+        record.key_check = key_check(checked_key(store.root, "", lambda: "") or b"")
     record.updated_at = utc_now()
     store.save_record("subscription", record)
+    if fresh is not None:
+        store.append_event(INITIALIZED_EVENT, key_check=record.key_check)
+        _fault(faults, "crash-after-subscription-initialized")
+        write_key(store.root, fresh)
+
+
+def initialize(store: Any, *, faults: set[str] | None = None) -> bytes:
+    """Create the scope key (subscription_scope.load_key): only while nothing durable depends on an earlier one —
+    `load` refuses otherwise (SubscriptionKeyError: never regenerated automatically). Keeps every other field of an
+    existing record (a rebuild's epoch)."""
+    with store.transaction():
+        record = load(store)
+        key = checked_key(store.root, record.key_check, lambda: key_dependency(store, record.scopes))
+        if key is not None:
+            return key
+        _save(store, record, faults)  # no key: `_save` gives the record the new key's check (a stale one included)
+        return checked_key(store.root, record.key_check, lambda: "") or b""
+
+
+def load_key(store: Any, *, create: bool) -> bytes | None:
+    """The protected local scope key, checked against the shared record (None: there is none yet and *create* is false
+    — read-only callers never create it). Created only while nothing durable depends on an earlier key (a first
+    initialization, or one a crash interrupted), under the coordinator lock, by `initialize`: the record with the new
+    key's check is written BEFORE the key, so a key never exists without the record that names it. Anything else:
+    SubscriptionKeyError (fail closed; subscription_scope)."""
+    if not create:
+        if not os.path.lexists(directory(store.root)):
+            return None
+        record = load(store)  # checks the key against the record (and what depends on it when it is absent)
+        return checked_key(store.root, record.key_check, lambda: "")
+    with store.transaction():
+        ensure_directory(store.root)
+        return initialize(store)
+
+
+def scope_for(store: Any, identity: str | None, *, create: bool = True) -> str | None:
+    """The scope of *identity* (None: no identity, or no key yet and *create* is false)."""
+    if not identity:
+        return None
+    key = load_key(store, create=create)
+    return derive_scope(key, identity) if key is not None else None
 
 
 def _fault(faults: set[str] | None, name: str) -> None:
@@ -427,7 +547,7 @@ def clear(store: Any, scope_id: str, *, actor: str, reason: str, now: float, app
     record = load(store)
     scope = record.scopes.get(scope_id)
     seen = view(scope, now, record.rebuilt_epoch)
-    preview = {"scope": scope_id, "shown": redacted(scope_id), "state": seen.state, "until": iso(seen.until),
+    preview = {"shown": redacted(scope_id), "state": seen.state, "until": iso(seen.until),  # redacted output only
                "unsettled": seen.unsettled, "generation": seen.generation, "source": describe(seen.source),
                "probe": (seen.probe or {}).get("holder"), "applied": False}
     if scope is None:
@@ -437,7 +557,9 @@ def clear(store: Any, scope_id: str, *, actor: str, reason: str, now: float, app
     request = request or secrets.token_hex(8)
     with store.transaction():
         record = load(store)
-        scope = record.scopes[scope_id]
+        scope = record.scopes.get(scope_id)
+        if scope is None:  # gone meanwhile (an operator's --new-key rebuild): decided again under the lock
+            return {**preview, "problem": "no such scope in the shared availability"}
         if (scope["cleared"] or {}).get("request") == request:
             return {**preview, "applied": True, "request": request, "repeated": True}
         intent = {"scope": scope_id, "request": request, "before_epoch": float(now), "generation": scope["generation"],
@@ -512,53 +634,206 @@ def _replay(record: AvailabilityRecord, event: Mapping[str, Any], now: float) ->
         scope["probe"] = None
 
 
-def rebuild_record(events: Iterable[Mapping[str, Any]], items: Iterable[tuple[str, Mapping[str, Any]]], *,
+def rebuild_record(events: Iterable[Mapping[str, Any]], items: Iterable[Sequence[Any]], *,
                    now: float) -> AvailabilityRecord:
     """A fresh record replayed from *events* in order (observations with their original generations, clears,
-    recoveries, reservations), then the component evidence *items* under every acceptance rule. Its `rebuilt_epoch`
-    keeps every scope — also one nothing mentions — out of AVAILABLE until it is verified again."""
+    recoveries, reservations), then the component evidence *items* — (scope, observation[, holder]) — under every
+    acceptance rule: nothing at or below a settlement floor, a duplicate id changes nothing, and the probe of *holder*
+    ends with its own run's limit (as `observe(..., holder=)`). Its `rebuilt_epoch` keeps every scope — also one nothing
+    mentions — out of AVAILABLE until it is verified again."""
     record = AvailabilityRecord(rebuilt_epoch=float(now))
     for event in events:
         _replay(record, event, now)
-    for scope_id, obs in items:
+    for item in items:
+        scope_id, obs, holder = item[0], item[1], (item[2] if len(item) > 2 else "")
         if not valid_scope(scope_id) or observation_problem(dict(obs)):
             continue
         scope = record.scopes.setdefault(scope_id, new_scope())
-        if not acceptance(scope, obs, now):
+        verdict = acceptance(scope, obs, now)
+        if not verdict:
             scope["generation"] += 1
             scope["observations"].append({**obs, "generation": scope["generation"]})
             _history(scope, "observed", now, id=obs["id"], generation=scope["generation"],
                      component=obs["component"], until=obs["until"])
+        probe = scope["probe"]
+        if holder and verdict in ("", "duplicate") and probe and probe["holder"] == holder:
+            scope["probe"] = None
+            _history(scope, "probe-released", now, holder=holder, outcome="limit", generation=probe["generation"])
     for scope in record.scopes.values():
         prune(scope, now)
     return record
 
 
-def rebuild(store: Any, items: Iterable[tuple[str, Mapping[str, Any]]], *, now: float,  # pylint: disable=too-many-arguments
-            apply: bool = False, actor: str = "operator", reason: str = "") -> dict[str, Any]:
-    """Operator recovery of an UNREADABLE record (a readable one is never rebuilt): it is moved aside and replaced by
-    `rebuild_record` from events.jsonl and *items*. Dry run unless *apply*; recorded with its *actor* and *reason*."""
-    path = directory(store.root) / f"{RECORD_ID}.json"
+def _initialized_check(events: Sequence[Mapping[str, Any]]) -> str:
+    """The key check the last `subscription-initialized` event recorded ('' : none)."""
+    found = [str(e.get("key_check") or "") for e in events if e.get("kind") == INITIALIZED_EVENT]
+    return found[-1] if found else ""
+
+
+def diagnose(store: Any, events: Sequence[Mapping[str, Any]]) -> tuple[str, str, AvailabilityRecord | None]:
+    """(the record's problem, the key's problem, the readable record) — '' : sound. Read-only."""
+    record, record_problem = None, ""
     try:
-        load(store)
+        raw = store.load_record("subscription", RECORD_ID)
+        if raw is None:
+            record_problem = missing_problem(store, events)
+        else:
+            record = AvailabilityRecord.from_dict(raw)
     except StateDirError as exc:
-        problem = str(exc)
-    else:
-        return {"applied": False, "problem": "the shared availability record is readable: nothing to rebuild"}
-    fresh = rebuild_record(store.events(), items, now=now)
-    summary = {"applied": False, "unreadable": scrub(problem, 300), "scopes": {
-        redacted(s): {"floor": iso(v["floor_epoch"]), "unsettled": len(counted(v)),
-                      "state": view(v, now, fresh.rebuilt_epoch).state} for s, v in fresh.scopes.items()}}
+        record_problem = str(exc)
+    key_problem = ""
+    try:
+        if record is not None:
+            checked_key(store.root, record.key_check, lambda: key_dependency(store, record.scopes, events))
+        elif record_problem:  # the record cannot say which key: events.jsonl's last initialization can
+            checked_key(store.root, _initialized_check(events), lambda: key_dependency(store, {}, events) or (
+                "earlier shared state was recorded"))
+    except SubscriptionKeyError as exc:
+        key_problem = str(exc)
+    return record_problem, key_problem, record
+
+
+def _set_aside(path: Any, stamp: str) -> str:
+    """Keep the file at *path* (a record or key an operator recovery replaces) as `<name>.aside-<stamp>`: a durable
+    copy, written before anything replaces the original (which stays in place until then)."""
+    aside = path.with_name(f"{path.name}{ASIDE}{stamp}")
+    tmp = aside.with_name(f".{aside.name}.tmp")
+    data = path.read_bytes() if not path.is_symlink() else os.readlink(path).encode()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, aside)
+    dir_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+    return aside.name
+
+
+def _plan(store: Any, items: Sequence[Sequence[Any]], evidence: Callable[[Sequence[Mapping[str, Any]]], list[Any]],
+          live: Callable[[Sequence[Mapping[str, Any]], AvailabilityRecord], list[str]], now: float,
+          new_key: bool) -> dict[str, Any]:
+    """Everything a rebuild decides, from one read of the state (read-only)."""
+    events = _events(store)
+    record_problem, key_problem, readable = diagnose(store, events)
+    plan: dict[str, Any] = {"record_problem": record_problem, "key_problem": key_problem, "readable": readable,
+                            "events": events, "problem": ""}
+    if new_key and not key_problem:
+        plan["problem"] = "--new-key replaces only a missing, unreadable or mismatched scope key; this one is sound"
+    elif not record_problem and not key_problem:
+        plan["problem"] = "the shared availability record and its scope key are sound: nothing to rebuild"
+    elif key_problem and not new_key:
+        plan["problem"] = (f"{key_problem}. A rebuild never replaces the key: restore the matching scope.key from a "
+                           "backup, or — when none exists — pass --new-key (every account then probes again)")
+    if plan["problem"]:
+        return plan
+    replaced = [i for i, e in enumerate(events) if e.get("kind") == INITIALIZED_EVENT and e.get("replaced")]
+    current = events[replaced[-1] + 1:] if replaced else events  # scopes of an earlier, replaced key match nothing
+    found = [] if new_key else list(items) + evidence(current)
+    fresh = AvailabilityRecord(rebuilt_epoch=float(now)) if new_key else rebuild_record(current, found, now=now)
+    replayed = rebuild_record(current, [], now=now)
+    plan.update(fresh=fresh, evidence=len(found), live=live(events, replayed))
+    if plan["live"]:
+        plan["problem"] = (f"covered runs admitted before the record broke still run ({', '.join(plan['live'][:5])}): "
+                           "a rebuild needs a quiescent coordinator for them — wait until they end (or stop them), "
+                           "then rebuild")
+    return plan
+
+
+def live_runs(events: Sequence[Mapping[str, Any]], record: AvailabilityRecord, *,
+              tagged: Callable[[str, str], list[int]] = tagged_processes,
+              alive: Callable[[Any], bool | None] = _alive) -> list[str]:
+    """The holders of covered runs that may still be running: a bound run (`subscription-run-admitted`) without its
+    `subscription-run-settled` marker and with a live tagged process, or a started probe of *record* whose probe process
+    lives or whose tagged processes do (an identity that cannot be judged counts as live: fail closed). Every covered
+    run is bound before its CLI starts, under the coordinator lock (subscription_runs)."""
+    bound: dict[tuple[str, str], Mapping[str, Any]] = {}
+    for event in events:
+        key = (str(event.get("holder") or ""), str(event.get("run") or ""))
+        if event.get("kind") == "subscription-run-admitted":
+            bound[key] = event
+        elif event.get("kind") == "subscription-run-settled":
+            bound.pop(key, None)
+    found = set()
+    for (holder, _run), event in bound.items():
+        tag = event.get("tag") or []
+        if len(tag) == 2 and tag[1] and tagged(str(tag[0]), str(tag[1])):
+            found.add(holder)
+    for scope in record.scopes.values():
+        probe = scope.get("probe") or {}
+        started = probe.get("started") or {}
+        if started and (alive(started.get("process")) is not False
+                        or any(tagged(str(n), str(v)) for n, v in started.get("tags") or [])):
+            found.add(str(probe.get("holder")))
+    return sorted(found)
+
+
+def rebuild(store: Any, items: Iterable[Sequence[Any]] = (), *, now: float, apply: bool = False,  # pylint: disable=too-many-arguments,too-many-locals
+            actor: str = "operator", reason: str = "", new_key: bool = False,
+            evidence: Callable[[Sequence[Mapping[str, Any]]], list[Any]] | None = None,
+            live: Callable[[Sequence[Mapping[str, Any]], AvailabilityRecord], list[str]] | None = None,
+            faults: set[str] | None = None) -> dict[str, Any]:
+    """Operator recovery of an UNREADABLE or MISSING record — or, with *new_key*, of a lost scope key (a sound state is
+    never rebuilt). Dry run unless *apply*; recorded with its *actor* and *reason*.
+
+    The record is replayed from events.jsonl plus component evidence (*items*, and *evidence*(events): the durable,
+    run-bound limits; subscription_runs.run_evidence). Refused while a covered run admitted before the record broke
+    still lives (*live*; `live_runs`): nothing new is admitted while the record is unreadable, so a
+    quiescent set of runs means no probe or limit can still be in flight beyond the evidence. Applied entirely under
+    the coordinator lock, decided again there (a concurrent rebuild or recovery finds nothing left to do). Crash
+    consistency: the unreadable original is copied aside first and stays in place, then ONE atomic replacement writes
+    the rebuilt record — at no point is the record absent or readable-but-incomplete without `rebuilt_epoch`.
+    *new_key*: a record with no scope (old scope ids cannot be matched under another key) and `rebuilt_epoch` — every
+    account probes again — written BEFORE the old key is set aside and the new one created; rerun after a crash."""
+    found = [tuple(i) for i in items]
+    evidence = evidence or (lambda _events: [])
+    live = live or live_runs
+    plan = _plan(store, found, evidence, live, now, new_key)
+    summary: dict[str, Any] = {"applied": False, "new_key": new_key, "unreadable": scrub(plan["record_problem"], 300),
+                               "key": scrub(plan["key_problem"], 300), "live": plan.get("live", [])}
+    if plan["problem"]:
+        return {**summary, "problem": scrub(plan["problem"], 500)}
+    fresh = plan["fresh"]
+    summary["evidence"] = plan["evidence"]
+    summary["scopes"] = {redacted(s): {"floor": iso(v["floor_epoch"]), "unsettled": len(counted(v)),
+                                       "state": view(v, now, fresh.rebuilt_epoch).state}
+                         for s, v in fresh.scopes.items()}
     if not apply:
         return summary
     with store.transaction():
-        aside = path.with_name(f"{path.name}.unreadable-{utc_now().replace(':', '')}")
-        if os.path.lexists(path):
-            os.replace(path, aside)
-        _save(store, fresh)
-        store.append_event("subscription-rebuilt", aside=aside.name, scopes=sorted(fresh.scopes),
-                           rebuilt_epoch=fresh.rebuilt_epoch, actor=scrub(actor, 80), reason=scrub(reason, 300))
-    return {**summary, "applied": True, "aside": aside.name}
+        plan = _plan(store, found, evidence, live, now, new_key)  # decided again under the lock
+        if plan["problem"]:
+            return {**summary, "problem": scrub(plan["problem"], 500)}
+        fresh, stamp, folder = plan["fresh"], utc_now().replace(":", ""), ensure_directory(store.root)
+        path, key = folder / f"{RECORD_ID}.json", key_path(store.root)
+        aside = _set_aside(path, stamp) if os.path.lexists(path) else ""
+        _fault(faults, "crash-after-rebuild-aside")
+        fresh_key = secrets.token_bytes(KEY_BYTES) if new_key else None
+        if fresh_key is not None:
+            fresh.key_check = key_check(fresh_key)
+        else:
+            fresh.key_check = key_check(checked_key(store.root, "", lambda: "") or b"") if os.path.lexists(key) else ""
+        fresh.revision = (plan["readable"].revision if plan["readable"] is not None else 0) + 1
+        fresh.updated_at = utc_now()
+        atomic_write_json(path, fresh.to_dict())   # ONE replacement: the unreadable record never goes missing
+        _fault(faults, "crash-after-rebuild-record")
+        key_aside = ""
+        if fresh_key is not None:
+            if os.path.lexists(key):
+                key_aside = _set_aside(key, stamp)
+                os.unlink(key)
+                _fault(faults, "crash-after-key-aside")
+            store.append_event(INITIALIZED_EVENT, key_check=fresh.key_check, replaced=True)
+            _fault(faults, "crash-after-subscription-initialized")
+            write_key(store.root, fresh_key)
+        store.append_event(REBUILT_EVENT, aside=aside, key_aside=key_aside, new_key=new_key,
+                           scopes=sorted(fresh.scopes), evidence=plan["evidence"], rebuilt_epoch=fresh.rebuilt_epoch,
+                           actor=scrub(actor, 80), reason=scrub(reason, 300))
+    return {**summary, "applied": True, "aside": aside, "key_aside": key_aside}
 
 
 # -- reports -----------------------------------------------------------------------------------------------------------
@@ -580,6 +855,8 @@ def report(record: AvailabilityRecord, now: float) -> list[dict[str, Any]]:
     return rows
 
 
-__all__ = ["COMPONENTS", "admit", "clear", "complete_clears", "held", "load", "observe", "pending_clears",
+__all__ = ["COMPONENTS", "admit", "clear", "complete_clears", "diagnose", "held", "initialize", "key_dependency",
+           "live_runs",
+           "load", "load_key", "missing_problem", "observe", "pending_clears",
            "probe_status", "rebuild", "rebuild_record", "reconcile", "recover_probes", "release", "release_holder",
-           "report", "start_probe"]
+           "report", "scope_for", "start_probe"]

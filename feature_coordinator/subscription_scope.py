@@ -23,8 +23,10 @@ Persistence. The identity never leaves memory: `account_identity` is a SHA-256 d
 only by native_backend.SubscriptionCheck (outside its repr and comparison). What is persisted is the scope id: `cc1-`
 and 24 hex digits of HMAC-SHA256 under a protected local key, `<state>/subscription/scope.key` — 32 random bytes, a
 regular file of this user, mode 0600, in a directory of this user that nobody else can write, created once under the
-coordinator lock and never replaced; anything else about it fails closed (StateDirError). People see
-`claude-code #<8 hex digits>` (`redacted`).
+coordinator lock (after the record that names it: `key_check`) and never replaced automatically; anything else about
+it fails closed (SubscriptionKeyError: missing while durable state depends on it, unreadable, or another key). Only an
+operator replaces a lost key (subscription_ledger.rebuild new_key). People see `claude-code #<8 hex digits>`
+(`redacted`).
 
 Trust model (operator decision, Issue #104 B3). Shared availability runs under the existing trust model of the
 `native-cli` backend, native hardening on or off. Only coordinator processes write the record — but an agent that runs
@@ -46,7 +48,6 @@ import hmac
 import json
 import os
 import re
-import secrets
 import stat
 import time
 from pathlib import Path
@@ -146,44 +147,64 @@ def _read_key(path: Path) -> bytes:
     return key
 
 
-def load_key(store: Any, *, create: bool) -> bytes | None:
-    """The protected local key (None: there is none yet and *create* is false — read-only callers never create it).
-    Created once, under the coordinator lock, exclusively (O_EXCL): an existing key is never replaced."""
-    path = directory(store.root) / KEY_FILE
-    if not create:
-        if not os.path.lexists(path):
-            return None
+class SubscriptionKeyError(StateDirError):
+    """The scope key the shared record depends on is missing, unreadable or another key (fail closed). Recovery is an
+    operator decision: restore the matching key from a backup, or `worker subscription rebuild --new-key`. A key is
+    never regenerated automatically once the record holds a scope."""
+
+
+def key_check(key: bytes) -> str:
+    """A fingerprint of *key*: the record keeps it to name the key its scope ids use (it reveals neither key nor
+    identity)."""
+    return "kc1-" + hmac.new(key, b"cc1 scope key check", hashlib.sha256).hexdigest()[:24]
+
+
+def key_path(root: Path) -> Path:
+    """`<state>/subscription/scope.key`."""
+    return directory(root) / KEY_FILE
+
+
+def write_key(root: Path, key: bytes) -> None:
+    """Create the key file exclusively (O_EXCL: an existing key is never replaced), durably."""
+    path = key_path(root)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, key)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    dir_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def checked_key(root: Path, check: str, dependency: Callable[[], str]) -> bytes | None:
+    """The scope key, checked against *check* (the record's key_check; '' : none recorded). None when there is none and
+    *dependency* (called only then) names nothing that depends on it. SubscriptionKeyError when it is missing although
+    something depends on it, unreadable, or another key than *check* names."""
+    path = key_path(root)
+    if not os.path.lexists(path):
+        depends = dependency()
+        if depends:
+            raise SubscriptionKeyError(f"the subscription scope key {path} is missing, but {depends}: restore it from "
+                                       "a backup (it is never regenerated automatically)")
+        return None
+    try:
         checked_directory(path.parent)
-        return _read_key(path)
-    with store.transaction():
-        ensure_directory(store.root)
-        if os.path.lexists(path):
-            return _read_key(path)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            os.write(fd, secrets.token_bytes(KEY_BYTES))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        dir_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-        return _read_key(path)
+        key = _read_key(path)
+    except StateDirError as exc:
+        raise SubscriptionKeyError(f"the subscription scope key is unreadable: {exc}") from exc
+    if check and key_check(key) != check:
+        raise SubscriptionKeyError(f"the subscription scope key {path} is not the key the shared record was written "
+                                   "under: restore the matching key from a backup")
+    return key
 
 
 def scope_id(key: bytes, identity: str) -> str:
     """The persisted scope of *identity* under *key*."""
     return SCOPE_PREFIX + hmac.new(key, identity.encode("utf-8"), hashlib.sha256).hexdigest()[:24]
-
-
-def scope_for(store: Any, identity: str | None, *, create: bool = True) -> str | None:
-    """The scope of *identity* (None: no identity, or no key yet and *create* is false)."""
-    if not identity:
-        return None
-    key = load_key(store, create=create)
-    return scope_id(key, identity) if key is not None else None
 
 
 def valid_scope(value: Any) -> bool:

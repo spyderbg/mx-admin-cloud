@@ -35,7 +35,8 @@ from feature_coordinator.subscription_ledger import admit, clear, load, observe,
 from feature_coordinator.subscription_limit import SubscriptionLimit, iso
 from feature_coordinator.subscription_runs import ADMITTED_EVENT, SETTLED_EVENT
 from feature_coordinator.subscription_runs import admitted as admitted_run
-from feature_coordinator.subscription_scope import account_identity, directory, scope_for
+from feature_coordinator.subscription_ledger import scope_for
+from feature_coordinator.subscription_scope import account_identity, directory
 from feature_coordinator.task_availability import (
     DEFERRED_EVENT, SubscriptionDeferredError, foreground_deferral, launch_deferral, launch_settled, record_run, settle,
     settled_hook,

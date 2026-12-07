@@ -17,7 +17,7 @@ Two layers, both kept **[S]**:
 | **Local** (unchanged) | Each component's own recovery budget and deadline: the task's subscription window and recheck budget (Issues #100, #102), the planner's wait (Issue #96), the review's wait (W4.8.2). | `task_budget.py`, `planning_subscription.py`, `review_subscription.py` |
 | **Shared** (new) | One record per state directory says, per subscription account, whether covered launches may start. | `subscription_*.py`, `component_availability.py`, `task_availability.py` |
 
-A covered launch needs **both** layers to allow it. The shared layer never extends a local deadline and never spends a local budget. A request it defers is not counted as an attempt, a failure, a limit notice or a recheck.
+A covered launch needs **both** layers to allow it. The shared layer never extends a local deadline and never spends a local recovery budget. A shared deferral is never a failure, a limit notice or a recheck. A request deferred **before** anything is counted (selection, write-ahead, the planning and review prechecks) uses nothing at all. A **late** deferral, at the authoritative gate right before the CLI starts, comes after the launch's write-ahead; what that launch keeps is described in §5.2 and §5.6.
 
 Modules **[S]**:
 
@@ -33,7 +33,7 @@ Modules **[S]**:
 | `subscription_report.py` | The read-only, redacted view used by `worker status/health/waiting/attention` and `worker subscription status` |
 | `subscription_commands.py` | `worker subscription status | clear | rebuild` |
 
-Durable files **[S]**: `<state>/subscription/availability.json` (the record), `<state>/subscription/scope.key` (32 random bytes, mode 0600), and new event kinds in `<state>/events.jsonl` (`subscription-observed`, `-probe-reserved`, `-probe-started`, `-probe-released`, `-probe-abandoned`, `-recovered`, `-clear-requested`, `-cleared`, `-rebuilt`, `-deferred`, `-run-admitted`, `-run-settled`); the existing Issue #100 `subscription-evidence` event of a task run additionally carries the scope and observation id. The coordinator flag `flags/subscription-deferrals.json` holds the reporting note.
+Durable files **[S]**: `<state>/subscription/availability.json` (the record), `<state>/subscription/scope.key` (32 random bytes, mode 0600), and new event kinds in `<state>/events.jsonl` (`subscription-initialized`, `-observed`, `-probe-reserved`, `-probe-started`, `-probe-released`, `-probe-abandoned`, `-recovered`, `-clear-requested`, `-cleared`, `-rebuilt`, `-deferred`, `-run-admitted`, `-run-settled`); the existing Issue #100 `subscription-evidence` event of a task run additionally carries the scope and observation id. The coordinator flag `flags/subscription-deferrals.json` holds the reporting note.
 
 ## 2. Subscription account identity and scope
 
@@ -46,7 +46,7 @@ Deliberately ignored: the model, `orgName`, `subscriptionType`, `planTier` (an u
 
 **HMAC protection and redaction [S][V].**
 - The identity never leaves memory. It is a SHA-256 digest of the canonical fields, held only inside `SubscriptionCheck`, outside its `repr` and comparison.
-- What is persisted is the **scope id**: `cc1-` plus 24 hex digits of HMAC-SHA256 under the local key `<state>/subscription/scope.key`. The key is created once under the coordinator lock, a regular file of this user, mode 0600, in a directory nobody else can write. Anything else about it fails closed.
+- What is persisted is the **scope id**: `cc1-` plus 24 hex digits of HMAC-SHA256 under the local key `<state>/subscription/scope.key`. The key is created once under the coordinator lock, a regular file of this user, mode 0600, in a directory nobody else can write. The record keeps a fingerprint of it (`key_check`, an HMAC of a constant: it reveals neither the key nor an identity) and is written **before** the key. A key is created only while nothing durable depends on an earlier one; a missing, unreadable or different key is never regenerated automatically and fails closed (§7, §9).
 - People see only the **redacted form** `claude-code #<first 8 hex digits>`. No output of any command (text or `--json`) contains an email address, organization, identity digest, full scope id, key or token **[V]**.
 
 **Preliminary versus authoritative checks (D14) [S].** Checks that only decide whether to look further (the Worker's task selection, a planning or review precheck) may use an identity cached for 600 s. The **authoritative** boundary, right before the CLI starts, always verifies afresh with the run's own environment.
@@ -97,7 +97,7 @@ Unchanged **[S][V]**: each component keeps its own budget and deadline (`max_rec
 4. **Record** (right after the run, in the launching process, ledger first): the run's own trusted limit becomes the observation; a successful completion is the probe's success; anything else releases the probe inconclusive.
 5. **Settlement** (the service's `_apply`): the evidence is observed again idempotently; a run the launch process could not record is reconciled from its own bound CLI output, never for a critical (integrity, security), cancelled or watchdog outcome.
 
-A late deferral after a launch had already completed a step keeps its ordinary charge (production `max_launches_per_task: 1`, Issue #102 rules).
+**Late-deferral accounting [S][V].** A deferral at the authoritative gate (step 3) comes after the write-ahead, so that launch already has its launch number (`launches` is never decremented) and its ordinary charge. Its settlement is the non-failure outcome `deferred`: no failure, no notice, no recheck, and the recovery window is untouched. The ordinary charge is exempted only when the deferral is bound to exactly that launch in flight and nothing changed: the workspace verified unchanged and no progress. So a multi-step task whose earlier step completed before a later step was deferred **keeps** the charge (Issue #102 rules; production `max_launches_per_task: 1` can then leave the task to its existing attention outcome). A repair agent's launch already counted in its repair attempt (`max_launches_per_attempt`) at the write-ahead is **never refunded** (§5.6).
 
 ### 5.3 Foreground launch and work
 
@@ -123,7 +123,7 @@ A late deferral after a launch had already completed a step keeps its ordinary c
 
 ### 5.6 Automatic PR Repair compatibility
 
-A repair agent is a task launch **[S]**: it passes the same task gates. A deferral spends no repair launch (`max_launches_per_attempt`) and no attempt. The repair limits are unchanged.
+A repair agent is a task launch **[S]**: it passes the same task gates. A deferral before the write-ahead (selection, `begin_launch`) spends no repair launch (`max_launches_per_attempt`) and no attempt. A **late** deferral at the authoritative gate comes after the write-ahead counted the launch in its repair attempt: that repair launch stays counted, never refunded (github.repair keeps its cap); only the ordinary charge follows §5.2. The repair limits are unchanged.
 
 ### 5.7 Subscription smoke integration
 
@@ -164,6 +164,13 @@ There is no lease time: a probe never expires by the clock alone.
 
 **Crash gap between the CLI's exit and its observation [S][V].** Every covered run is bound at its authoritative boundary (`subscription-run-admitted`: scope of the run's own identity, run directory, run tag, observation id). An admitted run without a `subscription-run-settled` marker whose processes are all gone is recovered from its **own** CLI output (same classifier, same id, observed at the CLI's report time). It is reconciled at the task's settlement, at the start of the next planning pass, or at the next review step. Nothing else is inferred, and outcomes that are cancellations, security, integrity or watchdog outcomes are never overridden.
 
+**Initialization and the scope key [S][V].** The first record write creates the key: the record with the new key's `key_check` first, then the `subscription-initialized` event, then the key (exclusive create). A key therefore never exists without its record, and:
+- An **absent record** is a first initialization only while there is no key, no set-aside record and no earlier shared event. Otherwise it fails closed (`unreadable or missing` attention) until `rebuild`.
+- An **absent key** may be created only while nothing durable depends on an earlier one: no scope in the record, and no event naming a scope since the last initialization. That covers a first initialization and one a crash interrupted (the record exists, the key not yet): it is completed with a new key.
+- Otherwise a missing key, an unreadable one (wrong mode, size or owner) or another key than `key_check` names fails closed for covered Claude Code launches only (`key` attention). It is never regenerated: the operator restores the matching backup ([runbook](subscription-availability-runbook.md) §K), or, when none exists, runs `rebuild --new-key` (§9).
+
+**Rebuild crash consistency [S][V].** A rebuild runs entirely under the coordinator lock and decides again there. It first copies the unreadable original aside (`availability.json.aside-<time>`, written and synced while the original stays in place), then writes the rebuilt record in **one** atomic replacement, then appends `subscription-rebuilt`. A crash at any point leaves either the unreadable original (still fail closed; rerun the rebuild) or the complete rebuilt record with its `rebuilt_epoch`. The record is never absent, and never readable without the rebuild's conservative epoch. A `--new-key` rebuild writes its record (no scope, `rebuilt_epoch`) **before** it sets the old key aside and creates the new one. A crash in between fails closed (rerun it) or leaves an initialization that the next covered launch completes. Tests inject a crash at every one of these boundaries.
+
 **Operator clear [S][V].** The clear intent is appended first; a crash before the record write leaves the cooldown until `complete_clears` (the Worker, or the next `clear --apply`) or a rebuild applies **exactly** that intent.
 
 ## 8. Worker status, health, waiting and attention
@@ -185,7 +192,8 @@ All of these are read-only, make no GitHub request and change no file **[V]**. E
 | cooling, probe due, probing, probe not yet settled, probe abandoned | yes (a wait) | none — resumes by itself |
 | a shared deferral | yes (a wait) | none |
 | a component's local budget or deadline exhausted | no (existing semantics) | the existing component action |
-| record unreadable or invalid | no; no scope shown as available | `worker subscription rebuild --reason …` (dry run first) |
+| record unreadable, invalid, or missing although it was initialized | no; no scope shown as available | `worker subscription rebuild --reason …` (dry run first) |
+| scope key missing while durable state depends on it, unreadable, or another key (`key`) | no; covered Claude Code launches defer, other providers unaffected | restore the matching backup (runbook §K); only when none exists `worker subscription rebuild --new-key --reason …` |
 | a probe whose processes cannot be identified | no | make sure none of it runs, then `worker subscription clear '<shown scope>' --reason …` (dry run first) |
 
 A shared cooldown never suggests `worker reset-retries`, and `clear` is never offered as the normal recovery. One scope's condition never blocks unrelated work (another account, Codex tasks).
@@ -203,7 +211,7 @@ A shared cooldown never suggests `worker reset-retries`, and `clear` is never of
 ```
 python -m feature_coordinator worker subscription status [--json]
 python -m feature_coordinator worker subscription clear SCOPE --reason TEXT [--apply] [--json]
-python -m feature_coordinator worker subscription rebuild --reason TEXT [--apply] [--json]
+python -m feature_coordinator worker subscription rebuild --reason TEXT [--new-key] [--apply] [--json]
 ```
 
 **`clear`** ends a shared cooldown early. It is an operator decision, recorded with its actor and reason **[S][V]**:
@@ -219,10 +227,16 @@ python -m feature_coordinator worker subscription rebuild --reason TEXT [--apply
 - With `--apply` it first completes any clear intent already recorded (an earlier operator decision interrupted by a crash), then records its own intent and settles every observation of that scope recorded so far (generation-bound) and drops a probe granted before it. Nothing observed before it is ever re-added. A repeated request id is recognized.
 - It is the **only** way to end a shared cooldown early: restart, pause, resume, stop, `worker reset-retries`, `github review retry` and a re-added `worker:plan` never do. It does not touch any component's local cooldown or recovery budget.
 
-**`rebuild`** is the action for an **unreadable or invalid** record only **[S][V]**:
-- Without `--apply`, a dry run: it shows what the rebuilt record would contain (per redacted scope: state, unsettled observations, floor).
-- With `--apply`, the unreadable record is moved aside (kept), events.jsonl is replayed in order (observations with their original generations, clears, recoveries, reservations), and component evidence is added under the acceptance rules. Every scope then stays out of AVAILABLE until a probe granted after the rebuild succeeds or an operator clears it. The `subscription-rebuilt` event records actor and reason.
-- On a readable record it refuses (`nothing to rebuild`).
+**`rebuild`** is the action for an **unreadable, invalid or missing** record, and with `--new-key` for a lost scope key **[S][V]**:
+- Without `--apply`, a dry run: it shows what the rebuilt record would contain (per redacted scope: state, unsettled observations, floor) and how many bound component limits it adds. It writes nothing.
+- It replays events.jsonl in order (observations with their original generations, clears, recoveries, reservations and probe starts), then adds the **run-bound component evidence** under the acceptance rules:
+  - a task run's Issue #100 `subscription-evidence` event that carries the scope, the observation id and the observed time the run itself recorded (original identity, timestamp and reset timing);
+  - every admitted run (`subscription-run-admitted`: planner, reviewer and task runs) whose **own** bound CLI output proves a limit, read with the same session checks and classifier as the crash-gap recovery (observed at the CLI's report time, under the id the run uses).
+  Nothing else is inferred: an unbound limit, another run's directory, an API-key session or arbitrary output adds nothing. A duplicate id changes nothing, nothing at or below a settlement floor comes back (a cleared or resolved limit stays settled), and a probe ends only with its own run's limit. Replayed probe reservations are kept.
+- **Quiescence.** It is refused, naming the holders, while a covered run admitted before the record broke still runs: an admitted, unsettled run with a live tagged process, or a started probe whose process lives. Nothing new is admitted while the record is unreadable, and every covered run is bound before its CLI starts, so once those runs end no probe or limit can still be in flight beyond the evidence. The Worker itself may keep running; it only defers meanwhile.
+- With `--apply`, it runs under the coordinator lock and decides everything again there. A second, concurrent rebuild, or one whose dry-run snapshot is stale, then finds a sound record and refuses (`nothing to rebuild`); it never overwrites newer state. The original is kept aside and replaced atomically (§7). Every scope then stays out of AVAILABLE until a probe granted after the rebuild succeeds or an operator clears it. `subscription-rebuilt` records actor, reason, what was set aside and how much evidence was added.
+- A sound record and key: it refuses (`nothing to rebuild`). A key problem without `--new-key`: it refuses and points to the backup; a rebuild never replaces a key by itself.
+- **`--new-key`** is only for a missing, unreadable or mismatched key with no matching backup. The new record holds no scope (scope ids of the old key match nothing) and carries `rebuilt_epoch`: every account probes once again, so no launch starts unverified. The old record and key are kept aside. It is refused while the key is sound.
 
 **Exit codes [S][V]:**
 
@@ -230,9 +244,9 @@ python -m feature_coordinator worker subscription rebuild --reason TEXT [--apply
 |---|---|---|
 | `worker subscription status` | always (read-only) | a state directory problem |
 | `worker subscription clear` | dry run shown, or cleared | unknown / ambiguous / too-short SCOPE, missing reason |
-| `worker subscription rebuild` | dry run shown, or rebuilt | nothing to rebuild (the record is readable), missing reason |
+| `worker subscription rebuild` | dry run shown, or rebuilt | nothing to rebuild (record and key sound), a key problem without `--new-key`, `--new-key` with a sound key, covered runs still running, missing reason |
 | `worker subscription-smoke` (dry run) | no blocker | a blocker, including a shared deferral |
-| `worker health` | healthy | not healthy (now also: unreadable record, unattributable probe) |
+| `worker health` | healthy | not healthy (now also: unreadable or missing record, a scope key problem, an unattributable probe) |
 | `worker attention` | nothing needs an operator | something does |
 
 ## 10. Migration and rollback
@@ -256,6 +270,9 @@ What older code finds and ignores: `subscription/` (never read), the `subscripti
 - **Scope key appears at the first covered launch.** Before it, `worker subscription status` shows no scope, and the smoke dry run shows `scope: null`.
 - **Shown-form collisions.** Two accounts whose scope ids share the first 8 hex digits show the same `claude-code #…`; `clear` then needs a longer prefix (§9).
 - **Reconciliation cost.** A planning pass or review step reads events.jsonl to find unsettled bound runs.
+- **Rebuild evidence.** A subscription smoke run binds itself in its own disposable state directory, so a smoke limit whose events.jsonl line was lost with the record is not recoverable by a rebuild. The same holds for a run whose run directory was removed, and for foreground runs (§5.3). `rebuilt_epoch` keeps every scope probing once regardless.
+- **Rebuild needs quiescence.** It waits for covered runs admitted before the corruption to end; it never stops them.
+- **`--new-key` forgets cooldowns.** Old scope ids cannot be matched under a new key; the conservative epoch makes every account probe once instead. Keep a backup of `scope.key` (runbook §K).
 - **Clock.** The service's clock governs; a forward jump can end a cooldown early (the probe then confirms).
 - **M4 integration review** is not covered (§12).
 

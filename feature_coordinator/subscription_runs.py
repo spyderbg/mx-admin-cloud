@@ -35,7 +35,8 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from .errors import CoordinatorError
 from .subscription_availability import observation
 from .subscription_ledger import observe
-from .subscription_limit import SubscriptionLimit, scrub
+from .subscription_limit import LIMIT_DETAIL, TASK_EVIDENCE_EVENT, SubscriptionLimit, scrub
+from .subscription_scope import valid_scope
 from .supervisor import tagged_processes
 
 ADMITTED_EVENT = "subscription-run-admitted"
@@ -157,3 +158,44 @@ def recover_runs(store: Any, config: Any, *, now: float, accept: Callable[[Mappi
         if not running(event, tagged):
             done[str(event["holder"])] = recover(store, config, event, now=now)
     return done
+
+
+# -- rebuild (subscription_ledger.rebuild): component evidence ---------------------------------------------------
+
+def run_evidence(store: Any, events: Sequence[Mapping[str, Any]], *, interval_seconds: float,
+                 now: float) -> list[tuple[str, dict[str, Any], str]]:
+    """The component evidence a rebuild may add — (scope, observation, holder) — only what is reliably BOUND to a
+    verified scope and an observation id, never inferred from arbitrary output:
+      * a task run's Issue #100 evidence event that carries the scope, the observation id and the observed time the
+        run itself recorded (the original identity, timestamp and reset timing);
+      * every admitted run (`subscription-run-admitted`: planner, reviewer and task runs) whose OWN bound CLI output
+        proves a limit (`run_limit`: the same session checks and classifier as the crash-gap recovery; the CLI's report
+        time), under the id the run itself uses.
+    The holder lets the rebuilt record end that run's probe with its own limit; the acceptance rules decide the rest."""
+    holders = {str(e.get("observation")): str(e.get("holder") or "") for e in events
+               if e.get("kind") == ADMITTED_EVENT and e.get("observation")}
+    found: list[tuple[str, dict[str, Any], str]] = []
+    for event in events:
+        obs_id, scope = str(event.get("observation") or ""), event.get("scope")
+        if not obs_id or not valid_scope(scope):
+            continue
+        try:
+            if event.get("kind") == TASK_EVIDENCE_EVENT:
+                limit, observed = SubscriptionLimit.from_dict(event.get(LIMIT_DETAIL)), event.get("observed_epoch")
+                if limit is None or not isinstance(observed, (int, float)) or isinstance(observed, bool):
+                    continue
+                holder = holders.get(obs_id, "")
+                found.append((str(scope), observation(
+                    limit, float(observed), obs_id=obs_id, component="task", interval_seconds=interval_seconds,
+                    subject=f"{event.get('task')} ({holder.rpartition(':')[2] or 'rebuilt'})", recorded_by="rebuild"),
+                    holder))
+            elif event.get("kind") == ADMITTED_EVENT:
+                proven = run_limit(store, event)
+                if proven is not None:
+                    found.append((str(scope), observation(
+                        proven[0], min(proven[1], now), obs_id=obs_id, component=str(event.get("component")),
+                        interval_seconds=interval_seconds, subject=str(event.get("subject") or ""),
+                        recorded_by="rebuild"), str(event.get("holder") or "")))
+        except (CoordinatorError, KeyError, TypeError, ValueError):
+            continue
+    return found

@@ -56,7 +56,10 @@ def obs(name: Any, at: float, *, reset: float | None = None, component: str = "r
 
 
 def kinds(store: StateStore, prefix: str = "subscription-") -> list[str]:
-    return [e["kind"] for e in store.events() if e["kind"].startswith(prefix)]
+    """The events of *prefix*, without the key's one-time `subscription-initialized` (its own tests:
+    test_fc_subscription_review_fixes)."""
+    return [e["kind"] for e in store.events()
+            if e["kind"].startswith(prefix) and e["kind"] != "subscription-initialized"]
 
 
 def scope_of(store: StateStore, scope: str = SCOPE) -> dict[str, Any]:

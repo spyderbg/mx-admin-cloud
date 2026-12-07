@@ -17,14 +17,15 @@
                   is a healthy wait; it never suggests resetting a component's local retry budget, and an operator
                   clear is offered only where nothing else can end the condition. Nothing is created, written, asked
                   of a model or of GitHub, and no request's lifecycle changes.
-  deferred        (subscription_deferrals.py) the smallest durable addition B5 needs: a request a PRELIMINARY check defers is in no record (nothing
-                  is counted or written for it), so the components that defer one — the planning pass, the AI review
-                  step and run, the Worker's task selection — keep the coordinator flag `subscription-deferrals`: what
-                  each of them defers NOW (key → component, subject, redacted scope, state, until, reason, since, its
-                  own local recovery wait and deadline). It is written only when that set changes (a waiting Worker
-                  writes nothing per cycle), it is reporting metadata only (no decision reads it), and older code never
-                  reads it. The view keeps an entry only while its scope still holds launches back (and a task entry
-                  while the task is ready, a review entry while its feature is in review).
+  deferred        (subscription_deferrals.py) the smallest durable addition B5 needs: a request a PRELIMINARY check
+                  defers is in no record (nothing is counted or written for it), so the components that defer one — the
+                  planning pass, the AI review step and run, the Worker's task selection — keep the coordinator flag
+                  `subscription-deferrals`: what each of them defers NOW (key → component, subject, redacted scope,
+                  state, until, reason, since, its own local recovery wait and deadline). It is written only when that
+                  set changes (a waiting Worker writes nothing per cycle), it is reporting metadata only (no decision
+                  reads it), and older code never reads it. The view keeps an entry only while its scope still holds
+                  launches back (and a task entry while the task is ready, a review entry while its feature is in
+                  review).
 """
 
 from __future__ import annotations
@@ -33,11 +34,11 @@ from typing import Any, Mapping
 
 from .errors import CoordinatorError
 from .model import FeatureState, TaskState
-from .subscription_availability import AVAILABLE, COOLING, PROBE_DUE, PROBING, RECORD_ID, view
+from .subscription_availability import AVAILABLE, COOLING, PROBE_DUE, PROBING, view
 from .subscription_deferrals import deferrals
 from .subscription_ledger import load, pending_clears, probe_status
 from .subscription_limit import iso, scrub
-from .subscription_scope import activation_problem, directory, redacted
+from .subscription_scope import SubscriptionKeyError, activation_problem, directory, redacted
 from .task_availability import settled_hook
 
 KINDS = {AVAILABLE: "available", COOLING: "cooling", PROBE_DUE: "probe-due", PROBING: "probing"}
@@ -54,6 +55,10 @@ ACTIONS = {
                                "(a dry run; add --apply)",
     "unreadable": "covered Claude Code launches stay deferred (fail closed) until the record is repaired: "
                   "`python -m feature_coordinator worker subscription rebuild --reason …` (a dry run; add --apply)",
+    "key": "covered Claude Code launches stay deferred (fail closed): restore the scope key from the backup that "
+           "matches this state (docs_agents/coordination/subscription-availability-runbook.md, key recovery); only "
+           "when none exists: `python -m feature_coordinator worker subscription rebuild --new-key --reason …` "
+           "(a dry run; add --apply; every account then probes again)",
 }
 
 
@@ -122,20 +127,21 @@ def shared_view(store: Any, config: Any, now: float) -> dict[str, Any]:
     out: dict[str, Any] = {"active": not inactive, "inactive_because": inactive or None, "readable": True,
                            "problem": "", "scopes": [], "deferred": [], "pending_clears": [], "attention": [],
                            "healthy": True}
-    recorded = (directory(store.root) / f"{RECORD_ID}.json").exists()
     entries = deferrals(store) if not inactive else {}  # inactive: nothing is held back
-    if not recorded and not entries:
+    if inactive and not entries and not directory(store.root).exists():
         return out
     try:
-        record = load(store)
+        record = load(store)  # active: also a missing record of earlier state, or a missing key (fail closed)
     except CoordinatorError as exc:
         out.update(readable=False, problem=scrub(exc, 300))
         if inactive:  # an unreadable record holds nothing back while shared availability is inactive
             return out
+        kind = "key" if isinstance(exc, SubscriptionKeyError) else "unreadable"
         out["healthy"] = False
-        out["attention"].append({"kind": "unreadable", "scope": None, "action": ACTIONS["unreadable"],
-                                 "reason": f"the shared subscription availability record is unreadable or invalid: "
-                                           f"{scrub(exc, 200)}"})
+        out["attention"].append({"kind": kind, "scope": None, "action": ACTIONS[kind],
+                                 "reason": ("the subscription scope key the shared record depends on: "
+                                            if kind == "key" else "the shared subscription availability record is "
+                                            "unreadable, invalid or missing: ") + scrub(exc, 200)})
         out["deferred"] = sorted((e for e in entries.values() if _current(e, store, {}, False)),
                                  key=lambda e: (str(e.get("component")), str(e.get("subject"))))
         return out

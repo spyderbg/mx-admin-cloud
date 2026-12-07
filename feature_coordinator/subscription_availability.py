@@ -60,7 +60,8 @@ HISTORY_KINDS = ("observed", "probe-reserved", "probe-started", "probe-released"
 HOLDER = re.compile(r"^(task|planning|review|smoke):[^\s\x00-\x1f\x7f]{1,240}$")
 TAG_NAME = re.compile(r"^[A-Z][A-Z0-9_]{2,40}$")
 TAG_VALUE = re.compile(r"^[A-Za-z0-9._-]{4,120}$")
-_RECORD_FIELDS = frozenset({"schema_version", "id", "scopes", "updated_at", "revision", "rebuilt_epoch"})
+_RECORD_FIELDS = frozenset({"schema_version", "id", "scopes", "updated_at", "revision", "rebuilt_epoch", "key_check"})
+KEY_CHECK = re.compile(r"^kc1-[0-9a-f]{24}$")  # Review fix: which scope key the record's scope ids were derived under
 _SCOPE_KEYS = frozenset({"generation", "observations", "floor_epoch", "fold_epoch", "resolved", "cleared", "probe",
                          "history"})
 _OBSERVATION_KEYS = frozenset({"id", "generation", "component", "subject", "observed_at", "observed_epoch", "until",
@@ -183,11 +184,13 @@ class AvailabilityRecord:
     updated_at: str = ""
     revision: int = 0
     rebuilt_epoch: float = 0.0   # when an operator rebuilt the record (0: never); see the module docstring
+    key_check: str = ""          # subscription_scope.key_check of the key its scope ids use ('' : none recorded yet)
 
     def to_dict(self) -> dict[str, Any]:
         """Deterministic JSON form."""
         return {"schema_version": AVAILABILITY_SCHEMA, "id": self.id, "scopes": self.scopes,
-                "updated_at": self.updated_at, "revision": self.revision, "rebuilt_epoch": self.rebuilt_epoch}
+                "updated_at": self.updated_at, "revision": self.revision, "rebuilt_epoch": self.rebuilt_epoch,
+                "key_check": self.key_check}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "AvailabilityRecord":
@@ -197,9 +200,10 @@ class AvailabilityRecord:
         if data.get("schema_version") != AVAILABILITY_SCHEMA:
             raise StateDirError(f"subscription availability: unsupported schema {data.get('schema_version')!r}")
         unknown = sorted(set(data) - _RECORD_FIELDS)
-        rebuilt = data.get("rebuilt_epoch", 0.0)
+        rebuilt, check = data.get("rebuilt_epoch", 0.0), data.get("key_check", "")
         sound = (not unknown, data.get("id") == RECORD_ID, _count(data.get("revision")), _text(data.get("updated_at")),
-                 isinstance(data.get("scopes"), dict), _num(rebuilt) and rebuilt >= 0)
+                 isinstance(data.get("scopes"), dict), _num(rebuilt) and rebuilt >= 0,
+                 check == "" or (isinstance(check, str) and bool(KEY_CHECK.match(check))))
         if not all(sound):
             raise StateDirError(f"subscription availability record is malformed (unknown fields {unknown})")
         for scope, entry in data["scopes"].items():
@@ -207,7 +211,7 @@ class AvailabilityRecord:
             if problem:
                 raise StateDirError(f"subscription availability record: {redacted(scope)}: {problem}")
         return cls(scopes=dict(data["scopes"]), updated_at=data["updated_at"], revision=data["revision"],
-                   rebuilt_epoch=float(data.get("rebuilt_epoch", 0.0)))
+                   rebuilt_epoch=float(data.get("rebuilt_epoch", 0.0)), key_check=str(check))
 
 
 def new_scope() -> dict[str, Any]:

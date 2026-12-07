@@ -136,17 +136,50 @@ systemctl --user start mx-admin-worker
 ```
 After the first covered Claude Code launch, `worker subscription status` shows one scope (`claude-code #xxxxxxxx: AVAILABLE`), and `<STATE>/subscription/scope.key` exists (mode 0600).
 
+**B6. Back up the scope key** (once, as soon as it exists; §K). Without it, a lost key can only be replaced, and every account then probes again.
+
 ## M. Monitoring
 
 | Check | Expected | If not |
 |---|---|---|
 | `worker health --json` → `subscription` | `active: true`, `readable: true`, `healthy: true` | see attention |
 | `worker subscription status` | `AVAILABLE`, or a `COOLING` / `PROBE-DUE` / `PROBING` wait that ends by itself | a wait needs no action; never `reset-retries` for it |
-| `worker attention` | empty | `unreadable` → `worker subscription rebuild --reason …` (dry run, then `--apply`); `probe-ownership-unknown` → verify none of the probe runs, then `worker subscription clear '<shown>' --reason …` (dry run, then `--apply`) |
+| `worker attention` | empty | `unreadable` (also a record missing although it was initialized) → `worker subscription rebuild --reason …` (dry run, then `--apply`; it waits for covered runs admitted earlier to end); `key` → §K; `probe-ownership-unknown` → verify none of the probe runs, then `worker subscription clear '<shown>' --reason …` (dry run, then `--apply`) |
 | `worker waiting` | deferred items name their scope, state and local deadline | a component past its own deadline ends in its existing attention outcome |
 | events.jsonl | `subscription-*` events only at real limits, probes, clears | — |
 
 An early end of a real cooldown (a plan upgrade, a verified reset) is only ever `worker subscription clear SCOPE --reason … --apply`, after a dry run.
+
+## K. Scope key backup and recovery
+
+The key (`<STATE>/subscription/scope.key`, 32 bytes, mode 0600) turns account identities into scope ids. It is not a credential and reveals no identity, but treat it as secret: never paste its bytes, never commit it, never put it in shared evidence. The record names the key it was written under by a fingerprint (`key_check` in `availability.json`); the commands below compare fingerprints, never key bytes.
+
+```sh
+KB=<a directory outside <STATE>, mode 700>              # e.g. ~/.config/mx-admin-cloud/subscription-key-backup
+KC=(env PYTHONDONTWRITEBYTECODE=1 <PY> -B -c 'import sys; from feature_coordinator.subscription_scope import key_check; print(key_check(open(sys.argv[1], "rb").read()))')
+```
+
+**K1. Back up (after B5).**
+```sh
+install -d -m 700 "$KB" && install -m 600 <STATE>/subscription/scope.key "$KB/scope.key"
+(cd <CODE> && "${KC[@]}" "$KB/scope.key")              # equals:
+jq -r .key_check <STATE>/subscription/availability.json
+```
+
+**K2. Recover a lost key** (`worker attention` shows `key`: the key is missing while the record or events depend on it, unreadable, or another key). Covered Claude Code launches stay deferred meanwhile; other providers are unaffected. Nothing below is automatic.
+1. `"${FC[@]}" worker pause`. Read `worker attention` (it names the condition).
+2. Find the matching backup: `(cd <CODE> && "${KC[@]}" "$KB/scope.key")` must equal `jq -r .key_check <STATE>/subscription/availability.json`. If the record is unreadable too, compare with the last `subscription-initialized` event instead: `jq -r 'select(.kind=="subscription-initialized") | .key_check' <STATE>/events.jsonl | tail -1`.
+3. If a wrong or damaged key file is present, move it aside first (`mv <STATE>/subscription/scope.key <EVID>/scope.key.wrong`, then `chmod 600` it). Never overwrite a key in place.
+4. Restore: `install -m 600 "$KB/scope.key" <STATE>/subscription/scope.key`.
+5. `"${FC[@]}" worker subscription status` and `worker health --json`: `key` attention gone, the scopes and their cooldowns exactly as before. If the record was also unreadable, now run `worker subscription rebuild --reason …` (dry run, then `--apply`).
+6. `"${FC[@]}" worker resume`.
+
+**K3. No matching backup exists.** Only then, as a recorded operator decision:
+```sh
+"${FC[@]}" worker subscription rebuild --new-key --reason "<why>"          # dry run: writes nothing
+"${FC[@]}" worker subscription rebuild --new-key --reason "<why>" --apply
+```
+The old record and key are kept aside (`*.aside-<time>`). The new record holds no scope and keeps every account out of AVAILABLE until its single probe succeeds. Cooldowns recorded under the old key are not carried over; the probe re-verifies each account instead. Then back up the new key (K1). If the command is interrupted, run it again; until then covered launches stay deferred.
 
 ## D. Disable shared availability (feature off, same code)
 
