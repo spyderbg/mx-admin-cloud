@@ -54,11 +54,12 @@ ACTIONS = {
                                "`python -m feature_coordinator worker subscription clear '{shown}' --reason …` "
                                "(a dry run; add --apply)",
     "unreadable": "covered Claude Code launches stay deferred (fail closed) until the record is repaired: "
-                  "`python -m feature_coordinator worker subscription rebuild --reason …` (a dry run; add --apply)",
+                  "`python -m feature_coordinator worker subscription rebuild --reason …` (a dry run; on a quiescent "
+                  "coordinator — the Worker paused and stopped, no foreground launch — add --apply --quiescent)",
     "key": "covered Claude Code launches stay deferred (fail closed): restore the scope key from the backup that "
            "matches this state (docs_agents/coordination/subscription-availability-runbook.md, key recovery); only "
            "when none exists: `python -m feature_coordinator worker subscription rebuild --new-key --reason …` "
-           "(a dry run; add --apply; every account then probes again)",
+           "(a dry run; on a quiescent coordinator add --apply --quiescent; every account then probes again)",
 }
 
 

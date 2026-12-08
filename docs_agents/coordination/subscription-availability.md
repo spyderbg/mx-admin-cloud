@@ -158,7 +158,7 @@ There is no lease time: a probe never expires by the clock alone.
 
 ## 7. Generation-bound observation, crash consistency and reconciliation
 
-**Generations [S][V].** Each accepted observation gets the next generation number of its scope (never reused or decremented). A successful probe settles the generations up to the one it was authorized against, and nothing observed before its reservation. An operator clear settles every generation up to the one recorded with its intent. `floor_epoch` makes sure a resolved or cleared observation is never re-added, by any later reconciliation or rebuild.
+**Generations [S][V].** Each accepted observation gets the next generation number of its scope (never reused or decremented). A successful probe settles the generations up to the one it was authorized against, and nothing observed before its reservation. An operator clear settles every generation up to the one recorded with its intent. `floor_epoch` makes sure a resolved or cleared observation is never re-added, by any later reconciliation or rebuild. A scope's counter is never below any generation it records — an observation, `resolved`, `cleared` or the probe reservation's — and a record that breaks this is refused as unreadable (fail closed): otherwise the next accepted limit could get a generation at or below a settlement and count as settled. A rebuild restores the counter from **every** generation the surviving events establish (observations, clears, recoveries, reservations, released or abandoned probes), so a lost observation event never lowers it; a clear intent completed into a scope raises its counter to the intent's generation.
 
 **Ledger first [S][V].** Every change is one atomic replacement of `availability.json` under the coordinator lock (temporary file, fsync, rename, directory fsync). The shared record is written **before** the component's own record, and the matching events.jsonl line follows it. A crash therefore leaves the cooldown in force (the safe side), and the component's own recovery observes the same observation id again later (a duplicate changes nothing).
 
@@ -211,7 +211,7 @@ A shared cooldown never suggests `worker reset-retries`, and `clear` is never of
 ```
 python -m feature_coordinator worker subscription status [--json]
 python -m feature_coordinator worker subscription clear SCOPE --reason TEXT [--apply] [--json]
-python -m feature_coordinator worker subscription rebuild --reason TEXT [--new-key] [--apply] [--json]
+python -m feature_coordinator worker subscription rebuild --reason TEXT [--new-key] [--apply --quiescent] [--json]
 ```
 
 **`clear`** ends a shared cooldown early. It is an operator decision, recorded with its actor and reason **[S][V]**:
@@ -233,7 +233,12 @@ python -m feature_coordinator worker subscription rebuild --reason TEXT [--new-k
   - a task run's Issue #100 `subscription-evidence` event that carries the scope, the observation id and the observed time the run itself recorded (original identity, timestamp and reset timing);
   - every admitted run (`subscription-run-admitted`: planner, reviewer and task runs) whose **own** bound CLI output proves a limit, read with the same session checks and classifier as the crash-gap recovery (observed at the CLI's report time, under the id the run uses).
   Nothing else is inferred: an unbound limit, another run's directory, an API-key session or arbitrary output adds nothing. A duplicate id changes nothing, nothing at or below a settlement floor comes back (a cleared or resolved limit stays settled), and a probe ends only with its own run's limit. Replayed probe reservations are kept.
-- **Quiescence.** It is refused, naming the holders, while a covered run admitted before the record broke still runs: an admitted, unsettled run with a live tagged process, or a started probe whose process lives. Nothing new is admitted while the record is unreadable, and every covered run is bound before its CLI starts, so once those runs end no probe or limit can still be in flight beyond the evidence. The Worker itself may keep running; it only defers meanwhile.
+- **Quiescence (operator prerequisite) [S][V].** `--apply` (with or without `--new-key`) requires `--quiescent`: the operator's confirmation that the Worker is **paused and stopped** (`worker pause`, then `systemctl --user stop mx-admin-worker`) and that no foreground Coordinator, planner, reviewer, smoke or task launch remains active. Without it nothing is written. The command also checks what it can, and refuses (naming each item; the dry run reports the same) while:
+  - the Worker's recorded service process lives (or its identity cannot be judged), or a service has run here and is not paused (a restart would schedule work again);
+  - an admitted, unsettled covered run (`subscription-run-admitted`) has a live tagged process, **or its launching process lives** — the run is bound under the lock before its CLI starts, so between admission and process start only the launcher exists — or its launcher is not recorded or cannot be judged;
+  - a probe reservation is active or starting, judged as `recover_probes` judges it (a live probe or tagged process, or — not started yet — a live reserving process) or cannot be judged. The reservations inspected are the **original record's own** (the readable record when only the key is broken; whatever an unreadable record still parses to, a reservation that is not sound counting as live) as well as the replayed ones, so an incomplete events.jsonl never hides one.
+
+  Ambiguous ownership fails closed. These checks are deliberately simple process-identity checks (no new supervision): the `--quiescent` confirmation covers what they cannot see. Ownership of a run or probe that is still active or starting is therefore never invalidated by a rebuild or key replacement.
 - With `--apply`, it runs under the coordinator lock and decides everything again there. A second, concurrent rebuild, or one whose dry-run snapshot is stale, then finds a sound record and refuses (`nothing to rebuild`); it never overwrites newer state. The original is kept aside and replaced atomically (§7). Every scope then stays out of AVAILABLE until a probe granted after the rebuild succeeds or an operator clears it. `subscription-rebuilt` records actor, reason, what was set aside and how much evidence was added.
 - A sound record and key: it refuses (`nothing to rebuild`). A key problem without `--new-key`: it refuses and points to the backup; a rebuild never replaces a key by itself.
 - **`--new-key`** is only for a missing, unreadable or mismatched key with no matching backup. The new record holds no scope (scope ids of the old key match nothing) and carries `rebuilt_epoch`: every account probes once again, so no launch starts unverified. The old record and key are kept aside. It is refused while the key is sound.
@@ -244,7 +249,7 @@ python -m feature_coordinator worker subscription rebuild --reason TEXT [--new-k
 |---|---|---|
 | `worker subscription status` | always (read-only) | a state directory problem |
 | `worker subscription clear` | dry run shown, or cleared | unknown / ambiguous / too-short SCOPE, missing reason |
-| `worker subscription rebuild` | dry run shown, or rebuilt | nothing to rebuild (record and key sound), a key problem without `--new-key`, `--new-key` with a sound key, covered runs still running, missing reason |
+| `worker subscription rebuild` | dry run shown, or rebuilt | nothing to rebuild (record and key sound), a key problem without `--new-key`, `--new-key` with a sound key, `--apply` without `--quiescent`, the Worker running or not paused, covered runs or probes active or starting, missing reason |
 | `worker subscription-smoke` (dry run) | no blocker | a blocker, including a shared deferral |
 | `worker health` | healthy | not healthy (now also: unreadable or missing record, a scope key problem, an unattributable probe) |
 | `worker attention` | nothing needs an operator | something does |
@@ -271,7 +276,7 @@ What older code finds and ignores: `subscription/` (never read), the `subscripti
 - **Shown-form collisions.** Two accounts whose scope ids share the first 8 hex digits show the same `claude-code #…`; `clear` then needs a longer prefix (§9).
 - **Reconciliation cost.** A planning pass or review step reads events.jsonl to find unsettled bound runs.
 - **Rebuild evidence.** A subscription smoke run binds itself in its own disposable state directory, so a smoke limit whose events.jsonl line was lost with the record is not recoverable by a rebuild. The same holds for a run whose run directory was removed, and for foreground runs (§5.3). `rebuilt_epoch` keeps every scope probing once regardless.
-- **Rebuild needs quiescence.** It waits for covered runs admitted before the corruption to end; it never stops them.
+- **Rebuild needs quiescence.** The operator pauses and stops the Worker and lets every foreground launch end; the command refuses while it can see a live or starting covered run or probe, and never stops one. Its own checks are process-identity checks: a foreground launch it cannot see is covered only by the operator's `--quiescent` confirmation. A reservation in an unreadable record that cannot be judged blocks the rebuild (fail closed); the recovery is then restoring the record from a backup.
 - **`--new-key` forgets cooldowns.** Old scope ids cannot be matched under a new key; the conservative epoch makes every account probe once instead. Keep a backup of `scope.key` (runbook §K).
 - **Clock.** The service's clock governs; a forward jump can end a cooldown early (the probe then confirms).
 - **M4 integration review** is not covered (§12).

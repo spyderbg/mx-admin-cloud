@@ -54,6 +54,7 @@ clears. A lost key is restored from a backup, or replaced by `rebuild(new_key=Tr
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -65,7 +66,8 @@ from .model import utc_now
 from .store import atomic_write_json
 from .subscription_availability import (
     COMPONENTS, HOLDER, PROBE, PROBING, RECORD_ID, AvailabilityRecord, Admission, acceptance, admission, counted,
-    describe, identity_problem, new_scope, observation_problem, probe_problem, prune, tags_problem, view,
+    describe, identity_problem, known_generation, new_scope, observation_problem, probe_problem, prune, tags_problem,
+    view,
 )
 from .subscription_limit import iso, scrub
 from .subscription_scope import (
@@ -510,6 +512,7 @@ def _apply_clear(scope: dict[str, Any], intent: Mapping[str, Any], now: float) -
                         "actor": scrub(intent.get("actor") or "operator", 80),
                         "reason": scrub(intent.get("reason") or "-", 300), "request": str(intent.get("request") or "?")}
     scope["floor_epoch"] = max(scope["floor_epoch"], before)
+    scope["generation"] = max(scope["generation"], generation)  # a clear completed into a rebuilt (lower) counter
     if dropped:
         scope["probe"] = None
     _history(scope, "cleared", now, generation=generation, actor=scope["cleared"]["actor"],
@@ -602,7 +605,10 @@ def complete_clears(store: Any, *, now: float) -> list[str]:
 # -- corruption: rebuild -----------------------------------------------------------------------------------------------
 
 def _replay(record: AvailabilityRecord, event: Mapping[str, Any], now: float) -> None:  # pylint: disable=too-many-branches
-    """Apply one events.jsonl line to a record being rebuilt (incomplete or malformed lines are skipped)."""
+    """Apply one events.jsonl line to a record being rebuilt (incomplete or malformed lines are skipped). The
+    generation counter is restored from EVERY generation the surviving events establish — observations, clears,
+    recoveries, reservations, released or abandoned probes — so a lost observation event never leaves it below a
+    settlement floor (a newer limit accepted afterwards would be taken for a settled one)."""
     kind, scope_id = event.get("kind"), event.get("scope")
     if not valid_scope(scope_id) or not str(kind).startswith("subscription-"):
         return
@@ -612,8 +618,7 @@ def _replay(record: AvailabilityRecord, event: Mapping[str, Any], now: float) ->
         obs = event.get("observation")
         if isinstance(obs, dict) and not observation_problem(obs) and obs["generation"] > 0 \
                 and all(o["id"] != obs["id"] for o in scope["observations"]):
-            scope["observations"].append(dict(obs))
-            scope["generation"] = max(scope["generation"], obs["generation"])
+            scope["observations"].append(dict(obs))   # its generation: restored below, with every other one
     elif kind in (CLEAR_INTENT_EVENT, CLEARED_EVENT) and _intents([event]) and _intent_applies(scope, event):
         _apply_clear(scope, event, now)
     elif kind == RECOVERED_EVENT and isinstance(event.get("generation"), int) \
@@ -632,6 +637,11 @@ def _replay(record: AvailabilityRecord, event: Mapping[str, Any], now: float) ->
         probe["started"] = dict(event["started"])
     elif kind in (RELEASED_EVENT, ABANDONED_EVENT) and probe and probe["holder"] == event.get("holder"):
         scope["probe"] = None
+    established = event.get("generation")
+    if kind in (RELEASED_EVENT, ABANDONED_EVENT, RECOVERED_EVENT) and isinstance(established, int) \
+            and not isinstance(established, bool) and established >= 0:
+        scope["generation"] = max(scope["generation"], established)
+    scope["generation"] = known_generation(scope)
 
 
 def rebuild_record(events: Iterable[Mapping[str, Any]], items: Iterable[Sequence[Any]], *,
@@ -714,8 +724,23 @@ def _set_aside(path: Any, stamp: str) -> str:
     return aside.name
 
 
+def _original_probes(store: Any, readable: AvailabilityRecord | None) -> list[Any]:
+    """Every probe reservation the ORIGINAL record still shows — its own ownership evidence, whatever events.jsonl kept:
+    the readable record's (a key problem), or what an unreadable one still parses to (best effort: a reservation that
+    is not sound is returned as it is, and `live_runs` treats it as live). A record that does not parse shows none."""
+    if readable is not None:
+        return [scope["probe"] for scope in readable.scopes.values() if scope["probe"]]
+    try:
+        raw = json.loads((directory(store.root) / f"{RECORD_ID}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    scopes = raw.get("scopes") if isinstance(raw, dict) else None
+    return [scope.get("probe") for scope in (scopes.values() if isinstance(scopes, dict) else [])
+            if isinstance(scope, dict) and scope.get("probe") is not None]
+
+
 def _plan(store: Any, items: Sequence[Sequence[Any]], evidence: Callable[[Sequence[Mapping[str, Any]]], list[Any]],
-          live: Callable[[Sequence[Mapping[str, Any]], AvailabilityRecord], list[str]], now: float,
+          live: Callable[[Sequence[Mapping[str, Any]], Sequence[Any]], list[str]], now: float,
           new_key: bool) -> dict[str, Any]:
     """Everything a rebuild decides, from one read of the state (read-only)."""
     events = _events(store)
@@ -736,21 +761,27 @@ def _plan(store: Any, items: Sequence[Sequence[Any]], evidence: Callable[[Sequen
     found = [] if new_key else list(items) + evidence(current)
     fresh = AvailabilityRecord(rebuilt_epoch=float(now)) if new_key else rebuild_record(current, found, now=now)
     replayed = rebuild_record(current, [], now=now)
-    plan.update(fresh=fresh, evidence=len(found), live=live(events, replayed))
+    probes = _original_probes(store, readable) + [s["probe"] for s in replayed.scopes.values() if s["probe"]]
+    plan.update(fresh=fresh, evidence=len(found), live=live(events, probes))
     if plan["live"]:
-        plan["problem"] = (f"covered runs admitted before the record broke still run ({', '.join(plan['live'][:5])}): "
-                           "a rebuild needs a quiescent coordinator for them — wait until they end (or stop them), "
-                           "then rebuild")
+        plan["problem"] = (f"covered runs or probes may still be active or starting ({', '.join(plan['live'][:5])}): "
+                           "a rebuild needs a quiescent coordinator — pause and stop the Worker, let every foreground "
+                           "launch end (or stop it), then rebuild")
     return plan
 
 
-def live_runs(events: Sequence[Mapping[str, Any]], record: AvailabilityRecord, *,
+def live_runs(events: Sequence[Mapping[str, Any]], probes: Sequence[Any], *,
               tagged: Callable[[str, str], list[int]] = tagged_processes,
               alive: Callable[[Any], bool | None] = _alive) -> list[str]:
-    """The holders of covered runs that may still be running: a bound run (`subscription-run-admitted`) without its
-    `subscription-run-settled` marker and with a live tagged process, or a started probe of *record* whose probe process
-    lives or whose tagged processes do (an identity that cannot be judged counts as live: fail closed). Every covered
-    run is bound before its CLI starts, under the coordinator lock (subscription_runs)."""
+    """The holders of covered runs that may be active or starting (fail closed: ambiguous ownership counts as live):
+
+      * a bound run (`subscription-run-admitted`, under the coordinator lock BEFORE its CLI starts) without its
+        `subscription-run-settled` marker whose tagged processes live, or whose launching process (the one that bound
+        it and starts the CLI) lives — between admission and process start no tagged child exists yet — or whose
+        launching process is not recorded or cannot be judged;
+      * a probe reservation (*probes*: the original record's and the replayed ones) that `probe_status` finds `active`
+        (a live probe process or tagged process, or — not started yet — its live reserving process) or `unknown`; a
+        reservation that is not sound is live too."""
     bound: dict[tuple[str, str], Mapping[str, Any]] = {}
     for event in events:
         key = (str(event.get("holder") or ""), str(event.get("run") or ""))
@@ -760,30 +791,33 @@ def live_runs(events: Sequence[Mapping[str, Any]], record: AvailabilityRecord, *
             bound.pop(key, None)
     found = set()
     for (holder, _run), event in bound.items():
-        tag = event.get("tag") or []
+        tag, launcher = event.get("tag") or [], event.get("process")
         if len(tag) == 2 and tag[1] and tagged(str(tag[0]), str(tag[1])):
             found.add(holder)
-    for scope in record.scopes.values():
-        probe = scope.get("probe") or {}
-        started = probe.get("started") or {}
-        if started and (alive(started.get("process")) is not False
-                        or any(tagged(str(n), str(v)) for n, v in started.get("tags") or [])):
-            found.add(str(probe.get("holder")))
+        elif not isinstance(launcher, dict) or identity_problem(launcher) or alive(launcher) is not False:
+            found.add(holder)
+    for probe in probes:
+        if probe_problem(probe) or not isinstance(probe, dict):
+            found.add(str(probe.get("holder") if isinstance(probe, dict) else "") or "an unreadable reservation")
+        elif probe_status(probe, alive=alive, tagged=tagged)[0] != "abandoned":
+            found.add(str(probe["holder"]))
     return sorted(found)
 
 
 def rebuild(store: Any, items: Iterable[Sequence[Any]] = (), *, now: float, apply: bool = False,  # pylint: disable=too-many-arguments,too-many-locals
-            actor: str = "operator", reason: str = "", new_key: bool = False,
+            actor: str = "operator", reason: str = "", new_key: bool = False, quiescent: bool = False,
             evidence: Callable[[Sequence[Mapping[str, Any]]], list[Any]] | None = None,
-            live: Callable[[Sequence[Mapping[str, Any]], AvailabilityRecord], list[str]] | None = None,
+            live: Callable[[Sequence[Mapping[str, Any]], Sequence[Any]], list[str]] | None = None,
             faults: set[str] | None = None) -> dict[str, Any]:
     """Operator recovery of an UNREADABLE or MISSING record — or, with *new_key*, of a lost scope key (a sound state is
     never rebuilt). Dry run unless *apply*; recorded with its *actor* and *reason*.
 
     The record is replayed from events.jsonl plus component evidence (*items*, and *evidence*(events): the durable,
-    run-bound limits; subscription_runs.run_evidence). Refused while a covered run admitted before the record broke
-    still lives (*live*; `live_runs`): nothing new is admitted while the record is unreadable, so a
-    quiescent set of runs means no probe or limit can still be in flight beyond the evidence. Applied entirely under
+    run-bound limits; subscription_runs.run_evidence). Applied only with the operator's confirmation that the
+    coordinator is quiescent (*quiescent*: the Worker paused and stopped, no foreground Coordinator, planner, reviewer,
+    smoke or task launch left), and refused — dry runs included — while a covered run or probe may still be active or
+    starting (*live*; `live_runs`, over the ORIGINAL record's reservations too): a quiescent coordinator means no probe
+    or limit is still in flight beyond the evidence, and no ownership is invalidated. Applied entirely under
     the coordinator lock, decided again there (a concurrent rebuild or recovery finds nothing left to do). Crash
     consistency: the unreadable original is copied aside first and stays in place, then ONE atomic replacement writes
     the rebuilt record — at no point is the record absent or readable-but-incomplete without `rebuilt_epoch`.
@@ -795,6 +829,10 @@ def rebuild(store: Any, items: Iterable[Sequence[Any]] = (), *, now: float, appl
     plan = _plan(store, found, evidence, live, now, new_key)
     summary: dict[str, Any] = {"applied": False, "new_key": new_key, "unreadable": scrub(plan["record_problem"], 300),
                                "key": scrub(plan["key_problem"], 300), "live": plan.get("live", [])}
+    if not plan["problem"] and apply and not quiescent:
+        plan["problem"] = ("a rebuild is applied only on a quiescent coordinator: pause and stop the Worker, "
+                           "confirm no foreground Coordinator, planner, reviewer, smoke or task launch remains active, "
+                           "then pass --quiescent with --apply")
     if plan["problem"]:
         return {**summary, "problem": scrub(plan["problem"], 500)}
     fresh = plan["fresh"]

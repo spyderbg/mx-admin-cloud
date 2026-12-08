@@ -6,7 +6,9 @@ between the CLI's exit and its observation (subscription_ledger.py).
              after the admission, before the CLI starts): the component, the holder, the scope of THE RUN'S OWN
              verified identity (never the login of whoever reconciles later), the run directory (relative to the state
              directory), the run's process tag, the requested model ('' : the CLI's default; None: the run directory's
-             `native.json` records it) and the observation id its limit gets — the same id the run itself uses.
+             `native.json` records it), the observation id its limit gets — the same id the run itself uses — and the
+             launching process (the one that binds the run and starts its CLI): until the CLI starts no process
+             carries the tag, so a rebuild's quiescence check (subscription_ledger.live_runs) judges that process.
   settled    `subscription-run-settled`, appended once the run's outcome reached the shared record (recorded by the
              run, by the component's settlement, or recovered here).
   recover    an admitted run without a settled marker whose tagged processes are all gone: its OWN CLI output (the
@@ -33,6 +35,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .errors import CoordinatorError
+from .locks import ProcessIdentity
 from .subscription_availability import observation
 from .subscription_ledger import observe
 from .subscription_limit import LIMIT_DETAIL, TASK_EVIDENCE_EVENT, SubscriptionLimit, scrub
@@ -54,11 +57,13 @@ def relative_run(store: Any, run_dir: Any) -> str:
 
 
 def admitted(store: Any, *, component: str, holder: str, scope: str, run: str, tag: Sequence[str],  # pylint: disable=too-many-arguments
-             model: str | None, obs_id: str, subject: str) -> None:
-    """Bind the admitted run (call it under the coordinator lock, right after its admission)."""
+             model: str | None, obs_id: str, subject: str, process: Mapping[str, Any] | None = None) -> None:
+    """Bind the admitted run (call it under the coordinator lock, right after its admission, in the process that starts
+    its CLI: *process*, default this one)."""
+    launcher = dict(process) if process is not None else ProcessIdentity.current().to_dict()
     with store.transaction():
         store.append_event(ADMITTED_EVENT, component=component, holder=holder, scope=scope, run=run, tag=list(tag),
-                           model=model, observation=obs_id, subject=scrub(subject, 200))
+                           model=model, observation=obs_id, subject=scrub(subject, 200), process=launcher)
 
 
 def settled(store: Any, holder: str, run: str, outcome: str, *, observation_id: str = "", by: str = "run") -> None:

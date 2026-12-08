@@ -199,7 +199,7 @@ def test_an_unreadable_record_is_rebuilt_only_by_an_operator(store: StateStore,
     assert cli_main(base) == 0
     out = capsys.readouterr().out
     assert "dry run" in out and "COOLING after the rebuild" in out and snapshot(store.root) == before
-    assert cli_main([*base, "--apply"]) == 0
+    assert cli_main([*base, "--apply", "--quiescent"]) == 0
     kept = [p.read_text() for p in path.parent.glob("availability.json.aside-*")]
     assert "rebuilt" in capsys.readouterr().out and kept == ["{"]   # the unreadable original is kept
     assert load(store).rebuilt_epoch and shared_view(store, enabled(), time.time())["scopes"][0]["kind"] == "cooling"

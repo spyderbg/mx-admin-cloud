@@ -169,6 +169,9 @@ def scope_problem(scope: Any) -> str:
                      _count(g) and g > scope["generation"] for g in generations) else "",
                  _settlement_problem(scope["resolved"], _RESOLVED_KEYS, "resolved"),
                  _settlement_problem(scope["cleared"], _CLEARED_KEYS, "cleared"), probe_problem(scope["probe"])]
+    if not any(problems):  # a settlement or reservation of a generation the scope never reached: a new limit could be
+        problems.append("a settlement or reservation generation beyond the scope's" if known_generation(scope)  # taken
+                        > scope["generation"] else "")                                              # for a settled one
     problems += ["a history entry is malformed" for h in scope["history"]
                  if not isinstance(h, dict) or h.get("kind") not in HISTORY_KINDS or not _text(h.get("at"))
                  or not all(_scalar(v) for v in h.values())]
@@ -247,6 +250,16 @@ def observation(limit: SubscriptionLimit, observed_at: float, *, interval_second
     if problem:
         raise ValueError(problem)
     return obs
+
+
+def known_generation(scope: Mapping[str, Any]) -> int:
+    """The newest generation anything in *scope* establishes: its counter, an observation, a settlement (`resolved`,
+    `cleared`) or the probe reservation. A sound scope's counter is never below it (scope_problem), so an accepted
+    observation — the counter plus one — is newer than every settlement floor and never counted as settled."""
+    found = [int(scope.get("generation") or 0), settled_generation(scope),
+             int((scope.get("probe") or {}).get("generation") or 0)]
+    found += [int(o.get("generation") or 0) for o in scope.get("observations") or [] if isinstance(o, dict)]
+    return max(found)
 
 
 def settled_generation(scope: Mapping[str, Any]) -> int:

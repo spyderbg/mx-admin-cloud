@@ -2,7 +2,7 @@
 
     python -m feature_coordinator worker subscription status [--json]
     python -m feature_coordinator worker subscription clear SCOPE --reason TEXT [--apply] [--json]
-    python -m feature_coordinator worker subscription rebuild --reason TEXT [--new-key] [--apply] [--json]
+    python -m feature_coordinator worker subscription rebuild --reason TEXT [--new-key] [--apply --quiescent] [--json]
 
 `status` is read-only: it never creates the state, the key or the record. B5: per scope (redacted) its state and what
 it means (cooling, probe due, probing, a probe not settled or abandoned, a probe no process can be found for), the
@@ -10,9 +10,12 @@ observation it ends with, the next eligible covered launch, the probe and its ho
 clears, an unreadable record or scope key — and the operator action of each (subscription_report.shared_view).
 `rebuild` is the action for an UNREADABLE or MISSING record (subscription_ledger.rebuild: a DRY RUN unless --apply;
 the original is kept aside and replaced atomically by a replay of events.jsonl plus the run-bound component evidence,
-subscription_runs.run_evidence; refused while a covered run admitted earlier still runs; every scope stays out of
-AVAILABLE until a probe or a clear verifies it). A lost scope key is restored from a backup; `--new-key` only when none
-exists (every account probes again). Neither ever runs implicitly.
+subscription_runs.run_evidence; every scope stays out of AVAILABLE until a probe or a clear verifies it). A lost scope
+key is restored from a backup; `--new-key` only when none exists (every account probes again). Neither ever runs
+implicitly. Both need a QUIESCENT coordinator: --apply requires --quiescent — the operator's confirmation that the
+Worker is paused and stopped and no foreground Coordinator, planner, reviewer, smoke or task launch remains — and is
+refused (dry runs report it too) while the Worker's recorded service lives, a recorded service is not paused, or a
+covered run or probe may still be active or starting (subscription_ledger.live_runs).
 
 `clear` is a DRY RUN unless --apply; it needs a reason and is recorded with its actor. It settles every observation of
 SCOPE recorded so far as `cleared`
@@ -32,11 +35,13 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .autonomy import load_service, read_control
 from .config import ProjectConfig
 from .errors import CoordinatorError
 from .statedir import ensure_state_dir, resolve_state_dir
 from .store import StateStore
-from .subscription_ledger import clear, complete_clears, load, rebuild
+from .locks import ProcessIdentity
+from .subscription_ledger import clear, complete_clears, live_runs, load, rebuild
 from .subscription_report import deferral_line, scope_line, shared_view
 from .subscription_runs import run_evidence
 from .subscription_scope import SCOPE_PREFIX
@@ -110,6 +115,24 @@ class _Nothing:  # pylint: disable=too-few-public-methods
         return None
 
 
+def worker_blockers(store: StateStore) -> list[str]:
+    """Why the Worker is not quiescent for a rebuild ([] : it is): its recorded service lives (or cannot be judged), or
+    a service has run here and is not paused (a restart would schedule work again). Read-only."""
+    record = load_service(store)
+    if record is None or not record.identity:
+        return []
+    found = []
+    try:
+        alive = ProcessIdentity.from_dict(record.identity).is_alive()
+    except (KeyError, TypeError, ValueError):
+        alive = True  # an identity that cannot be read: fail closed
+    if alive:
+        found.append(f"the Worker service (pid {record.identity.get('pid', '?')}) is running — stop it")
+    if not read_control(store).get("pause"):
+        found.append("the Worker is not paused — `worker pause` first")
+    return found
+
+
 def cmd_rebuild(args: argparse.Namespace, config: ProjectConfig) -> int:
     """An operator decision for an UNREADABLE or MISSING record, or a lost scope key (--new-key): dry run unless
     --apply (see the module docstring)."""
@@ -119,8 +142,10 @@ def cmd_rebuild(args: argparse.Namespace, config: ProjectConfig) -> int:
     now, interval = time.time(), config.worker.subscription_recheck_interval_seconds
     def evidence(events: Any) -> list[Any]:
         return list(run_evidence(store, events, interval_seconds=interval, now=now))
+    def live(events: Any, probes: Any) -> list[str]:  # judged again under the lock, with the rest of the plan
+        return worker_blockers(store) + live_runs(events, probes)
     result = rebuild(store, now=now, apply=args.apply, actor=f"operator ({getpass.getuser()})", reason=args.reason,
-                     new_key=args.new_key, evidence=evidence)
+                     new_key=args.new_key, quiescent=args.quiescent, evidence=evidence, live=live)
     if args.json:
         _print(json.dumps(result, indent=2, sort_keys=True))
         return 0 if not result.get("problem") else 1
@@ -137,8 +162,8 @@ def cmd_rebuild(args: argparse.Namespace, config: ProjectConfig) -> int:
     _print("every scope stays out of AVAILABLE until a probe or an operator clear verifies it"
            + (" (a new scope key: earlier scopes are dropped; every account probes again)" if args.new_key else ""))
     if not args.apply:
-        _print("dry run — pass --apply to replace it (the original is kept aside; an operator decision, recorded with "
-               "its reason)")
+        _print("dry run — on a quiescent coordinator pass --apply --quiescent to replace it (the original is kept "
+               "aside; an operator decision, recorded with its reason)")
         return 0
     kept = ", ".join(n for n in (result["aside"], result["key_aside"]) if n) or "nothing to keep"
     _print(f"rebuilt; kept aside: {kept}")
@@ -194,5 +219,8 @@ def register(commands: Any) -> None:
     rebuilding.add_argument("--new-key", action="store_true", help="only when the scope key is lost and no backup "
                             "exists: a new key, every account probes again")
     rebuilding.add_argument("--apply", action="store_true")
+    rebuilding.add_argument("--quiescent", action="store_true", help="with --apply: the operator's confirmation that "
+                            "the Worker is paused and stopped and no foreground Coordinator, planner, reviewer, smoke "
+                            "or task launch remains active")
     rebuilding.add_argument("--json", action="store_true")
     rebuilding.set_defaults(func=cmd_rebuild)

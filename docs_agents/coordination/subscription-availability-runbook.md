@@ -144,7 +144,7 @@ After the first covered Claude Code launch, `worker subscription status` shows o
 |---|---|---|
 | `worker health --json` → `subscription` | `active: true`, `readable: true`, `healthy: true` | see attention |
 | `worker subscription status` | `AVAILABLE`, or a `COOLING` / `PROBE-DUE` / `PROBING` wait that ends by itself | a wait needs no action; never `reset-retries` for it |
-| `worker attention` | empty | `unreadable` (also a record missing although it was initialized) → `worker subscription rebuild --reason …` (dry run, then `--apply`; it waits for covered runs admitted earlier to end); `key` → §K; `probe-ownership-unknown` → verify none of the probe runs, then `worker subscription clear '<shown>' --reason …` (dry run, then `--apply`) |
+| `worker attention` | empty | `unreadable` (also a record missing although it was initialized) → §Q, then `worker subscription rebuild --reason …` (dry run, then `--apply --quiescent`); `key` → §K; `probe-ownership-unknown` → verify none of the probe runs, then `worker subscription clear '<shown>' --reason …` (dry run, then `--apply`) |
 | `worker waiting` | deferred items name their scope, state and local deadline | a component past its own deadline ends in its existing attention outcome |
 | events.jsonl | `subscription-*` events only at real limits, probes, clears | — |
 
@@ -171,15 +171,21 @@ jq -r .key_check <STATE>/subscription/availability.json
 2. Find the matching backup: `(cd <CODE> && "${KC[@]}" "$KB/scope.key")` must equal `jq -r .key_check <STATE>/subscription/availability.json`. If the record is unreadable too, compare with the last `subscription-initialized` event instead: `jq -r 'select(.kind=="subscription-initialized") | .key_check' <STATE>/events.jsonl | tail -1`.
 3. If a wrong or damaged key file is present, move it aside first (`mv <STATE>/subscription/scope.key <EVID>/scope.key.wrong`, then `chmod 600` it). Never overwrite a key in place.
 4. Restore: `install -m 600 "$KB/scope.key" <STATE>/subscription/scope.key`.
-5. `"${FC[@]}" worker subscription status` and `worker health --json`: `key` attention gone, the scopes and their cooldowns exactly as before. If the record was also unreadable, now run `worker subscription rebuild --reason …` (dry run, then `--apply`).
+5. `"${FC[@]}" worker subscription status` and `worker health --json`: `key` attention gone, the scopes and their cooldowns exactly as before. If the record was also unreadable, now run `worker subscription rebuild --reason …` (§Q first; dry run, then `--apply --quiescent`).
 6. `"${FC[@]}" worker resume`.
 
-**K3. No matching backup exists.** Only then, as a recorded operator decision:
+**K3. No matching backup exists.** Only then, as a recorded operator decision, on a quiescent coordinator (§Q):
 ```sh
 "${FC[@]}" worker subscription rebuild --new-key --reason "<why>"          # dry run: writes nothing
-"${FC[@]}" worker subscription rebuild --new-key --reason "<why>" --apply
+"${FC[@]}" worker subscription rebuild --new-key --reason "<why>" --apply --quiescent
 ```
 The old record and key are kept aside (`*.aside-<time>`). The new record holds no scope and keeps every account out of AVAILABLE until its single probe succeeds. Cooldowns recorded under the old key are not carried over; the probe re-verifies each account instead. Then back up the new key (K1). If the command is interrupted, run it again; until then covered launches stay deferred.
+
+**Q. Quiescence before any `rebuild --apply`** (with or without `--new-key`). A rebuild replaces the record every covered launch's ownership lives in, so nothing may be active or starting:
+1. `"${FC[@]}" worker pause --reason "subscription rebuild"`, then `systemctl --user stop mx-admin-worker` and `systemctl --user is-active mx-admin-worker` → `inactive`.
+2. Confirm no foreground Coordinator, planner, reviewer, `subscription-smoke` or task launch remains: `pgrep -af feature_coordinator` and `pgrep -af claude` show none of this state directory's processes.
+3. Run the dry run. It must show no `not rebuilt:` line naming the Worker, a run or a probe (it names each holder it still finds live, starting or unjudgeable). If it does, wait for those to end — never kill a process you have not identified.
+4. Only then add `--apply --quiescent`. Afterwards `systemctl --user start mx-admin-worker` and `"${FC[@]}" worker resume`.
 
 ## D. Disable shared availability (feature off, same code)
 

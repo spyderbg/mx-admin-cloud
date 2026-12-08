@@ -133,7 +133,7 @@ def test_an_interrupted_rebuild_never_leaves_the_record_missing_or_permissive(st
     cool(store, scope, T0, reset=T0 + 3600)
     corrupt(store)
     with pytest.raises(SimulatedCrash):
-        rebuild(store, now=T0 + 10, apply=True, reason="disk error", faults={fault})
+        rebuild(store, now=T0 + 10, apply=True, quiescent=True, reason="disk error", faults={fault})
     restarted = StateStore(store.root)                                   # a restart after the crash
     assert record_file(restarted).exists() and asides(restarted) == [b"{ torn"]  # the original is kept first
     assert closed(restarted, scope, T0 + 20)                             # never an empty, permissive record
@@ -142,7 +142,7 @@ def test_an_interrupted_rebuild_never_leaves_the_record_missing_or_permissive(st
             load(restarted)                                              # still the unreadable original: fail closed
     else:
         assert load(restarted).rebuilt_epoch == T0 + 10                  # the complete rebuilt record
-    again = rebuild(restarted, now=T0 + 30, apply=True, reason="again")
+    again = rebuild(restarted, now=T0 + 30, apply=True, quiescent=True, reason="again")
     assert again["applied"] is (fault == "crash-after-rebuild-aside")
     assert held(restarted, scope, now=T0 + 40).verdict == DEFER          # the cooldown survived
     assert len(load(restarted).scopes[scope]["observations"]) == 1
@@ -159,7 +159,7 @@ def test_a_missing_record_of_initialized_state_fails_closed_until_rebuilt(store:
     assert closed(store, scope, T0 + 5) and not record_file(store).exists()
     view = shared_view(store, enabled(), T0 + 5)
     assert not view["healthy"] and view["attention"][0]["kind"] == "unreadable"
-    result = rebuild(store, now=T0 + 10, apply=True, reason="record lost")
+    result = rebuild(store, now=T0 + 10, apply=True, quiescent=True, reason="record lost")
     assert result["applied"] and result["aside"] == ""                  # nothing to keep: no original
     [found] = load(store).scopes[scope]["observations"]
     assert (found["id"], found["until_epoch"]) == (entry["id"], entry["until_epoch"])
@@ -298,7 +298,7 @@ def test_a_lost_key_is_replaced_only_by_an_explicit_new_key_rebuild(store: State
     before = snapshot(store.root)
     assert rebuild_cli(store, "--new-key") == 0 and "dry run" in capsys.readouterr().out
     assert snapshot(store.root) == before                               # a dry run writes nothing
-    assert rebuild_cli(store, "--new-key", "--apply") == 0 and "rebuilt" in capsys.readouterr().out
+    assert rebuild_cli(store, "--new-key", "--apply", "--quiescent") == 0 and "rebuilt" in capsys.readouterr().out
     record = load(store)
     assert not record.scopes and record.rebuilt_epoch and asides(store) == [old_record]
     fresh = scope_of(store)
@@ -314,14 +314,14 @@ def test_an_interrupted_new_key_rebuild_fails_closed_or_completes(store: StateSt
     key_file(store).unlink()
     write_key(store.root, b"\x02" * 32)                                  # a wrong key was restored
     with pytest.raises(SimulatedCrash):
-        rebuild(store, now=T0 + 10, apply=True, reason="key lost", new_key=True, faults={fault})
+        rebuild(store, now=T0 + 10, apply=True, quiescent=True, reason="key lost", new_key=True, faults={fault})
     restarted = StateStore(store.root)
     try:
         record = load(restarted)
         assert fault == "crash-after-subscription-initialized"          # only a completed replacement heals by itself
     except SubscriptionKeyError:                                         # fail closed: the operator runs it again
         assert fault != "crash-after-subscription-initialized"
-        assert rebuild(restarted, now=T0 + 20, apply=True, reason="again", new_key=True)["applied"]
+        assert rebuild(restarted, now=T0 + 20, apply=True, quiescent=True, reason="again", new_key=True)["applied"]
         record = load(restarted)
     assert record.rebuilt_epoch and not record.scopes                    # never the old record with a new key
     fresh = scope_of(restarted)
@@ -364,7 +364,7 @@ def test_the_rebuild_command_recovers_a_task_limit_with_its_original_identity_an
     scope = scope_of(store)
     entry = task_evidence(store, scope, T0, crash=True)                 # its events.jsonl line was lost
     corrupt(store)
-    assert rebuild_cli(store, "--apply") == 0
+    assert rebuild_cli(store, "--apply", "--quiescent") == 0
     assert "1 bound limit(s)" in capsys.readouterr().out
     [found] = load(store).scopes[scope]["observations"]
     assert {k: found[k] for k in ("id", "observed_epoch", "until_epoch", "reset_at", "reliable", "component")} == {
@@ -382,7 +382,7 @@ def test_the_rebuild_command_recovers_a_bound_runs_own_output_and_ends_its_probe
     assert start_probe(store, scope, holder, now=T0 - 5, process=dead(), tags=[[RUN_TAG, "tag-00000001"]])
     bound_run(store)                                                    # its CLI reported the limit at T0, then died
     corrupt(store)                                                      # before the limit reached the record
-    assert rebuild_cli(store, "--apply") == 0 and "1 bound limit(s)" in capsys.readouterr().out
+    assert rebuild_cli(store, "--apply", "--quiescent") == 0 and "1 bound limit(s)" in capsys.readouterr().out
     rebuilt = load(store).scopes[scope]
     found = [o for o in rebuilt["observations"] if o["id"] == f"task:{TASK}:{TASK}.r1"]
     assert len(found) == 1 and (found[0]["observed_epoch"], found[0]["until_epoch"]) == (T0, RESET + 60)
@@ -401,7 +401,7 @@ def test_rebuild_evidence_is_only_what_is_bound_and_never_resurrects_a_cleared_l
     found = run_evidence(store, store.events(), interval_seconds=900, now=T0 + 200)
     assert [(s, o["id"]) for s, o, _h in found] == [(scope, f"task:{TASK}:{TASK}.r1")]
     corrupt(store)
-    result = rebuild(store, now=T0 + 200, apply=True, reason="disk error",
+    result = rebuild(store, now=T0 + 200, apply=True, quiescent=True, reason="disk error",
                      evidence=lambda events: run_evidence(store, events, interval_seconds=900, now=T0 + 200))
     assert result["applied"] and result["evidence"] == 1
     assert held(store, scope, now=T0 + 300).verdict == PROBE            # the cleared limit stays settled
@@ -417,9 +417,9 @@ def test_a_stale_rebuild_never_overwrites_a_record_another_one_recovered(store: 
 
     def meanwhile(_events: Any) -> list[Any]:                            # while the first one plans, unlocked
         if not done:
-            done.append(rebuild(other, now=T0 + 5, apply=True, reason="the other operator"))
+            done.append(rebuild(other, now=T0 + 5, apply=True, quiescent=True, reason="the other operator"))
         return []
-    result = rebuild(store, now=T0 + 6, apply=True, reason="first", evidence=meanwhile)
+    result = rebuild(store, now=T0 + 6, apply=True, quiescent=True, reason="first", evidence=meanwhile)
     assert done[0]["applied"] and not result["applied"] and "nothing to rebuild" in result["problem"]
     assert load(store).rebuilt_epoch == T0 + 5 and load(store).revision == 1
     assert [e["reason"] for e in store.events() if e["kind"] == "subscription-rebuilt"] == ["the other operator"]
@@ -436,12 +436,15 @@ def test_a_rebuild_waits_for_covered_runs_that_still_run(store: StateStore, tagg
     before = snapshot(store.root)
     dry = rebuild(store, now=T0)
     assert holder in dry["problem"] and dry["live"] == [holder] and "quiescent" in dry["problem"]
-    assert not rebuild(store, now=T0, apply=True, reason="disk error")["applied"] and snapshot(store.root) == before
+    assert not rebuild(store, now=T0, apply=True, quiescent=True, reason="disk error")["applied"]
+    assert snapshot(store.root) == before
+    tag = f"tag-live-{os.getpid()}"                                     # unique: tags are looked up host-wide
     with store.transaction():                                           # a bound run whose CLI still runs
         admitted_run(store, component="review", holder="review:f:a1", scope=scope, run="runs/r1",
-                     tag=[RUN_TAG, "tag-live-0001"], model=None, obs_id="review:f:r1", subject="r")
-    tagged_sleeper("tag-live-0001")
-    assert "review:f:a1" in rebuild(store, now=T0)["live"]
+                     tag=[RUN_TAG, tag], model=None, obs_id="review:f:r1", subject="r", process=dead())
+    assert "review:f:a1" not in rebuild(store, now=T0)["live"]          # its launcher is gone, no CLI yet
+    tagged_sleeper(tag)
+    assert "review:f:a1" in rebuild(store, now=T0)["live"]              # its tagged CLI process lives
     with store.transaction():                                           # once settled, its processes do not matter
         admitted_settled(store, "review:f:a1", "runs/r1", "limit", by="run")
     assert "review:f:a1" not in rebuild(store, now=T0)["live"]
@@ -451,10 +454,10 @@ def test_a_rebuild_after_a_key_replacement_replays_nothing_of_the_old_key(store:
     scope = scope_of(store)
     cool(store, scope, T0, reset=T0 + 3600)
     key_file(store).unlink()
-    assert rebuild(store, now=T0 + 1, apply=True, reason="key lost", new_key=True)["applied"]
+    assert rebuild(store, now=T0 + 1, apply=True, quiescent=True, reason="key lost", new_key=True)["applied"]
     fresh = scope_of(store)
     corrupt(store)
-    assert rebuild(store, now=T0 + 2, apply=True, reason="disk error")["applied"]
+    assert rebuild(store, now=T0 + 2, apply=True, quiescent=True, reason="disk error")["applied"]
     assert scope not in load(store).scopes and held(store, fresh, now=T0 + 3).verdict == PROBE
 
 
@@ -481,7 +484,8 @@ def test_a_scope_gone_before_the_lock_is_refused_without_a_write(store: StateSto
     cool(store, scope, T0, reset=T0 + 3600)
     stale = load(store)
     key_file(store).unlink()
-    assert rebuild(store, now=T0 + 1, apply=True, reason="key lost", new_key=True)["applied"]  # drops every scope
+    assert rebuild(store, now=T0 + 1, apply=True, quiescent=True, reason="key lost",
+                   new_key=True)["applied"]  # drops every scope
     real, calls = subscription_ledger.load, []
     monkeypatch.setattr(subscription_ledger, "load", lambda st: stale if not calls.append(1) and len(calls) == 1
                         else real(st))

@@ -33,6 +33,7 @@ from feature_coordinator.subscription_availability import (
 )
 from feature_coordinator.subscription_ledger import admit, clear, load, observe, recover_probes, start_probe
 from feature_coordinator.subscription_limit import SubscriptionLimit, iso
+from feature_coordinator.locks import ProcessIdentity
 from feature_coordinator.subscription_runs import ADMITTED_EVENT, SETTLED_EVENT
 from feature_coordinator.subscription_runs import admitted as admitted_run
 from feature_coordinator.subscription_ledger import scope_for
@@ -574,7 +575,6 @@ def test_a_settled_launch_never_releases_a_running_probe(store: StateStore, slee
 def sleeper() -> Any:
     import subprocess  # pylint: disable=import-outside-toplevel
     import sys  # pylint: disable=import-outside-toplevel
-    from feature_coordinator.locks import ProcessIdentity  # pylint: disable=import-outside-toplevel
     started_procs: list[Any] = []
 
     def start() -> tuple[Any, dict[str, Any]]:
@@ -701,7 +701,8 @@ def test_a_launch_that_died_before_recording_its_limit_is_reconciled_at_its_sett
 
 def bound_run(store: StateStore, *, tag: str = "tag-00000001", native_tag: str = "tag-00000001",
               key_source: str = "none") -> str:
-    """A run of launch 1 the launch process admitted and bound, whose CLI wrote PR #97's envelope at T0."""
+    """A run of launch 1 the launch process admitted and bound, whose CLI wrote PR #97's envelope at T0 (that launch
+    process is gone: this PID, another start time)."""
     run = store.root / "runs" / f"{TASK}.r1"
     run.mkdir(parents=True)
     (run / "native.json").write_text(json.dumps({"run_tag": native_tag, "model": "CLI default"}), encoding="utf-8")
@@ -712,11 +713,13 @@ def bound_run(store: StateStore, *, tag: str = "tag-00000001", native_tag: str =
                "api_error_status": 429, "api_error": "usage_limit_reached"}]
     (run / "stdout.jsonl").write_text("".join(json.dumps(e) + "\n" for e in stream), encoding="utf-8")
     os.utime(run / "stdout.jsonl", (T0, T0))
+    me = ProcessIdentity.current().to_dict()
     with store.transaction():
         scope = scope_of(store)
         store.append_event("worker-agent-started", task=TASK, agent="claude", launch=1, structured=True)
         admitted_run(store, component="task", holder=f"task:{TASK}:L1", scope=scope, run=f"runs/{TASK}.r1",
-                     tag=["FC_RUN_TAG", tag], model=None, obs_id=f"task:{TASK}:{TASK}.r1", subject=TASK)
+                     tag=["FC_RUN_TAG", tag], model=None, obs_id=f"task:{TASK}:{TASK}.r1", subject=TASK,
+                     process={**me, "start_ticks": me["start_ticks"] + 1})
     return scope
 
 

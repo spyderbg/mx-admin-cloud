@@ -607,7 +607,7 @@ def test_rebuild_replays_the_events_and_never_resurrects(store: StateStore) -> N
     items = [(SCOPE, obs("first", T0)), (SCOPE, obs("from-a-component", T0 + 160))]
     preview = rebuild(store, items, now=T0 + 200)
     assert not preview["applied"] and preview["scopes"]["claude-code #aaaaaaaa"]["state"] == COOLING
-    done = rebuild(store, items, now=T0 + 200, apply=True)
+    done = rebuild(store, items, now=T0 + 200, apply=True, quiescent=True)
     assert done["applied"] and (directory(store.root) / done["aside"]).exists()
     record = load(store)
     scope = record.scopes[SCOPE]
@@ -623,7 +623,7 @@ def test_rebuild_never_infers_available_from_incomplete_evidence(store: StateSto
     path.write_text("".join(line + "\n" for line in path.read_text(encoding="utf-8").splitlines()
                             if "subscription-observed" not in line), encoding="utf-8")   # the mirror lines are lost
     _corrupt(store)
-    rebuild(store, [], now=T0 + 2000, apply=True)
+    rebuild(store, [], now=T0 + 2000, apply=True, quiescent=True)
     record = load(store)
     assert view(record.scopes.get(SCOPE), T0 + 2000, record.rebuilt_epoch).state == PROBE_DUE
     assert held(store, OTHER, "task:t:L1", now=T0 + 2000).verdict == PROBE   # a scope nothing mentions: one probe
@@ -634,16 +634,20 @@ def test_rebuild_never_infers_available_from_incomplete_evidence(store: StateSto
     assert held(store, OTHER, "task:t:L1", now=T0 + 2004).verdict == PROBE  # the other one still needs its own
 
 
-def test_rebuild_restores_a_live_probe_reservation(store: StateStore, sleeper: Any) -> None:
+def test_rebuild_waits_for_a_live_probe_and_then_restores_its_reservation(store: StateStore, sleeper: Any) -> None:
     cooled(store)
-    sleeper("live-tag-9999")
+    tag = f"live-tag-{os.getpid()}"                                       # unique: tags are looked up host-wide
+    proc, _identity = sleeper(tag)
     admit(store, SCOPE, "task:t:L4", component="task", subject="t", now=T0 + 900, process=dead_identity(sleeper),
-          tags=[[TAG, "live-tag-9999"]])
+          tags=[[TAG, tag]])
     _corrupt(store)
-    rebuild(store, [], now=T0 + 950, apply=True)
-    assert scope_of(store)["probe"]["holder"] == "task:t:L4"
-    assert recover_probes(store, now=T0 + 960)[0]["status"] == "active"
-    assert held(store, SCOPE, "task:t:L5", now=T0 + 960).verdict == DEFER
+    refused = rebuild(store, [], now=T0 + 950, apply=True, quiescent=True)
+    assert not refused["applied"] and refused["live"] == ["task:t:L4"]  # its tagged process lives: never invalidated
+    proc.kill()
+    proc.wait()
+    rebuild(store, [], now=T0 + 950, apply=True, quiescent=True)
+    assert scope_of(store)["probe"]["holder"] == "task:t:L4"             # the reservation is replayed as it was
+    assert recover_probes(store, now=T0 + 960)[0]["status"] == "abandoned"  # and released by the usual recovery
 
 
 def test_rebuild_record_replays_recoveries_and_clear_intents() -> None:
