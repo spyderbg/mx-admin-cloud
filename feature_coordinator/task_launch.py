@@ -16,6 +16,13 @@
                   authorized paths are neither: they stay for the next launch (W3)
   finish_retry    crash consistency: the settlement is written to the scheduling record BEFORE the task's FAILED →
                   READY transition; a crash between the two is completed here, once, on the next cycle
+  preflight       before a launch (moved here from service.py, Issue #104): its CLI and subscription login (never an
+                  API key) — no model request — returning the fresh verified identity of that login for the shared
+                  admission, and a multi-step task's checkpoint consistency (`checkpoint_problem`)
+
+Issue #104: begin_launch consults the shared subscription availability (task_availability.admit_launch) in the SAME
+transaction, BEFORE anything is counted: a deferral writes nothing; a probe reservation precedes the write-ahead.
+with_progress also judges a launch deferred after its write-ahead (task_budget.DEFERRED).
 """
 
 from __future__ import annotations
@@ -26,22 +33,27 @@ import json
 import os
 import stat
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Mapping
 
-from .autonomy import CRITICAL, Outcome, Scheduling, load_scheduling
-from .checkpoints import classify_uncommitted
-from .errors import CoordinatorError
+from .autonomy import CRITICAL, TRANSIENT, Outcome, Scheduling, load_scheduling
+from .checkpoints import classify_uncommitted, inspect
+from .errors import CoordinatorError, GitConfigExecutionError, StateDirError
 from .model import FeatureState, TaskState, transition_task, utc_now
 from .repair import launch_refusal as budget_refusal
 from .repair_record import count_launch
+from .subscription_availability import DEFER, PROBE
+from .subscription_ledger import release_holder
 from .subscription_limit import iso, scrub
+from .task_availability import admit_launch, service_holder
 from .task_budget import (
-    PROGRESS, REFUSED, SUBSCRIPTION, WORKSPACE, ordinary_used, pending_problem, trusted_limit, update_window,
+    DEFERRED, PROGRESS, REFUSED, SUBSCRIPTION, WORKSPACE, ordinary_used, pending_problem, trusted_limit, update_window,
     window_outdated,
 )
 
-__all__ = ["begin_launch", "finish_retry", "launch_refusal", "ordinary_used", "recovery_record", "with_progress"]
+__all__ = ["begin_launch", "checkpoint_problem", "finish_retry", "launch_refusal", "ordinary_used", "preflight",
+           "recovery_record", "with_progress"]
 
 
 def _digest(value: Any) -> str:
@@ -127,16 +139,32 @@ def launch_changes(coord: Any, task: Any, baseline: Mapping[str, Any]) -> tuple[
     return {WORKSPACE: [w for w in workspace if w], PROGRESS: [p for p in progress if p]}, [_paths(o) for o in ours]
 
 
-def begin_launch(coord: Any, task: Any, head: str, *, instance: str, worker_id: str,
-                 per_attempt: int) -> tuple[int, str] | None:
+def begin_launch(coord: Any, task: Any, head: str, *, instance: str, worker_id: str,  # pylint: disable=too-many-arguments
+                 per_attempt: int, identity: str = "", now: float | None = None) -> tuple[int, str] | None:
     """The write-ahead, BEFORE the agent can start: a due repair agent counted in its attempt (W4.8.1), the next launch
     identity (never reused), charged to the ordinary budget, and `in_flight` with its baseline. None: the repair attempt
-    ended or used up its launches meanwhile (nothing may start). Returns (launch, process tag)."""
+    ended or used up its launches meanwhile, or (Issue #104) the shared subscription availability defers the launch —
+    decided first, in the same transaction, from the preflight's fresh *identity*: nothing is counted, charged or
+    reserved then. Returns (launch, process tag)."""
     store = coord.store
     repair = store.load_feature(task.feature_id).state is FeatureState.REVIEW  # W4.8.1: only a repair agent runs then
     baseline = launch_baseline(coord, task, head, repair)
     with store.transaction():
+        upcoming = load_scheduling(store, task).launches + 1
+        moment = time.time() if now is None else now
+        try:
+            shared = admit_launch(coord, task, upcoming, f"{instance}.{upcoming}", identity, moment)
+        except StateDirError as exc:  # unreadable shared state: fail closed, nothing is spent
+            store.append_event("worker-subscription-deferred", task=task.id, reason=scrub(exc, 300))
+            return None
+        if shared is not None and shared.verdict == DEFER:
+            store.append_event("worker-subscription-deferred", task=task.id, reason=shared.reason,
+                               until=iso(shared.until))
+            return None
         if not count_launch(store, task, per_attempt):
+            if shared is not None and shared.verdict == PROBE:  # its reservation ends with the launch that never was
+                release_holder(store, service_holder(task.id, upcoming), now=moment,
+                               reason="its repair attempt ended before the launch")
             return None
         rec = load_scheduling(store, task)
         rec.launches += 1
@@ -152,7 +180,7 @@ def with_progress(coord: Any, task_id: str, outcome: Any, launch: int | None) ->
     (CRITICAL: operator attention, no automatic recovery, the ordinary charge kept) when uncommitted files outside the
     task's authorized paths changed unexplained — structured or legacy evidence alike; else, for a trusted limit,
     *outcome* with `evidence[WORKSPACE]` and `evidence[PROGRESS]`. Unchanged otherwise (then it is never exempted)."""
-    if launch is None or outcome.category != SUBSCRIPTION:
+    if launch is None or outcome.category not in (SUBSCRIPTION, DEFERRED):
         return outcome
     flight = (coord.store.load_record("scheduling", task_id) or {}).get("in_flight") or {}
     baseline = flight.get("baseline") if flight.get("launch") == launch else None
@@ -163,9 +191,9 @@ def with_progress(coord: Any, task_id: str, outcome: Any, launch: int | None) ->
     if unexplained:
         return Outcome(CRITICAL, f"unexplained changes outside {task.role}'s paths: uncommitted files of "
                                  f"{', '.join(unexplained)} changed during the launch (they were uncommitted before "
-                                 "it); the subscription limit it reported is not recovered automatically",
+                                 f"it); its {outcome.category} outcome is not recovered automatically",
                        evidence=changes)
-    if trusted_limit(outcome) is None:
+    if outcome.category == SUBSCRIPTION and trusted_limit(outcome) is None:
         return outcome
     return dataclasses.replace(outcome, evidence={**outcome.evidence, **changes})
 
@@ -216,3 +244,37 @@ def finish_retry(store: Any, task: Any, rec: Any) -> bool:
         store.append_event("worker-settlement-completed", task=task.id, category=category,
                            next_attempt_at=iso(fresh.next_attempt_at))
     return True
+
+
+def checkpoint_problem(coord: Any, task: Any) -> Outcome | None:
+    """W3 consistency of a multi-step task's checkpoints (an unreadable record is CRITICAL for this task only)."""
+    try:
+        conflicts = inspect(coord, task.id).conflicts
+    except GitConfigExecutionError:  # the checkout's problem (workspace_problems: NEEDS_ATTENTION), not the task's
+        return None
+    except CoordinatorError as exc:
+        return Outcome(CRITICAL, f"checkpoint state unreadable: {exc}")
+    return Outcome(CRITICAL, "recovery conflict: " + "; ".join(conflicts)) if conflicts else None
+
+
+def preflight(coord: Any, config: Any, task: Any) -> tuple[Outcome | None, str]:
+    """Before an agent may start: its CLI and subscription login (never an API key), and the task's checkpoint
+    consistency — no model request. Returns (the refusal or None, the verified identity of that login — Issue #104:
+    '' unless the native backend's check established it)."""
+    runner, identity = coord.runners.get(task.role), ""
+    if hasattr(runner, "probe"):  # the real Claude Code / Codex runners (mocks and remote runners: no CLI)
+        from .launchers import probe_runner  # pylint: disable=import-outside-toplevel
+        from .native_backend import check_subscription, native_environment  # pylint: disable=import-outside-toplevel
+        profile = config.provider_for(task.role)
+        probe = probe_runner(profile)
+        if not probe.ok:
+            if not probe.resolved:
+                return Outcome(TRANSIENT, probe.error or f"{profile.executable} is not installed"), ""
+            return Outcome(CRITICAL, probe.error or f"{probe.resolved} lacks required flags "
+                                                    f"{list(probe.missing_flags)}"), ""
+        if config.runtime.execution_backend == "native-cli":
+            auth = check_subscription(profile.kind, probe.resolved, native_environment())
+            if not auth.ok:
+                return Outcome(CRITICAL, f"subscription authentication: {auth.method} — {auth.detail}"), ""
+            identity = auth.identity
+    return (checkpoint_problem(coord, task) if task.steps else None), identity

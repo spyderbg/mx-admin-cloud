@@ -92,6 +92,7 @@ class Launcher:
         self.modes = list(modes) or ["pass"]
         self.calls: list[dict[str, Any]] = []
         self.handles: list[subprocess.Popen] = []
+        self.extra: dict[str, str] = {}  # Issue #104: more environment for the fake process (FAKE_SHARED, …)
 
     @property
     def tags(self) -> list[str]:
@@ -101,7 +102,8 @@ class Launcher:
         assert list(tail[:3]) == ["github", "review", "exec"] and len(tail) == 4, tail
         mode = self.modes.pop(0) if len(self.modes) > 1 else self.modes[0]
         self.calls.append({"tail": list(tail), "log": log_name, "env": dict(env), "mode": mode})
-        full = {**env, "PYTHONPATH": str(REPO_ROOT), "FAKE_REVIEW_MODE": mode, "FAKE_STATE_DIR": str(self.state)}
+        full = {**env, "PYTHONPATH": str(REPO_ROOT), "FAKE_REVIEW_MODE": mode, "FAKE_STATE_DIR": str(self.state),
+                **self.extra}
         (self.state / "logs").mkdir(exist_ok=True)
         with open(self.state / "logs" / log_name, "ab") as log:
             handle = subprocess.Popen([sys.executable, str(FAKE_PROCESS), tail[3]], env=full, stdout=log,  # pylint: disable=consider-using-with

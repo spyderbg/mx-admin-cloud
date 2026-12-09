@@ -16,9 +16,16 @@ starts this process with a random tag in `FC_REVIEW_RUN`. The process:
     control file, read at most once a second — the W4.5 planner's rule): a cancelled run is recorded as such;
   * writes `result.json` (status, answer, error, the run's facts) atomically and exits.
 
-It reads nothing from GitHub, takes no coordinator lock and writes no record: only the service judges the answer,
-records it and publishes it (review.py). A missing or mismatched `result.json` is an interrupted attempt, which
-stays counted (R1). Its environment is the native allowlist plus the tag: no GitHub token or API key reaches it.
+It reads nothing from GitHub and writes no review record: only the service judges the answer, records it and
+publishes it (review.py). A missing or mismatched `result.json` is an interrupted attempt, which stays counted (R1).
+Its environment is the native allowlist plus the tag: no GitHub token or API key reaches it.
+
+Issue #104: with shared availability active (the Worker's Draft PR review only; never W4.7 M4's), this trusted process
+admits its own attempt at the reviewer's launch boundary (component_availability.Gate, holder `review:<tag>`, its
+probe started for this process and its tag) and — ledger first, before `result.json` and without waiting for the
+service's next step — records a trusted limit of its CLI as the shared observation (briefly under the coordinator
+lock: the only record it writes). `result.json` carries it (`details["subscription_observation"]`); the service
+judges success or failure as before.
 """
 
 from __future__ import annotations
@@ -161,7 +168,15 @@ def process_environment(tag: str, source: Mapping[str, str] | None = None) -> di
     return {**native_environment(source=source), REVIEW_TAG_ENV: tag, "PYTHONUNBUFFERED": "1"}
 
 
-def run_exec(config: Any, state_dir: Path, run_dir: Path, *, reviewer: Reviewer | None = None,  # pylint: disable=too-many-arguments
+def _gate(config: Any, state_dir: Path, request: Mapping[str, Any], tag: str) -> Any:
+    """Issue #104: the Gate of this Worker attempt (None: shared availability does not cover the review)."""
+    from .component_availability import gate_for  # pylint: disable=import-outside-toplevel
+    from .store import StateStore  # pylint: disable=import-outside-toplevel
+    return gate_for(StateStore(Path(state_dir)), config, "review", str(request["key"]),
+                    f"review {request['key']} attempt {request['attempt']}", tag=(REVIEW_TAG_ENV, tag))
+
+
+def run_exec(config: Any, state_dir: Path, run_dir: Path, *, reviewer: Reviewer | None = None,  # pylint: disable=too-many-arguments,too-many-locals
              environ: Mapping[str, str] | None = None, cancelled: Callable[[], bool] | None = None,
              echo: Callable[[str], None] = print, refusal: str | None = None) -> int:
     """The reviewer process (see the module docstring). Refusals raise CoordinatorError and write nothing.
@@ -189,6 +204,7 @@ def run_exec(config: Any, state_dir: Path, run_dir: Path, *, reviewer: Reviewer 
         from .intake_poll import planning_hooks  # pylint: disable=import-outside-toplevel
         from .store import StateStore  # pylint: disable=import-outside-toplevel
         cancelled = planning_hooks(StateStore(Path(state_dir)), lambda: None)["cancelled"]
+    given = refusal  # Issue #104: only the Worker's Draft PR review (no caller's rule) is admitted by a Gate
     if refusal is None:
         refusal = "" if config.github.review.enabled else "github.review.enabled is false: the reviewer did not run"
     if refusal:
@@ -198,10 +214,14 @@ def run_exec(config: Any, state_dir: Path, run_dir: Path, *, reviewer: Reviewer 
             from .reviewer import ClaudeCodeReviewer  # pylint: disable=import-outside-toplevel
             from .supervisor import supervise  # pylint: disable=import-outside-toplevel
             reviewer = ClaudeCodeReviewer(config, run=tagged_run(supervise, tag))
+        gate = _gate(config, state_dir, request, tag) if given is None else None
         result = reviewer.review(ReviewRequest(key=request["key"], prompt=request["prompt"],
                                                schema=request["answer_schema"], run_dir=run_dir,
                                                timeout_seconds=float(request["timeout_seconds"]),
-                                               cancelled=cancelled))
+                                               cancelled=cancelled, gate=gate))
+        shared = gate.record(result.details) if gate is not None else None  # Issue #104: ledger first, at once
+        if shared:
+            result.details["subscription_observation"] = shared
         if result.status not in ("ok", "refused") and (stop_requested() or cancelled()):
             result = ReviewResult("cancelled", error=f"the reviewer run was cancelled (it ended {result.status})",
                                   details=result.details)

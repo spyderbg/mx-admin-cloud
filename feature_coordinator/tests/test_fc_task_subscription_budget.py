@@ -906,7 +906,8 @@ def test_the_configuration_is_strict_and_keeps_explicit_overrides() -> None:
     data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
     assert config_from_mapping(data) == default_config()  # the documented example equals the built-in
     assert data["worker"]["retry"]["subscription"] == {"enabled": True, "recheck_interval_seconds": 900,
-                                                        "max_rechecks": 36, "max_wait_seconds": 604800}
+                                                        "max_rechecks": 36, "max_wait_seconds": 604800,
+                                                        "shared": False}  # Issue #104: documented, off
     del data["worker"]["retry"]["subscription"]["max_wait_seconds"]  # an existing configuration without the key
     data["worker"]["retry"]["subscription"]["max_rechecks"] = 16      # and its explicit pre-#102 budget
     loaded = config_from_mapping(data).worker

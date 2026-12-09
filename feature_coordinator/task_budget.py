@@ -53,6 +53,13 @@ before that retry can start (`update_window`).
 
 Crash consistency: the settlement (charges, exemption, window, wait, attention, history) is ONE scheduling record
 write, made before the task's FAILED → READY transition; task_launch.finish_retry completes a crash between the two.
+
+Issue #104: a launch the shared subscription availability deferred AFTER its write-ahead (task_availability: inside the
+S1 launch gate, before its agent started) is the non-failure outcome DEFERRED — no failure counted, no notice, its
+recovery window untouched. Its ordinary charge is exempted (`deferral_exemption_problem`) only with a deferral bound to
+THIS launch in flight and nothing changed: its workspace verified unchanged and no progress (a step of a multi-step task
+completed before the deferral keeps the charge). A repair agent's launch is exempted from the ordinary budget too; the
+launch its repair attempt already counted is never refunded (github.repair keeps its cap).
 """
 
 from __future__ import annotations
@@ -68,6 +75,8 @@ SUBSCRIPTION = "subscription"           # autonomy's outcome categories (autonom
 PROGRESS = "launch_progress"            # Outcome.evidence: why the launch made progress ([]: none)
 WORKSPACE = "launch_workspace"          # Outcome.evidence: why its workspace is unverified ([]: verified)
 REFUSED = "recovery_refused"            # Outcome.evidence of a pending retry refused before its launch
+DEFERRED = "deferred"                   # Issue #104: a launch the shared availability deferred before its agent started
+DEFERRAL = "shared_deferral"            # Outcome.evidence of DEFERRED: the deferral bound to the launch
 # only a launch settled with one of these proved the subscription available again (the agent completed its work):
 # it ends a pending retry; any other outcome (cancelled, interrupted, transient, ...) leaves it pending
 PROVES_AVAILABLE = ("success", "validation", "dependency")
@@ -219,6 +228,25 @@ def exemption_problem(rec: Any, outcome: Any, launch: int | None) -> str:
     return next((why for failed, why in checks if failed), "")
 
 
+def deferral_exemption_problem(rec: Any, outcome: Any, launch: int | None) -> str:
+    """Why a DEFERRED *launch* keeps its ordinary charge ('' : it is exempted). See the module docstring."""
+    flight = rec.in_flight or {}
+    deferral = outcome.evidence.get(DEFERRAL)
+    baseline = flight.get("baseline") if isinstance(flight.get("baseline"), dict) else None
+    progress, workspace = outcome.evidence.get(PROGRESS), outcome.evidence.get(WORKSPACE)
+    checks = ((launch is None, "no launch"),
+              (not isinstance(deferral, dict) or deferral.get("launch") != launch,
+               "no shared deferral bound to this launch"),
+              (flight.get("launch") != launch, "not the launch in flight"),
+              (launch in rec.exempt or (launch or 0) <= rec.charge_base, "already exempted or before the last reset"),
+              (baseline is None, "no baseline was recorded with its write-ahead"),
+              (not isinstance(workspace, list), "its workspace could not be verified"),
+              (bool(workspace), f"its workspace is not verified: {'; '.join(map(str, workspace or []))}"),
+              (not isinstance(progress, list), "its progress could not be determined"),
+              (bool(progress), f"it made progress: {'; '.join(map(str, progress or []))}"))
+    return next((why for failed, why in checks if failed), "")
+
+
 def settle_launch(rec: Any, outcome: Any, launch: int | None) -> str:
     """At the settlement of *launch*: exempt it, or say why not ('exempt' / 'ordinary: <why>' for a subscription
     outcome of a launch; '' otherwise); a launch that proved the subscription available ends a pending retry
@@ -226,9 +254,9 @@ def settle_launch(rec: Any, outcome: Any, launch: int | None) -> str:
     window = rec.subscription
     if window and launch is not None and outcome.category in PROVES_AVAILABLE:
         window["pending"] = False
-    if outcome.category != SUBSCRIPTION or launch is None:
+    if outcome.category not in (SUBSCRIPTION, DEFERRED) or launch is None:
         return ""
-    why = exemption_problem(rec, outcome, launch)
+    why = (deferral_exemption_problem if outcome.category == DEFERRED else exemption_problem)(rec, outcome, launch)
     if why:
         return f"ordinary: {why}"
     rec.exempt = sorted({*rec.exempt, launch})

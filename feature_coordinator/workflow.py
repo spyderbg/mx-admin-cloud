@@ -123,6 +123,7 @@ from .native_hardening import inert_launcher_anchor
 from .runners import RunRequest, RunResult, Runner
 from .store import StateStore
 from .subscription_limit import LIMIT_DETAIL, TASK_EVIDENCE_EVENT
+from .task_availability import late_admission, record_run
 from .supervisor import stop_requested
 from .workspace import identity as workspace_identity
 from .workspace import require_workspace
@@ -607,8 +608,10 @@ class FeatureCoordinator:  # pylint: disable=too-many-instance-attributes
         execution = {"id": secrets.token_hex(8), "task": request.script_key, "role": task.role,
                      "runner": runner.name, "run_dir": str(context.run_dir) if context is not None else ""}
 
-        def gate(inventory: Any = None) -> Any:
-            return launch_gate(self.store, self.root, self.config, execution=execution, inventory=inventory)
+        def gate(inventory: Any = None, run_tag: str = "") -> Any:  # Issue #104: the shared admission inside the gate
+            return launch_gate(self.store, self.root, self.config, execution=execution, inventory=inventory,
+                               admission=lambda: late_admission(self.store, self.config, task, runner, execution,
+                                                                run_tag, request.step))
         try:
             if context is not None and getattr(runner, "launch_gated", False):
                 context.launch_gate = gate
@@ -621,10 +624,12 @@ class FeatureCoordinator:  # pylint: disable=too-many-instance-attributes
             raise
         hold = finish_execution(self.store, self.root, self.config, execution_id=execution["id"], role=task.role,
                                 grants=task.grants, result=result, task_id=request.script_key)
+        shared = record_run(self.store, self.config, task, result, execution)  # Issue #104: the shared record first
         if getattr(runner, "reports_limits", False) and not result.ok:  # Issue #100: this run's own CLI verdict
             self._event(TASK_EVIDENCE_EVENT, task=task.id, role=task.role, runner=result.runner, step=request.step,
                         provider=runner.kind.value, status=result.status, run=Path(execution["run_dir"]).name,
-                        subscription_limit=result.details.get(LIMIT_DETAIL) if result.status == "failed" else None)
+                        subscription_limit=result.details.get(LIMIT_DETAIL) if result.status == "failed" else None,
+                        **shared)
         if hold is not None:
             self._event("workspace-held", task=task.id, role=task.role, runner=result.runner, status=result.status,
                         residue=list(result.details.get("residue") or [])[:50])

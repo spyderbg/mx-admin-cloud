@@ -25,6 +25,11 @@ before approved features are planned and activated by the existing intake lifecy
      Issue #96 (`subscription_recovery`, planning_subscription.py): a planner run that reports an exhausted
      Claude Code subscription gives its attempt back and the SAME request waits for the reset; no planner runs
      for any Issue before then; it resumes by itself once the request checks above hold again.
+     Issue #104 (component_availability.py, opt-in): a cooling or probing shared subscription defers every planner
+     run before anything is counted or written; the planner admits its run at its own launch boundary (a late
+     deferral gives the attempt back and leaves the request's own wait exactly as it was); a planner limit is
+     recorded for every component first; a waiting request the shared cooldown holds past its own maximum wait
+     ends in operator attention without a planner run. Shared availability never authorizes or approves anything.
 
 Approval evidence (the receipt) is never trusted as such. The coordinator accepts an approval only if
 ALL of these hold, re-read from GitHub and its own state at validation time:
@@ -69,6 +74,7 @@ from typing import Any, Callable, Iterable
 
 from .errors import CoordinatorError, GitHubNotFoundError, GitHubUncertainWriteError
 from .github_api import sanitize
+from .component_availability import covered, gate_for, passed, precheck, reconcile
 from .intake import IntakeRecord, feature_id_for, load_intake, not_eligible, spec_problem
 from .issues import RemoteComment, RemoteIssue, normalize_body, op_marker, parse_op
 from .model import utc_now
@@ -93,6 +99,8 @@ from .plan_digest import (
 )
 from .planner import Planner, PlannerRequest, conventions, planner_prompt
 from .planning import PlanRecord, canonical_plan, load_plan, plan_problems, proposal_schema, render_plan
+from .subscription_limit import iso
+from .subscription_deferrals import deferral, note_deferrals
 from .planning_subscription import (
     ATTENTION_KIND,
     cooldown,
@@ -133,6 +141,7 @@ class IssuePlanning:  # pylint: disable=too-many-instance-attributes
         self._comments: dict[int, list[RemoteComment]] = {}
         self._events: dict[int, list[dict[str, Any]]] = {}
         self._repository: dict[str, Any] | None = None
+        self._shared: dict[str, dict[str, Any]] = {}   # Issue #104 (B5): the requests the shared availability defers
 
     # -- GitHub reads (cached within the pass) -----------------------------------------------
 
@@ -195,9 +204,12 @@ class IssuePlanning:  # pylint: disable=too-many-instance-attributes
         issues = self.labeled()
         if apply:  # Issue #96: a pending request whose label is gone (or whose Issue closed) no longer waits
             self._withdrawn({issue.number for issue in issues if LABEL_PLAN in issue.labels})
+            reconcile(self.store, self.config, "planning", now=self.clock())  # Issue #104: a planner run cut short
         for issue in issues:
             if LABEL_PLAN in issue.labels:
                 planned = self._request(issue, report, apply, may_plan=not planned) or planned
+        if apply:  # Issue #104 (B5): fresh deferrals visible in the reports (none while not covered)
+            note_deferrals(self.store, "planning", self._shared if covered(self.config, "planning") else {})
 
     # -- small helpers ------------------------------------------------------------------------
 
@@ -322,11 +334,40 @@ class IssuePlanning:  # pylint: disable=too-many-instance-attributes
                 self._mark_wait(record.id, "")
         cool = cooldown(self.store, self.clock())
         if cool is None:
-            return False
+            return self._shared_hold(issue, record, event, report, apply)
         if not apply:
             report.waiting.append(f"#{issue.number}: no planner request before {cool['until']} "
                                   f"({local_time(cool['until_epoch'])}): the Claude Code subscription is exhausted "
                                   f"(#{cool['issue']}: {cool['message']})")
+        return True
+
+    def _shared_hold(self, issue: RemoteIssue, record: PlanRecord | None, event: dict[str, Any], report: Any,
+                     apply: bool) -> bool:
+        """Issue #104: True while the shared subscription availability defers the planner (nothing counted, nothing
+        written); a request still in its own subscription wait that this holds past that wait's maximum → attention."""
+        now = self.clock()
+        decision = precheck(self.store, self.config, "planning", self._planner, now)
+        if decision is None:
+            return False
+        wait = request_wait(record.request if record else None, event["id"])
+        if wait is not None and passed(wait, self.cfg.subscription_max_wait_seconds, now):
+            reason = (f"the Claude Code subscription is still unavailable ({decision.reason}) and the plan request's "
+                      f"own wait ended: at most {self.cfg.subscription_max_wait_seconds}s from its first limit notice "
+                      f"({wait.get('since')}; github.planning.subscription_max_wait_seconds)")
+            report.rejected.append({"issue": issue.number, "comment": event["id"], "author": event["actor"],
+                                    "reason": "plan needs an operator: the subscription stayed exhausted"})
+            if apply:
+                self._attention(issue, event, reason, kind=ATTENTION_KIND)
+            return True
+        if not apply:
+            report.waiting.append(f"#{issue.number}: no planner request now: {decision.reason} (shared subscription "
+                                  "availability; no attempt used)")
+        local = {"until": wait.get("until"), "deadline": iso(float(wait["since_epoch"]) +
+                                                             self.cfg.subscription_max_wait_seconds)} if wait else {}
+        self._shared[f"planning:#{issue.number}"] = deferral(
+            "planning", f"plan request of #{issue.number} (label event {event['id']} by {event['actor']})", decision,
+            now, issue=issue.number, feature=feature_id_for(issue.number), label_event=event["id"],
+            actor=event["actor"], local=local)
         return True
 
     def _withdrawn(self, requested: set[int]) -> None:
@@ -375,9 +416,9 @@ class IssuePlanning:  # pylint: disable=too-many-instance-attributes
         self._notice(issue, op, text)
         self._labels(issue, remove=[LABEL_PLAN])
 
-    def _attention(self, issue: RemoteIssue, event: dict[str, Any], reason: str) -> None:
+    def _attention(self, issue: RemoteIssue, event: dict[str, Any], reason: str, kind: str = "") -> None:
         """The request needs an operator: recorded, one notice, the request label removed."""
-        record = self._update(issue, lambda r: _mark_attention(r, event, reason),
+        record = self._update(issue, lambda r: _mark_attention(r, event, reason, kind=kind),
                               event=("plan-attention", {"issue": issue.number, "label_event": event["id"],
                                                         "reason": sanitize(reason, 900)}))
         self.poller._fault(f"crash-after-plan-attention-recorded:{issue.number}")  # pylint: disable=protected-access
@@ -395,7 +436,7 @@ class IssuePlanning:  # pylint: disable=too-many-instance-attributes
         self.poller._fault(f"crash-after-plan-attention-notice:{issue.number}")  # pylint: disable=protected-access
         self._labels(issue, remove=[LABEL_PLAN, LABEL_READY, LABEL_APPROVE])
 
-    def _plan(self, issue: RemoteIssue, event: dict[str, Any], report: Any) -> None:  # pylint: disable=too-many-locals
+    def _plan(self, issue: RemoteIssue, event: dict[str, Any], report: Any) -> None:  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
         """Run the planner (bounded attempts, write-ahead), validate, record the next version, publish."""
         feature_id = feature_id_for(issue.number)
 
@@ -415,7 +456,7 @@ class IssuePlanning:  # pylint: disable=too-many-instance-attributes
             self._attention(issue, event, f"the planner did not produce a valid plan in {record.attempts} attempts: "
                                           + "; ".join(record.feedback or ["interrupted"]))
             return
-        planner = self.planner or getattr(self.coord, "planner", None) or self._default_planner()
+        planner = self._planner()
         repository = self.repository()
         spec = spec_sha256(issue.title, issue.body)
         version = (record.latest["version"] if record.latest else 0) + 1
@@ -425,17 +466,30 @@ class IssuePlanning:  # pylint: disable=too-many-instance-attributes
             record = self._update(issue, lambda r: setattr(r, "attempts", r.attempts + 1))  # counted BEFORE the run
             prompt = planner_prompt(config=self.config, number=issue.number, title=issue.title.strip(),
                                     body=normalize_body(issue.body), convention_texts=texts, feedback=problems)
-            result = planner.plan(PlannerRequest(feature_id=feature_id, issue_number=issue.number, prompt=prompt,
-                                                 schema=proposal_schema(self.config),
-                                                 run_dir=self.store.root / "runs" / "planning",
-                                                 timeout_seconds=self.cfg.timeout_seconds, heartbeat=self.heartbeat,
-                                                 cancelled=self.cancelled))
-            if result.status in ("unavailable", "cancelled"):  # not the plan's fault: the attempt is given back
-                self._update(issue, lambda r: setattr(r, "attempts", max(r.attempts - 1, 0)),
+            gate = gate_for(self.store, self.config, "planning", feature_id, f"plan request of #{issue.number}",
+                            clock=self.clock)  # Issue #104: None unless shared availability covers the planner
+            try:
+                result = planner.plan(PlannerRequest(feature_id=feature_id, issue_number=issue.number, prompt=prompt,
+                                                     schema=proposal_schema(self.config),
+                                                     run_dir=self.store.root / "runs" / "planning",
+                                                     timeout_seconds=self.cfg.timeout_seconds,
+                                                     heartbeat=self.heartbeat, cancelled=self.cancelled, gate=gate))
+            except BaseException:
+                if gate is not None:
+                    gate.settle("inconclusive", "the planning pass ended before the planner's result was judged",
+                                mark=False)
+                raise
+            if gate is not None:  # Issue #104: ledger first — a trusted limit holds every component back at once
+                gate.record(result.details)
+                if result.status != "ok":
+                    gate.settle("inconclusive", f"the planner run ended {result.status}")
+            if result.status in ("unavailable", "cancelled", "deferred"):  # not the plan's fault: given back
+                self._update(issue, lambda r, u=resumed and result.status == "deferred": _given_back(r, u),
                              event=("plan-deferred", {"issue": issue.number, "status": result.status,
                                                       "error": sanitize(result.error, 300)}))
                 report.deferred.append(f"#{issue.number}: planning {result.status}: {sanitize(result.error, 300)}")
                 return
+            resumed = False  # a planner run reached its CLI: the request's own wait is over
             limit = limit_of(result)  # Issue #96: Claude Code reported an exhausted subscription (its own fields)
             if limit is not None and recovery_enabled(self.config):
                 self._subscription(issue, event, limit, spec, report)
@@ -452,6 +506,9 @@ class IssuePlanning:  # pylint: disable=too-many-instance-attributes
                     if size > MAX_COMMENT:
                         problems, plan = [f"the rendered plan has {size} characters; at most {MAX_COMMENT} fit in "
                                           "one comment: shorten the instructions"], None
+                if gate is not None:  # Issue #104: only validated output proves the subscription available
+                    gate.settle("success" if attention or plan is not None else "inconclusive",
+                                "the planner's proposal was refused")
                 if attention or plan is not None:
                     break
             record = self._update(issue, lambda r, p=problems: setattr(r, "feedback",
@@ -505,6 +562,9 @@ class IssuePlanning:  # pylint: disable=too-many-instance-attributes
             return
         report.waiting.append(f"#{issue.number}: the plan request (label event {event['id']}) {wait_text(wait)}; no "
                               "attempt was used — the same request resumes then")
+
+    def _planner(self) -> Planner:
+        return self.planner or getattr(self.coord, "planner", None) or self._default_planner()
 
     def _default_planner(self) -> Planner:
         from .planner import ClaudeCodePlanner  # pylint: disable=import-outside-toplevel
@@ -806,6 +866,16 @@ def _mark_attention(r: PlanRecord, event: dict[str, Any], reason: str, *, kind: 
     if event["id"] not in r.handled_requests:
         r.handled_requests.append(event["id"])
     r.attempts, r.feedback = 0, []
+
+
+def _given_back(r: PlanRecord, unresume: bool) -> None:
+    """The attempt of a planner run that did not run is given back. Issue #104: a run the shared availability deferred
+    at its launch boundary also leaves the request's own subscription wait as it was (still waiting: its maximum
+    wait still applies)."""
+    r.attempts = max(r.attempts - 1, 0)
+    wait = (r.request or {}).get("subscription_wait")
+    if unresume and isinstance(wait, dict) and wait.get("resumed_at"):
+        wait["resumed_at"] = None
 
 
 def ensure_worker_labels(client: Any, *, apply: bool) -> list[str]:

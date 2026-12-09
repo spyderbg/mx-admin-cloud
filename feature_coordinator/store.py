@@ -11,6 +11,7 @@ Layout under the state directory:
     intake/<feature-id>.json     (W4.3.1: the approved specification of a GitHub Issue; intake.py)
     revalidation/<feature-id>.json (the revalidations of a Draft PR's changed head; revalidate.py)
     integration/<job-id>.json    (W4.7: an integration job of an existing branch/PR; integration.py)
+    subscription/availability.json (Issue #104: shared subscription availability; subscription_ledger.py)
     worker-startup.json          (W4: consecutive identical startup failures — restart-loop guard)
     events.jsonl (append-only audit trail)   locks/*.lock (flock files)   tmp/
 
@@ -148,9 +149,10 @@ class StateStore:
     def save_record(self, kind: str, record: Any) -> None:
         """Persist a revision-checked record of *kind* ('github', 'outbox', 'project', 'checkpoints',
         'scheduling', 'service', 'intake', — W4.5 — 'plan', — W4.6.1 — 'review' or 'revalidation', — W4.7 —
-        'integration' or — M6 — 'integration-schedule', — W4.8.1 — 'repair'; inside a transaction)."""
+        'integration' or — M6 — 'integration-schedule', — W4.8.1 — 'repair', — Issue #104 — 'subscription'; inside a
+        transaction)."""
         if kind not in ("github", "outbox", "project", "checkpoints", "scheduling", "service", "intake", "plan",
-                        "review", "revalidation", "integration", "integration-schedule", "repair"):
+                        "review", "revalidation", "integration", "integration-schedule", "repair", "subscription"):
             raise StateDirError(f"unknown record kind {kind!r}")
         self._write(kind, record)
 

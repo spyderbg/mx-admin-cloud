@@ -3,7 +3,8 @@
     worker start [--max-cycles N] [--exit-when-idle]   run the service in the foreground (systemd runs this)
     worker status                                       one screen: state, current agent, waits, attention
     worker health [--json]                              structured health; exit 1 unless healthy
-    worker waiting / worker attention                   what waits (retry, subscription) / what needs an operator
+    worker waiting / worker attention                   what waits (retry, subscription; Issue #104: the shared
+                                                        subscription availability) / what needs an operator
     worker pause [--reason R] / worker resume           stop / restart scheduling new work (an active agent finishes)
     worker stop [--after-current]                       graceful stop (cancel the active agent; checkpoints stay)
                                                         or after the active task has finished
@@ -38,6 +39,7 @@ from .locks import ProcessIdentity
 from .model import TaskState, transition_task
 from .statedir import ensure_state_dir, resolve_state_dir
 from .store import StateStore
+from .subscription_report import deferral_line, summary, view_lines
 from .task_budget import budget_line, budget_view, operator_reset
 
 UNIT_TEMPLATE = Path(__file__).resolve().parent / "systemd" / "mx-admin-worker.service.in"
@@ -114,10 +116,14 @@ def cmd_worker_status(args: argparse.Namespace, config: ProjectConfig) -> int:
                    "next_attempt_at") else ""))
         if task.get("budget"):  # Issue #102
             _print(f"    {budget_line(task['budget'])}")
+        if task.get("shared"):  # Issue #104 (B5)
+            _print(f"    {deferral_line(task['shared'])}")
     for review in report["reviews"]:
         _print(f"  {_review_line(review)}")
     _print_cooldown(store, "  ")
     _print_plans(store, report.get("plans", []), "  ")
+    for line in view_lines(report["subscription"], deferred=False):  # Issue #104 (B5): scopes, clears pending
+        _print(f"  {line}")
     if config.github.integration.worker.enabled:   # W4.7 M6: the open integration jobs as the Worker sees them
         from .integration_worker import schedule_view, status_line  # pylint: disable=import-outside-toplevel
         for row in schedule_view(store, config, time.time()):
@@ -131,7 +137,8 @@ def _review_line(review: dict[str, Any]) -> str:
     text = (f"review {review['feature']}: {review['category']}" + (f" {review['outcome']}" if review.get("outcome")
                                                                    else "")
             + (f" — PR #{review['pr']} head {str(review.get('head'))[:12]}, entry {review.get('entry')}, attempts "
-               f"{review.get('attempts')}" if review.get("pr") else ""))
+               f"{review.get('attempts')}" if review.get("pr") and review.get("entry") else "")
+            + (f" — PR #{review['pr']} (no review entry yet)" if review.get("pr") and not review.get("entry") else ""))
     if process:
         text += f"; reviewer process {process.get('pid') or '-'} {process['state']} (deadline {process['deadline']})"
     if review.get("unavailable_since"):
@@ -139,6 +146,8 @@ def _review_line(review: dict[str, Any]) -> str:
     if review.get("subscription"):  # W4.8.2
         from .review_subscription import wait_text  # pylint: disable=import-outside-toplevel
         text += f"; {wait_text(review['subscription'])}"
+    if review.get("shared"):  # Issue #104 (B5)
+        text += f"; {deferral_line(review['shared'])}"
     if review["category"] in ("error", "invalidated", "unreadable", "request-changes") and review.get("reason"):
         text += f"; {review['reason']}"
     return text
@@ -156,7 +165,8 @@ def _print_cooldown(store: StateStore, indent: str = "") -> bool:
 
 
 def _print_plans(store: StateStore | None, rows: list[dict[str, Any]], indent: str = "",
-                 categories: tuple[str, ...] = ("waiting-subscription", "subscription-attention")) -> bool:
+                 categories: tuple[str, ...] = ("waiting-subscription", "waiting-shared",
+                                                "subscription-attention")) -> bool:
     """Issue #96: the plan requests in *categories* and the planner's subscription cooldown (True when printed)."""
     from .planning_subscription import cooldown, cooldown_line, status_lines  # pylint: disable=import-outside-toplevel
     shown = [row for row in rows if row["category"] in categories]
@@ -180,7 +190,8 @@ def cmd_worker_health(args: argparse.Namespace, config: ProjectConfig) -> int:
     _print(json.dumps(report, indent=2, sort_keys=True, default=str) if args.json else
            f"{report['state']}: {'healthy' if report['healthy'] else 'NOT healthy'} — {report['reason']}; "
            f"pending {report['pending']}, waiting {len(report['waiting'])}, attention {len(report['attention'])}"
-           + "".join(f"; planning #{p['issue']}: {p['category']}" for p in report.get("plans", [])))
+           + "".join(f"; planning #{p['issue']}: {p['category']}" for p in report.get("plans", []))
+           + (f"; {summary(report['subscription'])}" if summary(report["subscription"]) else ""))
     return 0 if report["healthy"] else 1
 
 
@@ -189,17 +200,24 @@ def cmd_worker_waiting(args: argparse.Namespace, config: ProjectConfig) -> int:
     store = _readonly_store(args, config)
     report = health_report(store, config, time.time()) if store else {"waiting": []}
     for task in report["waiting"]:
-        _print(f"{task['task']}: {task['status']} until {task['next_attempt_at']} — "
-               f"{(task.get('waiting') or {}).get('reason', '')}; attempts {task['attempts']}")
+        if task["status"] == "waiting-shared":  # Issue #104 (B5): held back before any launch, charge or notice
+            _print(f"{task['task']}: waiting-shared — {deferral_line(task['shared'])}; attempts {task['attempts']}")
+        else:
+            _print(f"{task['task']}: {task['status']} until {task['next_attempt_at']} — "
+                   f"{(task.get('waiting') or {}).get('reason', '')}; attempts {task['attempts']}")
         if task.get("budget"):  # Issue #102
             _print(f"  {budget_line(task['budget'])}")
     reviews = [r for r in report.get("reviews", []) if r.get("feature_state") == "review" and r["category"] in (
-        "pending", "running", "held", "reviewer-unavailable", "waiting-subscription", "request-changes")]
+        "pending", "running", "held", "reviewer-unavailable", "waiting-subscription", "waiting-shared",
+        "request-changes")]
     for review in reviews:
         _print(_review_line(review))
     cooling = _print_cooldown(store) if store else False
-    planning = _print_plans(store, report.get("plans", []), categories=("waiting-subscription",))
-    if not report["waiting"] and not reviews and not cooling and not planning:
+    planning = _print_plans(store, report.get("plans", []), categories=("waiting-subscription", "waiting-shared"))
+    shared = view_lines(report["subscription"], deferred=False) if store else []
+    for line in shared:  # Issue #104 (B5): a healthy wait — never an execution failure
+        _print(line)
+    if not report["waiting"] and not reviews and not cooling and not planning and not shared:
         _print("nothing is waiting")
     return 0
 
@@ -223,9 +241,14 @@ def cmd_worker_attention(args: argparse.Namespace, config: ProjectConfig) -> int
         _print(f"  action: `python -m feature_coordinator github review show {review['feature']}`, then `github review "
                f"retry {review['feature']} --reason … --apply`, or review and merge (or close) the PR by hand")
     plans = _print_plans(store, report.get("plans", []), categories=("subscription-attention",))  # Issue #96
+    shared = (report.get("subscription") or {}).get("attention") or []
+    for item in shared:  # Issue #104 (B5): an unreadable record, a probe no process can be found for
+        _print(f"shared subscription availability: {item['reason']}")
+        _print(f"  action: {item['action']}")
     if report.get("state") == "NEEDS_ATTENTION" and not report["attention"]:
         _print(f"worker: {report.get('reason')}")
-    if not report["attention"] and not reviews and not plans and report.get("state") != "NEEDS_ATTENTION":
+    if not report["attention"] and not reviews and not plans and not shared \
+            and report.get("state") != "NEEDS_ATTENTION":
         _print("nothing needs attention")
         return 0
     return 1
@@ -356,6 +379,8 @@ def register(sub: Any) -> None:
     reset.add_argument("task")
     reset.add_argument("--apply", action="store_true")
     reset.set_defaults(func=cmd_worker_reset)
+    from .subscription_commands import register as register_subscription  # pylint: disable=import-outside-toplevel
+    register_subscription(commands)  # Issue #104: `worker subscription status | clear`
     unit = commands.add_parser("systemd-unit", help="print the systemd --user unit (nothing is installed)")
     unit.add_argument("--config", default=None,
                       help="the project configuration the service runs with (default: the global --project-config)")

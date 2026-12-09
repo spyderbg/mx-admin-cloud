@@ -392,14 +392,17 @@ def guard_before_run(store: StateStore, root: Path, config: ProjectConfig,
 
 
 @contextmanager
-def launch_gate(store: StateStore, root: Path, config: ProjectConfig, *, execution: Mapping[str, Any],
-                inventory: Inventory | None = None) -> Iterator[Callable[[int], None]]:
+def launch_gate(store: StateStore, root: Path, config: ProjectConfig, *, execution: Mapping[str, Any],  # pylint: disable=too-many-arguments
+                inventory: Inventory | None = None,
+                admission: Callable[[], Any] | None = None) -> Iterator[Callable[[int], None]]:
     """THE admission decision for one agent execution (see the module docstring). Enter it, start the agent
     process INSIDE it, and call the yielded function with the process ID. Raises WorkspaceGuardError — and nothing
     may be started — when the checkout is held, contaminated or could not be inventoried.
 
     *execution*: {id, task, role, runner, run_dir}. *inventory*: the caller's fresh verified scan — the one its
-    sandbox plan or baseline snapshot was built from."""
+    sandbox plan or baseline snapshot was built from. Issue #104: *admission* (task_availability.late_admission) is
+    called under the same lock once the checkout is admitted, before the execution is registered; it may raise —
+    then nothing is registered or started."""
     reap(store, root)
     current = _current(store, root, config, inventory)
     control = _control(store, root)
@@ -413,6 +416,8 @@ def launch_gate(store: StateStore, root: Path, config: ProjectConfig, *, executi
         if problem:
             _save(store, root, record)
             raise WorkspaceHoldError(problem)
+        if admission is not None:
+            admission()
         record["launches"] += 1
         record["executions"][key] = {**{k: execution.get(k) for k in ("task", "role", "runner", "run_dir")},
                                      "worker": ProcessIdentity.current().to_dict(), "agent": None,

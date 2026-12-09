@@ -29,6 +29,12 @@ W4.8.2: a review WAITING for an exhausted subscription (review_subscription.py) 
 needing a reviewer starts either; afterwards the step runs R1's ordinary run for the SAME entry (fresh binding, then
 one attempt). Its category is `waiting-subscription`: the Worker is WAITING, not unhealthy.
 
+Issue #104 (component_availability.py, opt-in): while the shared subscription availability defers the reviewer (the
+subscription cooling, or another component's probe in progress) no review needing a reviewer starts either — no
+GitHub request, no attempt, no process — unless an entry's own subscription wait reached its maximum (then the
+ordinary run makes it ERROR without a model request). The reviewer process admits its attempt itself and records a
+limit at once; a probe stays reserved until this step has judged the attempt's result.
+
 A review complete for the publisher's verified head is not looked at again, ERROR included (no GitHub request,
 no model request); neither is one invalidated for that head: a newly verified head, or an operator's
 `github review retry`, starts the next. Nothing here merges, approves, marks a PR ready or changes a feature or
@@ -59,9 +65,12 @@ from .model import FeatureState, utc_now
 from .review import ReviewReport, ReviewRecord, ReviewRunner, load_review, run_dir_of
 from .review_context import ReviewContext
 from .review_process import attempt_processes, process_environment, stop_attempt, write_request
+from .component_availability import covered, passed, precheck, reconcile
+from .subscription_deferrals import current, note_deferrals
 from .review_subscription import WAITING_SUBSCRIPTION, active_wait, cooldown, local_time, reconcile_cooldown
 
 WAITING, NEEDS_ATTENTION = "WAITING", "NEEDS_ATTENTION"  # the Worker's states (autonomy.py; it imports this module)
+WAITING_SHARED = "waiting-shared"  # Issue #104 (B5): a review the shared subscription availability defers
 REVIEW_SLACK_SECONDS = 120.0   # the reviewer process's start-up and bookkeeping beyond its timeout and grace
 _CHILDREN: dict[str, Any] = {}  # this service's reviewer processes (Popen), polled so that none stays a zombie
 
@@ -133,7 +142,7 @@ class WorkerReviewRunner(ReviewRunner):  # pylint: disable=too-few-public-method
             report.deferred.append(f"{feature_id}: no reviewer process can be started here (only the Worker service "
                                    "starts them)")
             return
-        self._resume(feature_id, key)  # W4.8.2: a waiting entry resumes with this attempt
+        resumed = self._resume(feature_id, key)  # W4.8.2: a waiting entry resumes with this attempt
         attempt = self._now(feature_id, key)["attempts"] + 1
         tag = f"review-{secrets.token_hex(8)}"
         run = f"attempt-{attempt}-{tag.removeprefix('review-')}"  # its own directory: a given-back attempt runs again
@@ -142,7 +151,7 @@ class WorkerReviewRunner(ReviewRunner):  # pylint: disable=too-few-public-method
             + REVIEW_SLACK_SECONDS
         running = {"attempt": attempt, "started_at": utc_now(), "run_dir": str(run_dir), "tag": tag,
                    "deadline": iso(deadline), "deadline_epoch": deadline, "pid": None, "process": None,
-                   "watchdog": None}
+                   "watchdog": None, "resumed": resumed}  # Issue #104: a late shared deferral restores the wait
         self._update(feature_id, key, lambda e: e.update(attempts=attempt, status="running", running=running),
                      event=("review-process-starting", {"attempt": attempt, "tag": tag}))  # counted BEFORE it starts
         self._fault(f"crash-after-attempt-counted:{feature_id}")
@@ -220,8 +229,12 @@ class ReviewStep:  # pylint: disable=too-few-public-methods
             return report
         try:
             reconcile_cooldown(self.store, self.runner.clock())  # W4.8.2: a flag a crash left behind, restored first
+            reconcile(self.store, self.config, "review", now=self.runner.clock())  # Issue #104: a run cut short
+            self.runner.shared_deferrals = {}
             if not self._watch_all(report) and not self.store.list_claims():
                 self._start_one(report)
+            note_deferrals(self.store, "review", self.runner.shared_deferrals  # B5: what is deferred now (reports)
+                           if covered(self.config, "review") else {})
         finally:
             lock.release()
         report.view = review_view(self.store)
@@ -353,7 +366,7 @@ class ReviewStep:  # pylint: disable=too-few-public-methods
         entry = record.entry(record.current) if record else None
         if self._settled(feature_id, entry):
             return False
-        if self._subscription_hold(entry):  # W4.8.2: no GitHub request, no attempt before the reset
+        if self._subscription_hold(feature_id, entry):  # W4.8.2: no GitHub request, no attempt before the reset
             return False
         sub = ReviewReport(True, feature_id)
         if entry is not None and entry["status"] == "pending" and entry.get("unavailable_since") \
@@ -370,7 +383,7 @@ class ReviewStep:  # pylint: disable=too-few-public-methods
             return True
         return False
 
-    def _subscription_hold(self, entry: Mapping[str, Any] | None) -> bool:
+    def _subscription_hold(self, feature_id: str, entry: Mapping[str, Any] | None) -> bool:
         """True while *entry* waits for the subscription, or — when it would need a reviewer (no entry yet, or one
         without a held answer that is not complete) — while the coordinator-wide cooldown lasts. A complete entry
         whose comment is not posted yet, or a held answer, needs no reviewer and is never held back."""
@@ -379,7 +392,14 @@ class ReviewStep:  # pylint: disable=too-few-public-methods
         if wait is not None and now < float(wait.get("until_epoch") or 0):
             return True
         needs_reviewer = entry is None or (entry["status"] in ("pending", "running") and not entry.get("held"))
-        return needs_reviewer and cooldown(self.store, now) is not None
+        if not needs_reviewer or cooldown(self.store, now) is not None:
+            return needs_reviewer
+        runner = self.runner  # Issue #104: deferred by the shared availability — until its own wait has ended
+        held = precheck(self.store, self.config, "review", lambda: runner.reviewer or runner._default_reviewer(), now)  # pylint: disable=protected-access
+        if held is None or passed(wait, self.cfg.subscription_max_wait_seconds, now):
+            return False
+        runner.note_shared(feature_id, held, wait, now)
+        return True
 
     @staticmethod
     def _absorb(sub: ReviewReport, report: ReviewStepReport) -> None:
@@ -404,8 +424,11 @@ def review_view(store: Any) -> list[dict[str, Any]]:
     """Each review record's current entry as the Worker reports it (status, health, its idle state): pending,
     running, held, reviewer-unavailable, waiting-subscription (W4.8.2), complete, request-changes, error,
     invalidated (or unreadable). Read-only:
-    local records and /proc; nothing is created, started or requested."""
+    local records and /proc; nothing is created, started or requested. Issue #104 (B5): a review the shared
+    availability defers (no attempt used) is `waiting-shared` — also one with no entry yet — and an entry still in its
+    own wait carries it as `shared` (from what the review step recorded: subscription_deferrals.py)."""
     rows: list[dict[str, Any]] = []
+    shared = {e.get("feature"): e for e in current(store, "review", time.time()).values()}  # B6: what the ledger backs
     try:
         raws = store.list_records("review")
     except (CoordinatorError, OSError):
@@ -442,7 +465,22 @@ def review_view(store: Any) -> list[dict[str, Any]]:
                                                                "provider", "model")} if wait else None,
                      "blocking": sum(f.get("severity") in ("blocker", "major") for f in entry["findings"]),
                      "reason": sanitize(entry["reason"] or (entry.get("invalidated") or {}).get("reason") or "", 300),
-                     "comment": (entry.get("comment") or {}).get("status")})
+                     "comment": (entry.get("comment") or {}).get("status"), "shared": None})
+        held = shared.pop(record.id, None)
+        if held is not None and rows[-1]["category"] in ("pending", WAITING_SUBSCRIPTION):
+            rows[-1].update(shared=held, category=WAITING_SHARED if rows[-1]["category"] == "pending" else
+                            WAITING_SUBSCRIPTION)
+    for feature_id, held in shared.items():  # deferred before its first entry was made
+        try:
+            feature_state: str | None = store.load_feature(str(feature_id)).state.value
+        except CoordinatorError:
+            continue
+        if feature_state != FeatureState.REVIEW.value:  # B6: stale — the feature left review since it was deferred
+            continue
+        rows.append({"feature": feature_id, "issue": None, "feature_state": feature_state, "entry": None,
+                     "category": WAITING_SHARED, "status": None, "outcome": None, "pr": held.get("pr"), "head": None,
+                     "attempts": 0, "process": None, "unavailable_since": None, "subscription": None, "blocking": 0,
+                     "reason": "", "comment": None, "shared": held})
     return rows
 
 
@@ -456,9 +494,21 @@ def _wait_text(row: Mapping[str, Any]) -> str:
             WAITING_SUBSCRIPTION: f"{what} waits for the Claude Code subscription until "
                                   f"{(row.get('subscription') or {}).get('until')} "
                                   f"({local_time((row.get('subscription') or {}).get('until_epoch'))}); no attempt "
-                                  "used, the same review resumes then",
+                                  "used, the same review resumes then" + _shared_text(row),
+            WAITING_SHARED: f"{what} {_shared_text(row).removeprefix('; ')}",
             "request-changes": f"{what} requests changes ({row['blocking']} blocking finding(s)); it waits for a "
                                "person"}[row["category"]]
+
+
+def _shared_text(row: Mapping[str, Any]) -> str:
+    """Issue #104 (B5): the shared availability's hold on a review ('' : none)."""
+    held = row.get("shared") or {}
+    if not held:
+        return ""
+    scope = held.get("scope") or "scope unknown"
+    until = f" until {held['until']}" if held.get("until") else ""
+    return (f"; it is deferred by the shared Claude Code subscription availability ({scope} "
+            f"{str(held.get('state') or '').lower()}{until}; no attempt used)")
 
 
 def review_state(view: Sequence[Mapping[str, Any]], attention: Sequence[str] = ()) -> tuple[str, str] | None:
@@ -474,7 +524,8 @@ def review_state(view: Sequence[Mapping[str, Any]], attention: Sequence[str] = (
     if attention or errors:
         return NEEDS_ATTENTION, "; ".join([*attention, *errors])
     waits = [_wait_text(r) for r in rows if r["category"] in ("running", "pending", "held", "reviewer-unavailable",
-                                                               WAITING_SUBSCRIPTION, "request-changes")]
+                                                               WAITING_SUBSCRIPTION, WAITING_SHARED,
+                                                               "request-changes")]
     return (WAITING, "; ".join(waits)) if waits else None
 
 

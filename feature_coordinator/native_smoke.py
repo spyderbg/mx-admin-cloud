@@ -16,18 +16,29 @@ Each task is launched at most once (no retries); CLI and Frontend run concurrent
 closed if a CLI is not logged in with the subscription, reports an API key, or substitutes a
 model. Afterwards it checks the three files on the feature branch, the role scopes of every
 commit, and renders the integration candidate (never opened as a PR).
+
+Issue #104 (B5): with shared availability active (the operator's configuration), the smoke test never bypasses the
+OPERATOR'S shared subscription cooldown — its disposable state directory has no record of its own. `smoke_admission`
+checks it read-only (the dry run shows it; --apply refuses before anything is created or requested while the account
+is cooling, another launch holds the probe, or the record is unreadable), and every Claude Code launch of the run then
+admits itself against the operator's state at its own launch boundary (task_availability.shared_store,
+FC_SHARED_STATE_DIR): the run's own verified login decides, the single probe is respected (its first session may be
+it), a deferral makes no model request, and a limit or a success is recorded where the Worker sees it. No flag
+bypasses it; with shared availability inactive nothing changes.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
 from .config import ProjectConfig
 from .demo import init_demo_repo
+from .errors import StateDirError
 from .gitsafe import run_git
 from .launchers import LAUNCHERS, probe_runner
 from .native_backend import NativeCliRunner, check_subscription
@@ -106,6 +117,44 @@ def smoke_plan(config: ProjectConfig, workdir: Path) -> dict[str, Any]:
             "model_sessions": 3, "github": "none (local tracker)", "gates": "none", "pull_request": "none"}
 
 
+def smoke_identity(config: ProjectConfig) -> str:
+    """B5: the verified subscription account of the smoke run's Claude Code CLI ('' : none, or no Claude Code role)."""
+    from .providers import ProviderKind  # pylint: disable=import-outside-toplevel
+    config = smoke_config(config)
+    for role in SMOKE_FILES:
+        profile = config.provider_for(role)
+        if isinstance(profile, CliRunnerProfile) and profile.kind is ProviderKind.CLAUDE_CODE:
+            return NativeCliRunner(profile, config).fresh_identity()
+    return ""
+
+
+def smoke_admission(config: ProjectConfig, state_dir: Path, identity: str, now: float) -> dict[str, Any]:
+    """B5: what the operator's shared availability says to this smoke run's Claude Code sessions — READ-ONLY (nothing
+    is created; each launch's own gate decides authoritatively). verdict: allow | probe | defer."""
+    from .store import StateStore  # pylint: disable=import-outside-toplevel
+    from .subscription_availability import ALLOW, AVAILABLE, DEFER, Admission  # pylint: disable=import-outside-toplevel
+    from .subscription_ledger import held, scope_for  # pylint: disable=import-outside-toplevel
+    from .subscription_limit import iso  # pylint: disable=import-outside-toplevel
+    from .subscription_scope import activation_problem, redacted  # pylint: disable=import-outside-toplevel
+    inactive = activation_problem(config)
+    if inactive:
+        return {"active": False, "verdict": ALLOW, "reason": inactive}
+    if not identity:
+        return {"active": True, "verdict": ALLOW, "scope": None,
+                "reason": "no verified subscription identity: local recovery only"}
+    scope = None
+    try:
+        store = StateStore(state_dir)
+        scope = scope_for(store, identity, create=False) if (state_dir / "tasks").is_dir() else None
+        decision = held(store, scope, now=now) if scope else Admission(ALLOW, AVAILABLE)
+    except StateDirError as exc:
+        decision = Admission(DEFER, "UNREADABLE", f"the shared subscription availability record is unreadable "
+                                                  f"(fail closed): {exc}")
+    return {"active": True, "scope": redacted(scope) if scope else None, "verdict": decision.verdict,
+            "state": decision.state, "until": iso(decision.until), "reason": decision.reason or (
+                "this run's first Claude Code session is the single probe" if decision.verdict == "probe" else "")}
+
+
 def write_smoke_config(config_yaml: Path, base_yaml: Path) -> Path:
     """The documented example configuration, bounded for the smoke test (for the launch processes)."""
     import yaml  # pylint: disable=import-outside-toplevel
@@ -116,8 +165,24 @@ def write_smoke_config(config_yaml: Path, base_yaml: Path) -> Path:
     return config_yaml
 
 
-def run_smoke(config_yaml: Path, workdir: Path, echo: Callable[[str], None]) -> dict[str, Any]:  # pylint: disable=too-many-locals
-    """Run the bounded smoke feature (REAL model requests). See the module docstring."""
+def run_smoke(config_yaml: Path, workdir: Path, echo: Callable[[str], None],  # pylint: disable=too-many-locals
+              shared_state: Path | None = None) -> dict[str, Any]:
+    """Run the bounded smoke feature (REAL model requests). See the module docstring. *shared_state*: the operator's
+    state directory, whose shared availability every Claude Code launch of the run admits against (B5)."""
+    from .task_availability import SHARED_STATE_ENV  # pylint: disable=import-outside-toplevel
+    before = os.environ.get(SHARED_STATE_ENV)
+    if shared_state is not None:
+        os.environ[SHARED_STATE_ENV] = str(shared_state)  # inherited by the launch processes, never by an agent
+    try:
+        return _run_smoke(config_yaml, workdir, echo)
+    finally:
+        if before is None:
+            os.environ.pop(SHARED_STATE_ENV, None)
+        else:
+            os.environ[SHARED_STATE_ENV] = before
+
+
+def _run_smoke(config_yaml: Path, workdir: Path, echo: Callable[[str], None]) -> dict[str, Any]:  # pylint: disable=too-many-locals
     from .config import load_config  # pylint: disable=import-outside-toplevel
     from .operations import build_coordinator  # pylint: disable=import-outside-toplevel
     from .worker import FeatureWorker, cli_spawner  # pylint: disable=import-outside-toplevel
@@ -144,7 +209,8 @@ def run_smoke(config_yaml: Path, workdir: Path, echo: Callable[[str], None]) -> 
         runs[native.parent.name] = {"task": task, "model": data["model"], "authentication": data["authentication"]}
     result: dict[str, Any] = {"repository": str(repo), "states": report.states,
                               "max_concurrency": report.max_concurrency, "files": files, "runs": runs,
-                              "launches": [dataclasses.asdict(o) for o in report.launches], "skipped": report.skipped}
+                              "launches": [dataclasses.asdict(o) for o in report.launches], "skipped": report.skipped,
+                              "deferred": report.deferred}  # B5: held back by the shared availability, unrequested
     if report.all_verified:
         candidate = coord.integrate(feature.id, gates=())
         result["integration"] = {"state": candidate.state.value, "pr_opened": False,

@@ -22,27 +22,53 @@ docs_agents/coordination/github-intake.md §13.
 from __future__ import annotations
 
 import argparse
+import time
 from pathlib import Path
 from typing import Any
 
 from .config import ProjectConfig
+from .errors import CoordinatorError
 from .github_commands import _emit, _state  # pylint: disable=protected-access
+from .model import FeatureState
 from .publish_commands import _coordinator  # pylint: disable=protected-access
 from .review import ReviewRunner, load_review, review_rows
 from .review_subscription import active_wait, wait_text
 from .store import StateStore
+from .component_availability import covered
+from .subscription_deferrals import current
+from .subscription_report import deferral_line
 
 _NOTE_OFF = "note: github.review.enabled is false — reviews are not run (`run --apply` is refused)"
 
 
+def _in_review(store: StateStore, feature_id: Any) -> bool:
+    """B6: a recorded review deferral still applies only while its feature is in review."""
+    try:
+        return store.load_feature(str(feature_id)).state is FeatureState.REVIEW
+    except CoordinatorError:
+        return False
+
+
 def cmd_status(args: argparse.Namespace, config: ProjectConfig) -> int:
-    """Every review record (read-only)."""
-    rows = sorted(review_rows(StateStore(_state(args, config))), key=lambda r: r["issue"])
+    """Every review record, and every review the shared availability defers (read-only; no GitHub request)."""
+    store = StateStore(_state(args, config))
+    rows = sorted(review_rows(store), key=lambda r: r["issue"])
+    held = {e.get("feature"): e for e in (current(store, "review", time.time()) if covered(config, "review")
+                                          else {}).values() if _in_review(store, e.get("feature"))}  # B6: not stale
+    for row in rows:
+        row["shared"] = held.pop(row["feature"], None)
     lines = [f"#{r['issue']:<5} {r['feature']:24s} {r['current'] or '-':28s} {r['status'] or '-':11s} "
              f"{r['outcome'] or '-':16s} independence {r['independence'] or '-'}"
              + (f"\n       {r['reason']}" if r["reason"] else "")
              + (f"\n       invalidated: {r['invalidated']}" if r["invalidated"] else "")
-             + (f"\n       comment {r['comment']}" if r["comment"] else "") for r in rows] or ["no reviews"]
+             + (f"\n       comment {r['comment']}" if r["comment"] else "")
+             + (f"\n       shared: {deferral_line(r['shared'])}" if r["shared"] else "") for r in rows]
+    for feature_id, entry in held.items():  # Issue #104 (B5): deferred before its first review entry was made
+        rows.append({"feature": feature_id, "issue": None, "current": None, "status": "waiting-shared",
+                     "outcome": None, "pr": entry.get("pr"), "shared": entry})
+        lines.append(f"{'-':6s} {feature_id:24s} {'(no review entry yet)':28s} waiting-shared\n       shared: "
+                     f"{deferral_line(entry)}")
+    lines = lines or ["no reviews"]
     if not config.github.review.enabled:
         lines.append(_NOTE_OFF)
     _emit(args, rows, lines)

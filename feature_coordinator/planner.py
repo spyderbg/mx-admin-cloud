@@ -29,6 +29,10 @@ No GitHub-hosted Action ever runs a model: planning happens only on the Desktop 
 Issue #96: a FAILED run whose Claude Code output reports an exhausted subscription carries
 `details["subscription_limit"]` (subscription_limit.claude_stream_limit: only the CLI's own event fields, never
 model text or the Issue), recognized after every session check above; intake_plan.py decides what it means.
+
+Issue #104: with shared availability active, the request carries a Gate (component_availability.py): right after
+THIS run's login check and before the CLI starts it admits the run for the verified account — or the run returns
+`deferred` (nothing started) — and the CLI carries the run's FC_RUN_TAG, so its processes are found after a crash.
 """
 
 from __future__ import annotations
@@ -64,11 +68,13 @@ class PlannerRequest:  # pylint: disable=too-many-instance-attributes
     timeout_seconds: float
     heartbeat: Callable[[], None] | None = None
     cancelled: Callable[[], bool] | None = None
+    gate: Any = None   # Issue #104: component_availability.Gate (None: no shared availability check)
 
 
 @dataclass
 class PlannerResult:
-    """What one planner invocation produced. status: ok | unavailable | failed | cancelled | timeout."""
+    """What one planner invocation produced. status: ok | unavailable | failed | cancelled | timeout | deferred
+    (Issue #104: the shared availability deferred it before the CLI started)."""
 
     status: str
     proposal: Any = None
@@ -254,6 +260,16 @@ class ClaudeCodePlanner:  # pylint: disable=too-few-public-methods
         self._probe, self._auth_check, self._run, self._environ = probe, auth_check, run, environ
         self._clock = clock
 
+    def fresh_identity(self) -> str:
+        """Issue #104: the verified subscription account of a login check made now ('' : none) — preliminary checks."""
+        profile = self.profile
+        if not isinstance(profile, CliRunnerProfile) or profile.kind is not ProviderKind.CLAUDE_CODE:
+            return ""
+        probe = self._probe(profile)
+        auth = self._auth_check(ProviderKind.CLAUDE_CODE, probe.resolved, native_environment(source=self._environ)) \
+            if probe.ok else None
+        return str(auth.identity or "") if auth is not None and auth.ok else ""
+
     def plan(self, request: PlannerRequest) -> PlannerResult:  # pylint: disable=too-many-return-statements
         """One bounded, subscription-only planning request (see the module docstring)."""
         profile = self.profile
@@ -276,6 +292,12 @@ class ClaudeCodePlanner:  # pylint: disable=too-few-public-methods
         argv = planner_argv(probe.resolved, model=model, budget_usd=self.config.runtime.claude_max_budget_usd,
                             schema=request.schema)
         env = {**env, "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+        if request.gate is not None:  # Issue #104: THIS run's verified account, right before the CLI starts
+            deferral = request.gate.admit(auth, run_dir, model)
+            if deferral:
+                return PlannerResult("deferred", error=deferral, details={"auth": auth.method, "run_dir": str(run_dir),
+                                                                          "shared_deferral": deferral})
+            env = {**env, **request.gate.env}
         sup = self._run(argv, cwd=work, env=env, stdout_path=run_dir / "stdout.jsonl",
                         stderr_path=run_dir / "stderr.log", stdin_path=prompt,
                         timeout_seconds=request.timeout_seconds, heartbeat=request.heartbeat,
