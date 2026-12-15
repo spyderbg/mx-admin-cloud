@@ -4,7 +4,8 @@ The wrapper must give the same result whoever calls it and from wherever: it der
 own location, runs every scope in a fixed working directory with an absolute --rcfile, and starts Pylint with none
 of the caller's environment. The static tests check that in the script text. The other tests run the unmodified
 wrapper with a fake interpreter that records how it was started and exits with a chosen status, so no real Pylint
-runs here; the real lint result is validated outside the test suite.
+runs here; the real lint result is validated outside the test suite. Tests that depend on the checkout's contents
+(its .venv, file names in its test directory) use a disposable minimal checkout with a copy of the wrapper.
 """
 
 # pylint: disable=missing-function-docstring,redefined-outer-name
@@ -28,7 +29,14 @@ TESTS_DIR = REPO / "feature_coordinator" / "tests"
 BACKEND = REPO / "backend"
 
 ALLOWED_ENV = {"PATH", "HOME", "LANG", "PYTHONHASHSEED", "PYTHONDONTWRITEBYTECODE", "PYTHONPATH"}
-SCOPE_DIRS = {"coordinator": REPO, "coordinator-tests": TESTS_DIR, "backend": BACKEND}
+
+
+def scope_dirs(repo: Path) -> dict[str, Path]:
+    return {"coordinator": repo, "coordinator-tests": repo / "feature_coordinator" / "tests",
+            "backend": repo / "backend"}
+
+
+SCOPE_DIRS = scope_dirs(REPO)
 
 # The fake interpreter: `<it> -m pylint --version` prints a version, any other `-m pylint` call is a lint run of the
 # scope its working directory belongs to. Every call is appended to a JSON-lines log.
@@ -55,12 +63,14 @@ sys.exit(STATUS.get(DIRS.get(os.getcwd()), 0))
 
 
 class FakePython:
-    """A fake interpreter in a temporary directory, and the calls it received."""
+    """A fake interpreter (DIRECTORY/NAME), and the calls it received. REPO is the checkout whose scopes it knows."""
 
-    def __init__(self, directory: Path, status: dict[str, int] | None = None, version_status: int = 0) -> None:
-        self.path = directory / "fakepython"
-        self.log = directory / "calls.jsonl"
-        dirs = {str(path): name for name, path in SCOPE_DIRS.items()}
+    def __init__(self, directory: Path, status: dict[str, int] | None = None, version_status: int = 0,
+                 repo: Path = REPO, name: str = "fakepython") -> None:
+        directory.mkdir(parents=True, exist_ok=True)
+        self.path = directory / name
+        self.log = directory / f"{name}.calls.jsonl"
+        dirs = {str(path): scope for scope, path in scope_dirs(repo).items()}
         self.path.write_text(FAKE_PYTHON.format(python=sys.executable, log=str(self.log), status=status or {},
                                                 version_status=version_status, dirs=dirs), encoding="utf-8")
         self.path.chmod(0o755)
@@ -75,9 +85,24 @@ class FakePython:
 
 
 def run_wrapper(*args: str, cwd: Path, env: dict[str, str] | None = None,
-                script: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(["bash", script or str(WRAPPER), *args], cwd=cwd, env=env, capture_output=True, text=True,
+                script: str | Path | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["bash", str(script or WRAPPER), *args], cwd=cwd, env=env, capture_output=True, text=True,
                           timeout=120, check=False)
+
+
+def minimal_repo(root: Path, test_files: tuple[str, ...] = ("test_a.py",)) -> Path:
+    """A disposable checkout with just what the wrapper checks for, and a copy of the wrapper under test."""
+    (root / "feature_coordinator" / "tests").mkdir(parents=True)
+    (root / "backend").mkdir()
+    (root / "scripts").mkdir()
+    (root / ".pylintrc").write_text("", encoding="utf-8")
+    (root / "backend" / "pyproject.toml").write_text("", encoding="utf-8")
+    for name in test_files:
+        (root / "feature_coordinator" / "tests" / name).write_text("", encoding="utf-8")
+    script = root / "scripts" / "lint_python.sh"
+    script.write_bytes(WRAPPER.read_bytes())
+    script.chmod(0o755)
+    return root
 
 
 @pytest.fixture
@@ -280,14 +305,143 @@ def test_the_interpreter_may_be_given_as_a_relative_path_or_a_command_name(tmp_p
     assert len(fake.lint_calls()) == 2
 
 
-def test_without_python_the_wrapper_uses_python3_from_path(tmp_path, base_env):
-    if os.access(REPO / ".venv" / "bin" / "python", os.X_OK):
-        pytest.skip("this checkout has a .venv, which the wrapper prefers to python3")
-    fake = FakePython(tmp_path)
-    (tmp_path / "python3").symlink_to(fake.path)
-    result = run_wrapper("backend", cwd=tmp_path, env={**base_env, "PATH": f"{tmp_path}:{base_env['PATH']}"})
+# -- interpreter selection, in a disposable checkout (independent of this checkout's own .venv) -------------------
+
+
+def test_without_python_the_repository_venv_is_used(tmp_path, base_env):
+    repo = minimal_repo(tmp_path / "repo")
+    venv = FakePython(repo / ".venv" / "bin", repo=repo, name="python")
+    on_path = FakePython(tmp_path / "bin", repo=repo, name="python3")
+    result = run_wrapper("backend", cwd=tmp_path, env={**base_env, "PATH": f"{tmp_path / 'bin'}:{base_env['PATH']}"},
+                         script=repo / "scripts" / "lint_python.sh")
     assert result.returncode == 0, result.stderr
-    assert [c["cwd"] for c in fake.lint_calls()] == [str(BACKEND)]
+    assert [c["cwd"] for c in venv.lint_calls()] == [str(repo / "backend")]
+    assert on_path.calls() == []
+
+
+def test_without_python_or_a_repository_venv_python3_from_path_is_used(tmp_path, base_env):
+    repo = minimal_repo(tmp_path / "repo")
+    assert not (repo / ".venv").exists()
+    on_path = FakePython(tmp_path / "bin", repo=repo, name="python3")
+    result = run_wrapper("backend", cwd=tmp_path, env={**base_env, "PATH": f"{tmp_path / 'bin'}:{base_env['PATH']}"},
+                         script=repo / "scripts" / "lint_python.sh")
+    assert result.returncode == 0, result.stderr
+    assert [c["cwd"] for c in on_path.lint_calls()] == [str(repo / "backend")]
+
+
+@pytest.mark.parametrize("form", ["--python", "--python="])
+def test_an_explicit_python_overrides_the_repository_venv_and_python3(tmp_path, base_env, form):
+    repo = minimal_repo(tmp_path / "repo")
+    venv = FakePython(repo / ".venv" / "bin", repo=repo, name="python")
+    on_path = FakePython(tmp_path / "bin", repo=repo, name="python3")
+    chosen = FakePython(tmp_path / "chosen", repo=repo, name="python")
+    args = [form, str(chosen.path)] if form == "--python" else [f"{form}{chosen.path}"]
+    result = run_wrapper(*args, "backend", cwd=tmp_path,
+                         env={**base_env, "PATH": f"{tmp_path / 'bin'}:{base_env['PATH']}"},
+                         script=repo / "scripts" / "lint_python.sh")
+    assert result.returncode == 0, result.stderr
+    assert [c["cwd"] for c in chosen.lint_calls()] == [str(repo / "backend")]
+    assert venv.calls() == [] and on_path.calls() == []
+
+
+# -- the temporary HOME (R1) and the caller's shell state (R2) -----------------------------------------------------
+
+
+@pytest.mark.parametrize("tmpdir", ["t", "./t", "t/../t"])
+def test_a_relative_tmpdir_gives_an_absolute_home_that_is_removed_from_any_caller_directory(tmp_path, base_env,
+                                                                                            tmpdir):
+    fake = FakePython(tmp_path)
+    for caller in (tmp_path / "caller-a", tmp_path / "caller-b" / "nested"):
+        (caller / "t").mkdir(parents=True)
+        before = len(fake.calls())
+        result = run_wrapper("--python", str(fake.path), cwd=caller, env={**base_env, "TMPDIR": tmpdir})
+        assert result.returncode == 0, result.stderr
+        calls = fake.calls()[before:]
+        assert len(calls) == 4
+        for call in calls:
+            home = call["env"]["HOME"]
+            assert os.path.isabs(home) and Path(home).parent == (caller / "t").resolve()
+            assert call["home_is_empty_dir"]  # checked by the fake in the scope's own working directory
+        assert not list((caller / "t").iterdir())
+
+
+def test_a_tmpdir_that_is_not_a_directory_is_a_usage_error(tmp_path, base_env):
+    fake = FakePython(tmp_path)
+    result = run_wrapper("--python", str(fake.path), cwd=tmp_path, env={**base_env, "TMPDIR": "missing"})
+    assert result.returncode == 32
+    assert result.stderr.startswith("lint_python.sh: TMPDIR is not a directory: missing\n")
+    assert fake.calls() == []
+
+
+TRICKY_TEST_FILES = ("test_a.py", "B.py", "c_d.py", "cd.py", ".hidden.py", "UPPER.PY", "notes.txt")
+
+
+@pytest.mark.parametrize(
+    "inherited",
+    [
+        {"BASHOPTS": "dotglob"},
+        {"BASHOPTS": "nocaseglob"},
+        {"BASHOPTS": "nullglob:failglob"},
+        {"BASHOPTS": "dotglob:nocaseglob:nullglob:failglob:nocasematch:xpg_echo:extglob:globstar"},
+        {"SHELLOPTS": "errexit:noglob:keyword"},
+        {"SHELLOPTS": "allexport:noclobber"},
+        {"POSIXLY_CORRECT": "1"},
+        {"GLOBIGNORE": "*/test_a.py:test_a.py"},
+        {"GLOBSORT": "-name"},
+        {"LC_ALL": "en_US.UTF-8", "LC_COLLATE": "en_US.UTF-8"},
+    ],
+    ids=lambda d: ",".join(f"{k}={v}" for k, v in d.items()),
+)
+def test_inherited_shell_state_does_not_change_the_run(tmp_path, base_env, inherited):
+    """Bash imports SHELLOPTS and BASHOPTS from the environment; the wrapper normalizes what it depends on."""
+    repo = minimal_repo(tmp_path / "repo", TRICKY_TEST_FILES)
+    script = repo / "scripts" / "lint_python.sh"
+    fake = FakePython(tmp_path / "fake", repo=repo, status={"coordinator": 8, "coordinator-tests": 16})
+    clean = run_wrapper("--python", str(fake.path), cwd=tmp_path, env=base_env, script=script)
+    clean_calls = fake.calls()
+    other = run_wrapper("--python", str(fake.path), cwd=tmp_path, env={**base_env, **inherited}, script=script)
+    other_calls = fake.calls()[len(clean_calls):]
+    assert (other.returncode, other.stdout, other.stderr) == (clean.returncode, clean.stdout, clean.stderr) == (
+        24, clean.stdout, "")
+
+    def comparable(calls):
+        return [(c["argv"], c["cwd"], {k: v for k, v in c["env"].items() if k != "HOME"}) for c in calls]
+
+    assert comparable(other_calls) == comparable(clean_calls)
+    (tests_call,) = [c for c in other_calls if c["cwd"].endswith("tests") and "--version" not in c["argv"]]
+    assert tests_call["argv"][4:] == ["./B.py", "./c_d.py", "./cd.py", "./test_a.py"]  # byte order, *.py only
+
+
+def test_tracing_and_verbose_input_from_the_environment_are_switched_off_at_once(tmp_path, base_env):
+    fake = FakePython(tmp_path)
+    clean = run_wrapper("--python", str(fake.path), cwd=tmp_path, env=base_env)
+    traced = run_wrapper("--python", str(fake.path), cwd=tmp_path, env={**base_env, "SHELLOPTS": "xtrace:verbose"})
+    assert (traced.returncode, traced.stdout) == (clean.returncode, clean.stdout)
+    first_two = WRAPPER.read_text(encoding="utf-8").splitlines()[:2]
+    assert traced.stderr.splitlines() == [*first_two, "+ set +x +v"]  # only what precedes `set +x +v` itself
+
+
+@pytest.mark.parametrize("inherited", [{"BASHOPTS": "nocasematch"}, {"BASHOPTS": "xpg_echo"}])
+def test_arguments_are_matched_and_echoed_exactly_whatever_the_inherited_options(tmp_path, base_env, inherited):
+    fake = FakePython(tmp_path)
+    upper = run_wrapper("--python", str(fake.path), "COORDINATOR", cwd=tmp_path, env={**base_env, **inherited})
+    assert upper.returncode == 32
+    assert upper.stderr.startswith("lint_python.sh: unknown argument: COORDINATOR\n")
+    backslash = run_wrapper("--python", str(fake.path), "a\\cb", cwd=tmp_path, env={**base_env, **inherited})
+    assert backslash.returncode == 32
+    assert backslash.stderr.startswith("lint_python.sh: unknown argument: a\\cb\n")
+    assert fake.lint_calls() == []
+
+
+def test_failglob_from_the_environment_still_reports_an_empty_test_directory_cleanly(tmp_path, base_env):
+    repo = minimal_repo(tmp_path / "repo", ())
+    fake = FakePython(tmp_path / "fake", repo=repo)
+    result = run_wrapper("--python", str(fake.path), "coordinator-tests", cwd=tmp_path,
+                         env={**base_env, "BASHOPTS": "failglob"}, script=repo / "scripts" / "lint_python.sh")
+    assert result.returncode == 32
+    assert result.stderr == (f"lint_python.sh: no Python files in {repo.resolve()}/feature_coordinator/tests\n"
+                             "Run with --help for the usage.\n")
+    assert fake.lint_calls() == []
 
 
 @pytest.mark.parametrize(
