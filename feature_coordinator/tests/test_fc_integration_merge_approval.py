@@ -8,7 +8,7 @@ checked by the host's real `ssh-keygen -Y sign/verify`. Jobs are driven through 
 fc_integration_merge_rig.ready_job (fake gate runner, fake reviewer process) with the scripted GitHub behind the real
 client. No network, no real GitHub, no real merge, no model."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument
 # pylint: disable=too-many-arguments,too-many-locals
 
 from __future__ import annotations

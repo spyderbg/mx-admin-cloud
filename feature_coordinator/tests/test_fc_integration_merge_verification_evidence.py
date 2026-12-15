@@ -9,7 +9,7 @@ exactly once and passing, and the check policy evaluated; `all([])` is not a ver
 
 Scripted GitHub behind the real client; real merges on the disposable origin only. No network, no real GitHub."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument
 
 from __future__ import annotations
 

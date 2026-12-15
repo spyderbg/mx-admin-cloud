@@ -5,7 +5,7 @@ Fake planner results, the mock tracker as GitHub and deterministic clocks. The r
 Claude Code 2.1.332: "You've hit your 5-hour limit · resets 1:50pm (Europe/Sofia)") is replayed through the real
 ClaudeCodePlanner, and its recognized limit through the real planning pass. No real subscription is used.
 """
-# pylint: disable=missing-function-docstring,redefined-outer-name,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name
 
 from __future__ import annotations
 

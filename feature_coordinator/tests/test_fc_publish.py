@@ -8,7 +8,7 @@ runners for the agents, recorded gates. A person's merge is a real merge commit 
 plus the mock PR marked merged. No model, no real GitHub, no network. The real GitHub adapter is exercised
 through a scripted transport (no request leaves the process)."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access
 
 from __future__ import annotations
 

@@ -10,7 +10,7 @@ Stages run through the M2–M5 rig (fc_integration_worker_rig.Stages): the real 
 merger over disposable repositories, with fake gates, a fake reviewer process and a scripted GitHub. No network, no
 real GitHub, no model, no real merge."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument
 # pylint: disable=unused-import
 
 from __future__ import annotations

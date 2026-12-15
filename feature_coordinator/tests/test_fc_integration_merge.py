@@ -6,7 +6,7 @@ gate runner, M4 review PASS by a fake reviewer process), a signed merge approval
 REAL merges on the disposable bare `origin` — never on a real repository. No network, no real GitHub, no model. PR
 handling is in test_fc_integration_merge_pr.py."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument
 
 from __future__ import annotations
 

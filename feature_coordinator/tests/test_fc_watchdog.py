@@ -18,7 +18,6 @@ Cleanup touches only this test's processes: the `reaper` fixture kills processes
 names the test's temporary directory, and every test asserts that nothing of it is left."""
 
 # pylint: disable=missing-function-docstring,redefined-outer-name,too-many-locals,too-many-statements
-# pylint: disable=too-many-lines
 
 from __future__ import annotations
 

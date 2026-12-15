@@ -7,7 +7,7 @@ ran (and how many ran at once). Launches run in threads on their own coordinator
 idles. No model, no GitHub. Real-process scenarios (restart, orphan, crash loop, stop, second
 service, crash during bookkeeping) are in test_fc_service_process.py."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name
 
 from __future__ import annotations
 

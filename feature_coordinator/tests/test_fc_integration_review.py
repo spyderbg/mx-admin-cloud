@@ -9,7 +9,7 @@ processes running the real `integration_exec` → `run_exec` with a scripted rev
 ClaudeCodeReviewer and a fake `claude` executable. No model, no paid request, no real GitHub, no network, no
 production Worker."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument
 
 from __future__ import annotations
 

@@ -3,7 +3,7 @@ outcomes, the record, the one PR comment, invalidation, retry, crash recovery â€
 a bare `origin` remote (real pushes and fetches), the persisted mock tracker for Issues and pull requests, mock
 runners for the agents, recorded gates and FAKE reviewers. No model, no real GitHub, no network."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access
 
 from __future__ import annotations
 

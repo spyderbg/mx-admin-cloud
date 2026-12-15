@@ -5,7 +5,7 @@ comment responses (persisted, so a "restart" is a new coordinator over the same 
 board for Project #2 (and the protected Project #1), mock runners for the agents, recorded gates.
 No model, no real GitHub, no network."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access
 
 from __future__ import annotations
 

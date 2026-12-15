@@ -11,7 +11,7 @@ Security policy (what is masked, denied, read-only), workspace baseline (change 
 agent) are tested as three separate things. Concurrency is exercised with REAL processes: the Worker is a separate
 Python process driving the fake agent CLI; holds and resolutions come from other processes."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,too-many-lines,too-many-arguments
+# pylint: disable=missing-function-docstring,redefined-outer-name,too-many-arguments
 
 from __future__ import annotations
 

@@ -46,6 +46,6 @@ echo "Compiling backend Python sources"
 "$VENV_PYTHON" -m compileall -q src
 
 echo "Linting backend Python sources"
-PYTHONPATH="$BACKEND_DIR/src" "$VENV_PYTHON" -m pylint src/
+PYTHONPATH="$BACKEND_DIR/src" "$VENV_PYTHON" -m pylint --rcfile="$BACKEND_DIR/pyproject.toml" src/
 
 echo "Validation completed successfully."

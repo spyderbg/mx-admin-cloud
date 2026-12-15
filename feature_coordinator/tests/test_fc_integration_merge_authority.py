@@ -12,7 +12,7 @@ workflow's own checks stops the write.
 Disposable checkout/origin, a throw-away operator key and `FakeMergeGitHub` (real merges on the bare origin only). No
 network, no real GitHub, no model."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument
 
 from __future__ import annotations
 
