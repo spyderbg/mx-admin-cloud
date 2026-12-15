@@ -8,23 +8,46 @@
 
 ## Placeholders
 
-Copy them from the installed unit (`systemctl --user cat mx-admin-worker`, [operations §11](operations.md#11-test-environment-relocation-updating-the-desktop-worker-2026-10-30)):
+Copy `<CODE>`, `<PY>`, `<REPO>` and `<CFG>` from the installed unit (`systemctl --user cat mx-admin-worker`, [operations §11](operations.md#11-test-environment-relocation-updating-the-desktop-worker-2026-10-30)). Do **not** copy `<STATE>` from it: operations §11 shows a unit with `--state-dir`, but the production unit, at the time of writing, has none. Derive `<STATE>` as below and confirm it in A0.
 
 | Placeholder | Meaning |
 |---|---|
 | `<CODE>` | the service's `WorkingDirectory` (the Worker code worktree) |
 | `<PY>` | the interpreter in `ExecStart` |
-| `<REPO>`, `<STATE>`, `<CFG>` | `--repo`, `--state-dir`, `--project-config` from `ExecStart` |
+| `<REPO>`, `<CFG>` | `--repo`, `--project-config` from `ExecStart` |
+| `<STATE>` | the service's **effective** state directory: `--state-dir` from `ExecStart` if it has one, otherwise derived from `<CFG>` (below); confirmed in A0 |
 | `<SHA>` | the full approved merge commit |
 | `<EVID>` | a new evidence directory, e.g. `~/i104-deploy-evidence-<date>` |
 
-Run every CLI command from `<CODE>` with the service's global options; run pre-start checks with `python -B` and `PYTHONDONTWRITEBYTECODE=1`, so the service's own `.pyc` writes remain the evidence that it loaded the new code:
+**Deriving `<STATE>` (read-only).** Without `--state-dir`, the service resolves its state directory from the project configuration, exactly as every CLI command does (`resolve_state_dir(app_dir=config.state_app_dir)` in `statedir.py`): `$XDG_STATE_HOME/<app_dir>` if the service's `XDG_STATE_HOME` is an absolute path, else `~/.local/state/<app_dir>`, where `<app_dir>` is `state.app_dir` in `<CFG>`. The application default, `mx-admin-agents`, applies only when `<CFG>` sets no `state.app_dir` or no `--project-config` is given; it is not the production state directory when `<CFG>` names another one.
+```sh
+systemctl --user show -p ExecStart mx-admin-worker      # argv[] with --state-dir: that is <STATE>; without: go on
+grep -n -A3 '^state:' <CFG>                             # its app_dir: line (none: the default mx-admin-agents)
+systemctl --user show -p Environment mx-admin-worker | grep -o 'XDG_STATE_HOME=[^ ]*'   # usually nothing
+systemctl --user show-environment | grep '^XDG_STATE_HOME='                             # usually nothing
+(cd <CODE> && env PYTHONDONTWRITEBYTECODE=1 <PY> -B -m feature_coordinator --repo <REPO> --project-config <CFG> doctor)
+                                                        # "state directory: <STATE> (exists)"; no --apply: nothing written
+```
+The `grep`s print only `XDG_STATE_HOME`, never another variable's value. Variables from an `EnvironmentFile=` do not appear in `show -p Environment`: if the unit has one, check that file the same way (`grep '^XDG_STATE_HOME=' <file>`). `doctor` resolves with this shell's `XDG_STATE_HOME` and `HOME`; where they differ from the service's (the two `systemctl` lines), the service's value decides.
+
+Example, not a default: on the Desktop production host, at the time of writing, `<CFG>` sets `state.app_dir: mx-admin-desktop` and neither the unit nor the user manager sets `XDG_STATE_HOME`, so `<STATE>` is `~/.local/state/mx-admin-desktop`. Another host or a later configuration can differ; A0 decides.
+
+> **Warning: the stale `mx-admin-agents` directory.** A host can also hold `~/.local/state/mx-admin-agents`, the application default; on the Desktop, at the time of writing, a stale directory of that name exists. Any command run without `--project-config <CFG>` and without `--state-dir <STATE>` resolves to it. There, `worker status` shows an old or absent record instead of the running service, `worker pause` does not pause the service, and a backup is not a backup of the Worker's state. Never use it as `<STATE>` unless A0 confirms it.
+
+Run every CLI command from `<CODE>` with the service's global options; run pre-start checks with `python -B` and `PYTHONDONTWRITEBYTECODE=1`, so the service's own `.pyc` writes remain the evidence that it loaded the new code. `FC` passes `--state-dir <STATE>` explicitly even when the unit has none: it is a valid global option, and it pins every command to the directory A0 confirmed:
 
 ```sh
 FC=(env PYTHONDONTWRITEBYTECODE=1 <PY> -B -m feature_coordinator --repo <REPO> --state-dir <STATE> --project-config <CFG>)
 ```
 
 ## A. Deploy the reviewed code with shared availability disabled
+
+**A0. Confirm `<STATE>` (read-only, while the Worker still runs).** The running service records its own process in `<STATE>/service/worker.json`, which must name the PID that systemd reports:
+```sh
+systemctl --user show -p MainPID --value mx-admin-worker.service   # the service's PID (0: not running)
+jq -r .identity.pid <STATE>/service/worker.json                    # the same PID
+```
+Stop if the two differ, if `MainPID` is `0`, or if the file is missing: `<STATE>` is then not this service's state directory (for example, the stale `mx-admin-agents`). After every later start (A8, B4, and the starts in D and R), the same check, a few seconds after the start, names the new PID.
 
 **A1. Verify the approved merge commit.**
 ```sh
@@ -86,6 +109,8 @@ Confirm unchanged: `max_launches_per_task: 1`, providers, hardening, repair limi
 **A8. Start the Worker (it is still PAUSED) and verify its health.**
 ```sh
 systemctl --user start mx-admin-worker
+systemctl --user show -p MainPID --value mx-admin-worker.service   # A0 check: the new PID ...
+jq -r .identity.pid <STATE>/service/worker.json                    # ... and the same PID here
 "${FC[@]}" worker status                          # PAUSED
 "${FC[@]}" worker health --json                   # healthy; "subscription": {"active": false, ...}
 "${FC[@]}" worker attention                       # nothing
@@ -114,7 +139,7 @@ diff <EVID>/project-config.before-activation.yaml <CFG>    # only the one added 
 **B3. Validate activation and the subscription identity without a model request.**
 ```sh
 "${FC[@]}" worker subscription status             # "active"; no scope recorded yet (the key appears at the first covered launch)
-"${FC[@]}" worker subscription-smoke              # DRY RUN only, never --apply:
+"${FC[@]}" subscription-smoke                     # DRY RUN only, never --apply:
                                                    #  roles: cli_ok and authentication_ok true (claude auth status: the subscription)
                                                    #  shared_availability: active true, verdict "allow"
 ```
@@ -123,6 +148,8 @@ The smoke dry run runs `claude auth status` only. Never add `--apply` here: that
 **B4. Start (still PAUSED) and verify.**
 ```sh
 systemctl --user start mx-admin-worker
+systemctl --user show -p MainPID --value mx-admin-worker.service   # A0 check: the new PID ...
+jq -r .identity.pid <STATE>/service/worker.json                    # ... and the same PID here
 "${FC[@]}" worker health --json                   # healthy; subscription.active true, readable true, attention []
 "${FC[@]}" worker status
 "${FC[@]}" worker waiting

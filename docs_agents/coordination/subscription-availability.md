@@ -127,7 +127,7 @@ A repair agent is a task launch **[S]**: it passes the same task gates. A deferr
 
 ### 5.7 Subscription smoke integration
 
-`python -m feature_coordinator worker subscription-smoke [--apply]` **[S][V]**:
+`python -m feature_coordinator subscription-smoke [--apply]` is a **top-level** command, registered by `worker_commands.register` next to `work`. It is not a subcommand of `worker`; that form exits 2 with "invalid choice" **[S]**. The behaviour below is **[S][V]**: the Issue #104 suite runs exactly this top-level form (`test_fc_shared_reporting.py` §6):
 - The dry run checks the operator's shared availability **read-only** and prints it as `shared_availability` in the plan (verdict `allow | probe | defer`, redacted scope, state, until, reason).
 - While the account is cooling, another launch holds the probe, or the record is unreadable, the dry run prints `BLOCKER: shared subscription availability …` and exits **1**. `--apply` is refused before anything is created or requested. There is no force flag.
 - With `--apply`, every Claude Code launch of the smoke run admits itself against the **operator's** state directory (`FC_SHARED_STATE_DIR`, set only for the smoke's own coordinator launch processes), using its own verified login. It may be the single probe, and a limit or a success is recorded where the Worker sees it. Without this, the smoke run's disposable state directory would have had an empty record and bypassed the operator's cooldown.
@@ -250,7 +250,7 @@ python -m feature_coordinator worker subscription rebuild --reason TEXT [--new-k
 | `worker subscription status` | always (read-only) | a state directory problem |
 | `worker subscription clear` | dry run shown, or cleared | unknown / ambiguous / too-short SCOPE, missing reason |
 | `worker subscription rebuild` | dry run shown, or rebuilt | nothing to rebuild (record and key sound), a key problem without `--new-key`, `--new-key` with a sound key, `--apply` without `--quiescent`, the Worker running or not paused, covered runs or probes active or starting, missing reason |
-| `worker subscription-smoke` (dry run) | no blocker | a blocker, including a shared deferral |
+| `subscription-smoke` (dry run) | no blocker | a blocker, including a shared deferral |
 | `worker health` | healthy | not healthy (now also: unreadable or missing record, a scope key problem, an unattributable probe) |
 | `worker attention` | nothing needs an operator | something does |
 
