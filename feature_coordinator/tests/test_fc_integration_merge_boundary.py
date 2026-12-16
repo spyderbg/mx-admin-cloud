@@ -17,7 +17,7 @@ Each test reproduces the original incorrect outcome's setup and asserts the corr
 path. Disposable checkout/origin, throw-away operator keys and `FakeMergeGitHub` (real merges on the bare origin only):
 no network, no real GitHub, no model."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument
 # pylint: disable=too-many-arguments,too-many-locals
 
 from __future__ import annotations

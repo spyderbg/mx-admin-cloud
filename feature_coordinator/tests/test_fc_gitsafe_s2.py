@@ -7,7 +7,7 @@ has a positive control: the same setting DOES run its program through gitsafe's 
 pass because the attack was never real. The active Worker's repository is never touched.
 """
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,too-many-arguments,too-many-lines,protected-access
+# pylint: disable=missing-function-docstring,redefined-outer-name,too-many-arguments,protected-access
 
 from __future__ import annotations
 

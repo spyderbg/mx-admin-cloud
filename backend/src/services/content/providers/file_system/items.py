@@ -2,7 +2,6 @@
 removal, summaries), its images, and its voices.
 """
 
-# pylint: disable=too-many-lines
 
 from __future__ import annotations
 

@@ -13,7 +13,7 @@ F7 the Worker's PathPolicy and the W4.7 integration inspection spelled `.git` al
 Real subprocesses where possible: the fake agent CLI as a host process (native-cli) and inside bubblewrap (bwrap,
 skipped where the host cannot create namespaces — then OS enforcement is NOT verified by this run)."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name
 
 from __future__ import annotations
 

@@ -6,7 +6,7 @@ in-memory mock tracker (or the scripted GitHub transport), and a job driven thro
 inspection. Gates run through a recording fake runner, except the end-to-end tests, which run the real sandboxed gate
 runner (bubblewrap) against the materialized candidate. No network, no real GitHub, no production Worker."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument
 
 from __future__ import annotations
 

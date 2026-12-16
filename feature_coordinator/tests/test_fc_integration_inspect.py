@@ -5,7 +5,7 @@ Each test: a temporary checkout with a bare `origin`, a temporary state director
 either the in-memory mock tracker (complete PR listing, no GitHub attribution) or a scripted GitHub transport behind
 the real GitHubClient (pagination, attribution, failures). No network, no real GitHub."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument
 
 from __future__ import annotations
 

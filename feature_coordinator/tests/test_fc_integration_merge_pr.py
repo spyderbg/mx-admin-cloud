@@ -4,7 +4,7 @@ disposable bare `origin`). A compatible PR is reused, a missing one is created O
 every other PR situation is reported and nothing is worked around; a crash or an ambiguous answer never produces a
 second PR. No network, no real GitHub, no model."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument
 
 from __future__ import annotations
 

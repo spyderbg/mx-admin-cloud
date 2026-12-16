@@ -6,7 +6,7 @@ The facts the merge keeps apart (integration_merge_recovery.py): an INTENT (reco
 ANSWER (an error answer = confirmed failure; the merge = confirmed success), and an unknown outcome (dispatched, no
 answer: never closed by a timer). Scripted GitHub behind the real client, real merges on the disposable origin only."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument
 
 from __future__ import annotations
 

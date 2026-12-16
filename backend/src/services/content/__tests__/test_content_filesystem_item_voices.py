@@ -1,6 +1,6 @@
 """Unit tests for FileSystemContentProvider — item voice variants, the main voice, and voice optimization."""
 
-# pylint: disable=missing-function-docstring,protected-access,too-many-lines
+# pylint: disable=missing-function-docstring,protected-access
 
 from __future__ import annotations
 

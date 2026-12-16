@@ -8,7 +8,7 @@ the real `github review exec` (a fake `claude` executable), R1's foreground runn
 reviewer processes, fc_fake_reviewer_process.py `limit:<epoch>`), on the W4.3.3 publication rig with fake clocks.
 No model, no real GitHub, no network, no real subscription."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access
 
 from __future__ import annotations
 

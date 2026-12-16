@@ -11,7 +11,7 @@ repair is a new job with nothing carried over.
 Disposable repositories, fake gates, a fake reviewer process, a scripted GitHub behind the real client (it performs
 real merges on the disposable bare origin). No network, no real GitHub, no model, no real merge."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument
 # pylint: disable=unused-import,too-many-locals
 
 from __future__ import annotations

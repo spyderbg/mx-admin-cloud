@@ -42,7 +42,6 @@ the harness did not start (a manual recovery) can spend a session.
     python fc_worker_smoke.py --agent real --apply      # REAL — separate operator approval
 """
 
-# pylint: disable=too-many-lines
 
 from __future__ import annotations
 

@@ -7,7 +7,7 @@ through a monkeypatch of the URL check. PRs come from the in-memory or JSON-pers
 real GitHub, and the developer's checkout and coordinator state are never touched. Several tests assert that no
 Git ref, object, index or working-tree file changes — in the checkout or in its remote."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access
 
 from __future__ import annotations
 

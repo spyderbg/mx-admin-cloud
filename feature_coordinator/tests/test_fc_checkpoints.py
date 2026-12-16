@@ -6,7 +6,7 @@ the checkpoint protocol (no `finally` blocks run, the kernel drops its flocks, i
 behind). The process-recovery tests use the native-cli backend with the fake agent (no model).
 Scenario letters follow the W3 instruction (A–L)."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name
 
 from __future__ import annotations
 

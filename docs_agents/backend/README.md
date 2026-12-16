@@ -59,10 +59,38 @@ python scripts/check_docs_agents.py                     # links, inventories, Op
 | Check | Command (from `backend/`) | Baseline |
 | --- | --- | --- |
 | Tests | `../.venv/bin/python -m pytest -q -p no:cacheprovider` | 919 passed, 1 warning **[V]** |
-| Lint | `PYTHONPATH=src ../.venv/bin/python -m pylint src/` | 10.00/10, 1 R0915 message **[V]** |
+| Lint | `../scripts/lint_python.sh backend` (works from any directory; see [Python lint](#python-lint)) | no message, exit status 0 **[V]** (Issue #108; Pylint 4.1.3) |
 | Compile | `../.venv/bin/python -m compileall -q src` | OK **[V]** |
 
 Never run tests against the real `content/`, `data/` or `backend/data/`. Phase 0 ran them in an isolated `git archive` export. Known leak: `test_content_filesystem_item_images.py` writes lock files into the real content tree (discovery F-5).
+
+### Python lint
+
+`scripts/lint_python.sh` is the canonical Pylint command for the backend and the Feature Coordinator (Issue #108). Use it instead of calling Pylint by hand: whatever the caller's working directory, Pylint always runs in the same controlled environment.
+
+```bash
+scripts/lint_python.sh                       # every scope, from the repository root
+scripts/lint_python.sh backend               # one scope; several may be named, they always run in the order below
+../scripts/lint_python.sh backend            # from backend/: any path to the script works, from any directory
+bash scripts/lint_python.sh coordinator      # with bash explicitly; sh and zsh are refused (exit status 32)
+scripts/lint_python.sh --python /path/to/venv/bin/python coordinator coordinator-tests
+scripts/lint_python.sh --help
+```
+
+| Scope | Working directory | `--rcfile` | `PYTHONPATH` | Linted |
+| --- | --- | --- | --- | --- |
+| `coordinator` | `<repo>` | `<repo>/.pylintrc` | `<repo>` | `--ignore=tests feature_coordinator` |
+| `coordinator-tests` | `<repo>/feature_coordinator/tests` | `<repo>/.pylintrc` | `<repo>` | `./*.py`, in byte order |
+| `backend` | `<repo>/backend` | `<repo>/backend/pyproject.toml` | `<repo>/backend/src` | `src/` |
+
+- **What is fixed.** `<repo>` is derived from the script's own location. Each scope runs in its own working directory, because an explicit `--rcfile` alone is not enough: Pylint classifies imports and prints paths relative to the working directory (from the repository root, for example, the Coordinator's test helper modules count as third-party and C0411 appears). Pylint runs under `env -i` with only `PATH=/usr/local/bin:/usr/bin:/bin`, a temporary empty `HOME` (an absolute path, removed afterwards; a relative `TMPDIR` is resolved against the caller's directory), `LANG=C.UTF-8`, `PYTHONHASHSEED=0`, `PYTHONDONTWRITEBYTECODE=1` and the scope's `PYTHONPATH`, and always with `--score=n`.
+- **Interpreter.** `--python PYTHON` takes a path (relative to the caller's directory) or a command name on `PATH`. Without it the script uses `<repo>/.venv/bin/python` if that exists, else `python3` from `PATH`. Pylint must already be installed for that interpreter: the script installs nothing. The temporary `HOME` hides user-site packages (`pip install --user`), so use a virtual environment's interpreter. The `backend` scope also needs the backend dependencies (`backend/requirements.txt`), or Pylint reports import errors.
+- **What the caller still decides.** The interpreter, and with it the Pylint version (above), and what Bash does before the script's first line runs (`BASH_ENV`, exported functions). The script normalizes the shell state it depends on, which a caller can pass in through the environment: tracing and verbose input are switched off on its second line (so `SHELLOPTS=xtrace` shows at most that line); `errexit`, `noglob` and `keyword` (`SHELLOPTS`); `dotglob`, `failglob`, `nocaseglob`, `nullglob`, `nocasematch` and `xpg_echo` (`BASHOPTS`); `CDPATH`, `GLOBIGNORE`, `GLOBSORT` and the locale. It is not a sandbox.
+- **Output.** Lines that start with `## ` name the Pylint, astroid and Python versions, each scope's command (with `<repo>` for the repository root) and each scope's exit status. Pylint's own report is in between. Compare outputs only between runs of the same Pylint version.
+- **Exit status.** The bitwise OR of the scopes' Pylint exit statuses, so Pylint's bit mask keeps its meaning: 1 fatal, 2 error, 4 warning, 8 refactor, 16 convention, 32 usage error. A finding in one scope never stops the others. A wrapper usage error (an unknown argument, an unusable interpreter, Pylint not installed, a shell other than bash) also exits 32. A status that Pylint does not produce (above 63, e.g. after a signal) stops the run, and the script returns it unchanged.
+- **Result** **[V]** (Issue #108; Pylint 4.1.3, Python 3.12): `coordinator` 6 × R0401 (exit status 8), `coordinator-tests` 9 × C0116 and 4 × C1803 (16), `backend` no message (0); overall exit status 24. Output and exit status are byte-identical from the repository root, from `feature_coordinator/tests` and from a directory outside the repository, also with inherited `SHELLOPTS`/`BASHOPTS` (tracing aside), a relative `TMPDIR` and another locale. Pylint 4.0.8 runs the script too.
+- **Not by hand.** `feature_coordinator/tests` has no `__init__.py`, so Pylint started there without `--rcfile` finds no configuration and falls back to its default of 1000 lines per module (C0302) instead of the 3000 of D-30.
+- `scripts/validate.sh` and `scripts/validate_build.py` keep their own backend Pylint run, from `backend/` with an explicit `--rcfile=<repo>/backend/pyproject.toml`. They also create virtual environments and install dependencies ([automation](../automation/README.md)).
 
 ## Verified findings relevant to Backend work (not fixed in Phase 1)
 

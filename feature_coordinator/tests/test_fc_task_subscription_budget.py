@@ -15,7 +15,7 @@ simulated clock that only moves when the service idles). Layers:
     the planner keep their own budgets.
 """
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access
 
 from __future__ import annotations
 

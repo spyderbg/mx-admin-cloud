@@ -5,7 +5,7 @@ Issues and pull requests, mock runners, recorded gates) with the W4.6.1 review a
 commits on top of the PR's branch, publication stops, and `github publish revalidate` validates the new head of the
 same PR, moves the recorded candidate and requires a new independent review. No model, no real GitHub, no network."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access
 
 from __future__ import annotations
 

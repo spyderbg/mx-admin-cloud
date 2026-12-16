@@ -6,7 +6,7 @@ planner for the Desktop Worker's Claude Code, and the GitHub Action's REAL recei
 coordinator validates exactly what the workflow would post. Mock runners and recorded gates execute
 the approved tasks. No model, no real GitHub, no network."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access
 
 from __future__ import annotations
 

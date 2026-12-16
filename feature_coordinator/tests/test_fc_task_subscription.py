@@ -13,7 +13,7 @@ No model, no subscription use, deterministic clocks. Layers:
     launch budget; Codex and in-process runners keep the legacy text heuristics.
 """
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access
 
 from __future__ import annotations
 

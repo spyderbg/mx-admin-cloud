@@ -271,8 +271,10 @@ def main() -> int:
         print("Linting backend Python sources...")
         env = os.environ.copy()
         env["PYTHONPATH"] = str(backend_dir / "src")
+        # An explicit configuration path, so neither the working directory nor PYLINTRC can select another one.
         stdout, stderr, rc = _run_capture(
-            [str(venv_python), "-m", "pylint", "src/"], cwd=backend_dir, env=env
+            [str(venv_python), "-m", "pylint", f"--rcfile={backend_dir / 'pyproject.toml'}", "src/"],
+            cwd=backend_dir, env=env,
         )
         if rc == _PYLINT_USAGE_ERROR:
             raise RuntimeError(f"pylint usage error (rc={rc}): {stderr.strip()}")
@@ -282,7 +284,9 @@ def main() -> int:
 
         if args.json is not None:
             json_stdout, _json_stderr, json_rc = _run_capture(
-                [str(venv_python), "-m", "pylint", "--output-format=json", "src/"], cwd=backend_dir, env=env,
+                [str(venv_python), "-m", "pylint", f"--rcfile={backend_dir / 'pyproject.toml'}",
+                 "--output-format=json", "src/"],
+                cwd=backend_dir, env=env,
             )
             if json_rc != _PYLINT_USAGE_ERROR:
                 args.json.parent.mkdir(parents=True, exist_ok=True)

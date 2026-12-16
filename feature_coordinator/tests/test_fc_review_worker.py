@@ -6,7 +6,7 @@ Reviewer processes are REAL OS processes (process identity, tags in /proc, signa
 `python -m feature_coordinator github review exec` uses a fake `claude` executable. The configured reviewer CLI of
 every other test does not exist, so nothing here can reach a real CLI. No model, no real GitHub, no network."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access
 
 from __future__ import annotations
 

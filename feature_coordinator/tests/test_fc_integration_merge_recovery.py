@@ -9,7 +9,7 @@ objects; it can be told to perform a wrong merge, lose its answer or fail. Crash
 points (SimulatedCrash): the next run uses a FRESH merger, like a restarted process. No network, no real
 GitHub, no real merge, no model."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument
 
 from __future__ import annotations
 

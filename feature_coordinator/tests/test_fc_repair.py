@@ -6,7 +6,7 @@ review of the verified head is answered by ONE bounded repair attempt — the ta
 ordinary task path (directly, or by the real WorkerService), the verified head pushed to the SAME PR and revalidated
 (revalidate.py), then a new independent review. No model, no real GitHub, no network."""
 
-# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,too-many-lines
+# pylint: disable=missing-function-docstring,redefined-outer-name,protected-access
 
 from __future__ import annotations
 
