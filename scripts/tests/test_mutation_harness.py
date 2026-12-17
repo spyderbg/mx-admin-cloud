@@ -19,10 +19,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -281,7 +284,8 @@ def config(world: dict[str, Path], name: str, **overrides: Any) -> mh.Config:
 
 
 def run_campaign(world: dict[str, Path], name: str, mutants: list[dict[str, Any]] | None, *, mode: str = "run",
-                 inv: dict[str, Any] | None = None, **overrides: Any) -> tuple[int, dict[str, Any], Path]:
+                 inv: dict[str, Any] | None = None, confirmed: bool = True,
+                 **overrides: Any) -> tuple[int, dict[str, Any], Path]:
     inv_path = None
     if mode == "run":
         inv_path = world["tmp"] / f"inventory-{name}.json"
@@ -295,9 +299,10 @@ def run_campaign(world: dict[str, Path], name: str, mutants: list[dict[str, Any]
         assert tree_digest(world["repo"]) == before, "the original repository must be byte-identical"
         assert found["original_repository"]["identical"]
     sandboxes = found.get("sandboxes", {})
-    assert sandboxes.get("launched") == sandboxes.get("confirmed_terminated"), sandboxes
-    assert not sandboxes.get("running") and not sandboxes.get("unconfirmed"), sandboxes
-    assert not live_processes(cfg.scratch), "no sandboxed process may outlive its campaign"
+    if confirmed:
+        assert sandboxes.get("launched") == sandboxes.get("confirmed_terminated"), sandboxes
+        assert not sandboxes.get("running") and not sandboxes.get("unconfirmed"), sandboxes
+        assert not live_processes(cfg.scratch), "no sandboxed process may outlive its campaign"
     return status, found, cfg.evidence
 
 
@@ -601,6 +606,150 @@ def test_substituted_scratch_parts_are_reported_and_removed_without_following(tm
     with pytest.raises(mh.IntegrityError):
         sandbox.reset()
     assert (sandbox.dir / "h" / "keep").read_text(encoding="utf-8") == "kept" and (tmp_path / "w0.old" / "h").is_dir()
+
+
+# -- sandbox lifecycle (R5, R6): termination confirmed only by positive evidence; launch and stop synchronized ---------
+
+SYNTHETIC_LAUNCHER = '''import json, os, subprocess, sys, time
+mode, fd, pidfile = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+
+
+def report(obj):
+    os.write(fd, (json.dumps(obj) + "\\n").encode())
+
+
+if mode == "exit1":
+    sys.exit(1)                     # never reports a sandbox, ends by itself
+child = subprocess.Popen(["sleep", "3599.5"], start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)   # stands for a sandbox's init
+with open(pidfile, "w", encoding="ascii") as handle:
+    handle.write(str(child.pid))
+if mode == "verified":              # the init in the namespace reported for it: a verified pidfd
+    report({"child-pid": child.pid, "pid-namespace": int(os.readlink(f"/proc/{child.pid}/ns/pid")[5:-1])})
+if mode in ("unverified", "exit-code"):     # a namespace that does not match: no verified pidfd
+    report({"child-pid": child.pid, "pid-namespace": 1})
+if mode == "exit-code":             # it reaps its init and reports its exit status, as bubblewrap does
+    child.kill()
+    child.wait()
+    report({"exit-code": 137})
+    sys.exit(137)
+time.sleep(3599)
+'''
+
+
+class FakeLaunch:  # pylint: disable=too-few-public-methods
+    """Stands for a launched sandbox in the registry."""
+
+    def __init__(self, killed: list[str] | None = None, label: str = "") -> None:
+        self.killed, self.label = killed if killed is not None else [], label
+
+    def abort(self) -> None:
+        self.killed.append(self.label)
+
+
+@pytest.mark.parametrize("mode, killed, confirmed, basis", [
+    ("verified", True, True, {"pidfd"}),
+    ("exit-code", False, True, {"exit-code", "init gone"}),
+    ("exit1", False, True, {"no sandbox"}),
+    ("unverified", True, False, {"the harness killed the launcher and never saw the sandbox's init exit"}),
+    ("silent", True, False, {"the harness killed the launcher and never saw the sandbox's init exit"}),
+])
+def test_sandbox_termination_is_confirmed_only_by_positive_evidence(tmp_path: Path, mode: str, killed: bool,
+                                                                    confirmed: bool, basis: set[str]) -> None:
+    script, pidfile = tmp_path / "launcher.py", tmp_path / "init.pid"
+    script.write_text(SYNTHETIC_LAUNCHER, encoding="utf-8")
+    status_r, status_w = os.pipe()
+    conf_r, conf_w = os.pipe()
+    with subprocess.Popen([sys.executable, "-I", "-B", str(script), mode, str(status_w), str(pidfile)],
+                          pass_fds=(status_w,), stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        os.close(status_w)
+        os.close(conf_w)
+        launch = mh._Launch(proc, status_r, conf_r)  # pylint: disable=protected-access
+        try:
+            if killed:
+                deadline = time.monotonic() + 20      # the launcher has started its synthetic init (and reported it)
+                while time.monotonic() < deadline and not (pidfile.is_file() and (
+                        mode == "silent" or launch.child_pid and (mode != "verified" or launch.pidfd is not None))):
+                    time.sleep(0.05)
+                launch.kill()                         # as on a timeout or a stop
+            proc.communicate(timeout=30)
+            result = launch.finish(time.monotonic() + 10)
+            assert result[0] is confirmed and result[1] in basis, result
+            if not confirmed:                         # rightly: the synthetic init outlived its killed launcher
+                assert b"3599.5" in Path(f"/proc/{pidfile.read_text(encoding='ascii')}/cmdline").read_bytes()
+        finally:
+            kill_synthetic(pidfile, b"3599.5")
+
+
+def test_a_quarantined_scratch_directory_is_never_inspected_restored_or_removed(tmp_path: Path) -> None:
+    sandbox = mh.Sandbox(None, tmp_path / "w0", mh.Registry())   # type: ignore[arg-type]  # no sandbox is started
+    sandbox.create()
+    sandbox.reset()
+    (sandbox.dir / "h" / "left-by-a-sandbox").write_text("still running", encoding="utf-8")
+    sandbox.quarantine("w0 tests: the harness killed the launcher and never saw the sandbox's init exit")
+    for call in (sandbox.reset, sandbox.stray, lambda: sandbox.read_scratch("report.xml")):
+        with pytest.raises(mh.IntegrityError, match="quarantined"):
+            call()
+    assert sandbox.containment()[0].startswith("quarantined: w0 tests")
+
+    def untouchable() -> None:
+        raise AssertionError("a quarantined copy was inspected or rebuilt")
+    worker = SimpleNamespace(sandbox=sandbox, copy_state=untouchable, build=untouchable)
+    restore = mh._restore  # pylint: disable=protected-access
+    restored = restore(worker, mh.Mutant("M", "active", "pkg/calc.py", "a", "b", ("t",), "r"), b"original", {})
+    assert restored == "quarantined" and sorted(os.listdir(sandbox.dir)) == ["h", "j", "m", "x"]
+    assert (sandbox.dir / "h" / "left-by-a-sandbox").read_text(encoding="utf-8") == "still running"
+    registry, item = mh.Registry(), FakeLaunch()   # the registry decides, not a worker's thread
+    registry.launch("w1", lambda: item)
+    assert registry.blocking("w1") == "running: 1 sandbox(es)" and registry.blocking("w2") is None
+    registry.discard(item, "w1 tests", False, "the sandbox's init was never seen to exit")
+    assert registry.blocking("w1") == "w1 tests: the sandbox's init was never seen to exit"
+    assert registry.summary() == {"launched": 1, "confirmed_terminated": 0, "running": 0,
+                                  "unconfirmed": ["w1 tests: the sandbox's init was never seen to exit"]}
+
+
+def test_the_stop_waits_for_a_launch_in_progress_and_no_sandbox_starts_after_it() -> None:
+    registry, entered, release, killed, later = mh.Registry(), threading.Event(), threading.Event(), [], []
+
+    def slow_start() -> FakeLaunch:           # a launch in progress: the sandbox exists, it is not registered yet
+        entered.set()
+        assert release.wait(30)
+        return FakeLaunch(killed, "the launch that was in progress")
+    launcher = threading.Thread(target=registry.launch, args=("w0", slow_start))
+    launcher.start()
+    assert entered.wait(30)
+    closer = threading.Thread(target=registry.close)
+    closer.start()
+    closer.join(0.5)
+    assert closer.is_alive() and not registry.closed, "the stop transition cannot complete during a launch"
+    release.set()
+    launcher.join(30)
+    closer.join(30)
+    assert registry.closed and killed == ["the launch that was in progress"], "registered, then killed by the stop"
+    with pytest.raises(mh.Aborted):
+        registry.launch("w1", lambda: later.append("started"))
+    assert not later and registry.summary()["launched"] == 1, "no sandbox starts after the stop"
+
+
+def test_an_interruption_during_a_launch_is_delivered_once_the_sandbox_is_registered() -> None:
+    class Interrupted(Exception):
+        """The test's own SIGTERM handler raises this."""
+
+    def handler(_signum: int, _frame: Any) -> None:
+        raise Interrupted
+    registry, item, steps = mh.Registry(), FakeLaunch(), []
+
+    def start() -> FakeLaunch:
+        os.kill(os.getpid(), signal.SIGTERM)  # arrives between starting the sandbox and registering it
+        steps.append("start completed")
+        return item
+    previous = signal.signal(signal.SIGTERM, handler)
+    try:
+        with pytest.raises(Interrupted):
+            registry.launch("w0", start)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert steps == ["start completed"] and registry.summary()["running"] == 1, "registered before the interruption"
 
 
 # -- comparison (R1 of the review, R6 / MC3) ---------------------------------------------------------------------------
@@ -1045,6 +1194,66 @@ def test_a_baseline_that_executes_other_tests_than_it_collects_is_refused(tmp_pa
     assert not (evidence / "mutants").exists() and len(found["baseline_before"]) == 1, "stopped at the first failure"
 
 
+COLLECTION_FILES = {"pkg/__init__.py": "", "pkg/m.py": "VALUE = 1\n",
+                    "tests/test_m.py": "from pkg.m import VALUE\n\n\ndef test_a():\n    assert VALUE == 1\n"}
+COLLECTION_FAILURES = {    # each only while collecting: the test run itself would pass
+    "exit": "import pytest\n\n\ndef pytest_collection_modifyitems(config, items):\n"
+            "    if config.getoption('collectonly'):\n        pytest.exit('collection refused', returncode=2)\n",
+    "no-record": "import os\nimport sys\n\n\ndef pytest_unconfigure(config):\n"
+                 "    if config.getoption('collectonly'):\n"
+                 "        os.remove(sys.argv[1])    # the collector's record\n",
+    "writes": "from pathlib import Path\n\n\ndef pytest_collection_finish(session):\n"
+              "    if session.config.getoption('collectonly'):\n"
+              "        (Path(str(session.config.rootpath)) / 'stray.txt').write_text('x')\n",
+    "isolation": "",       # the fake launcher drops the confirmation of the collection's sandbox
+}
+
+
+@needs_bwrap
+@pytest.mark.parametrize("case", sorted(COLLECTION_FAILURES))
+def test_a_failed_baseline_collection_never_starts_the_test_run(tmp_path: Path, case: str) -> None:
+    world = small_world(tmp_path, {**COLLECTION_FILES, "tests/conftest.py": COLLECTION_FAILURES[case]})
+    inv = {"schema": mh.SCHEMA, "name": "collection", "security_sensitive": True,
+           "mutants": [mutant("M", "VALUE = 1", "VALUE = 2", ["tests/test_m.py"], file="pkg/m.py")]}
+    extra = {"bwrap": str(fake_launcher(world, "collect-unconfirmed"))} if case == "isolation" else {}
+    status, found, evidence = run_campaign(world, case, None, inv=inv, **extra)
+    assert status == mh.EXIT_BASELINE and found["first_failure"]["phase"] == "baseline-before"
+    assert len(found["baseline_before"]) == 1 and not found["baseline_before"][0]["ok"]
+    assert "the tests were not started" in found["baseline_before"][0]["detail"]
+    runs = evidence / "baseline-before" / "w0" / "S1"
+    assert (runs / "1-collect" / "launch.json").is_file() and not (runs / "2-tests").exists()
+    assert found["sandboxes"]["launched"] == 3, "preflight, pytest version, collection: no test sandbox"
+    assert not (evidence / "mutants").exists() and "mutants" not in found
+
+
+@needs_bwrap
+def test_an_unconfirmed_sandbox_quarantines_its_scratch_and_fails_the_campaign(world: dict[str, Path]) -> None:
+    pidfile = world["tmp"] / "orphan.pid"
+    mutants = [mutant("FAKE", "if value < low:", "if value > low:  # FAKE-LAUNCH"),
+               mutant("NEXT", "value >= 10", "value > 10")]
+    try:
+        status, found, evidence = run_campaign(world, "orphan", mutants, bwrap=str(fake_launcher(world, "orphan")),
+                                               timeout=6.0, confirmed=False)
+        scratch = world["tmp"] / "sorphan" / "w0"
+        assert b"3599.75" in Path(f"/proc/{pidfile.read_text(encoding='ascii')}/cmdline").read_bytes(), \
+            "the synthetic descendant outlived its killed launcher"
+        assert status == mh.EXIT_FAILED and "quarantined" in found["aborted"]
+        assert found["quarantined"]["w0"]["scratch"] == str(scratch)
+        assert "w0 tests: the harness killed the launcher" in found["quarantined"]["w0"]["reason"]
+        assert found["copies_restored"] == {"w0": False} and found["operator_action_required"]
+        assert str(scratch) in (evidence / "QUARANTINE.md").read_text(encoding="utf-8")
+        assert found["sandboxes"]["launched"] == found["sandboxes"]["confirmed_terminated"] + 1
+        assert found["first_failure"]["kind"] == "integrity" and found["not_executed"] == ["NEXT"]
+        result = by_id(found)["FAKE"]
+        assert result["outcome"] is None and result["execution"] == "interrupted" and "quarantined" in result["detail"]
+        assert (scratch / "h" / "left-by-a-sandbox").read_text(encoding="utf-8") == "still running", "not reset"
+        assert "FAKE-LAUNCH" in (scratch / "r" / "pkg" / "calc.py").read_text(encoding="utf-8"), "not restored"
+        launch = json.loads((evidence / "mutants" / "FAKE" / "2-tests" / "launch.json").read_text(encoding="utf-8"))
+        assert launch["timed_out"] and not launch["terminated"] and "killed the launcher" in launch["termination"]
+    finally:
+        kill_synthetic(pidfile, b"3599.75")
+
+
 @needs_bwrap
 @pytest.mark.parametrize("tests, reason", [
     ("def test_fails():\n    assert False\n", "a failing baseline"),
@@ -1088,28 +1297,58 @@ def test_a_failure_that_persists_after_restoration_is_inconclusive(tmp_path: Pat
 
 
 FAKE_LAUNCHER = '''#!{python}
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 args = sys.argv[1:]
 boot = json.loads(args[-1])
 target = Path(boot.get("cwd", "/nonexistent")) / "pkg" / "calc.py"
 mutated = target.is_file() and b"FAKE-LAUNCH" in target.read_bytes()
-if mutated and any(a.startswith("--junitxml") for a in boot.get("argv", [])):
+direct = "import json, os, sys; a = json.loads(sys.argv[1]); os.execv(a['argv'][0], a['argv'])"   # no confirmation
+if {mode!r} == "collect-unconfirmed" and "--collect-only" in boot.get("argv", []):
+    args[-2] = direct
+elif mutated and any(a.startswith("--junitxml") for a in boot.get("argv", [])):
     if {mode!r} == "exit1":
         sys.exit(1)        # the launcher fails without starting anything (bubblewrap's setup failure status)
-    args[-2] = "import json, os, sys; a = json.loads(sys.argv[1]); os.execv(a['argv'][0], a['argv'])"
+    if {mode!r} == "orphan":
+        if os.fork() == 0:  # a synthetic descendant that outlives its launcher, which the harness kills on timeout
+            os.setsid()
+            null = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(null, fd)
+            os.closerange(3, 4096)
+            (target.parents[2] / "h" / "left-by-a-sandbox").write_text("still running")
+            Path({pidfile!r}).write_text(str(os.getpid()))
+            os.execv("/usr/bin/sleep", ["sleep", "3599.75"])
+        time.sleep(3600)
+    args[-2] = direct
 os.execv("{bwrap}", ["{bwrap}", *args])
 '''
+
+
+def fake_launcher(world: dict[str, Path], mode: str) -> Path:
+    launcher = world["tmp"] / f"fake-{mode}"
+    launcher.write_text(FAKE_LAUNCHER.format(python=sys.executable, mode=mode, pidfile=str(world["tmp"] / "orphan.pid"),
+                                             bwrap=shutil.which("bwrap", path="/usr/bin:/bin")), encoding="utf-8")
+    launcher.chmod(0o755)
+    return launcher
+
+
+def kill_synthetic(pidfile: Path, marker: bytes) -> None:
+    """Kill a synthetic process this test started (only if its command line still carries *marker*)."""
+    if pidfile.is_file():
+        pid = int(pidfile.read_text(encoding="ascii"))
+        try:
+            if marker in Path(f"/proc/{pid}/cmdline").read_bytes():
+                os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 @needs_bwrap
 @pytest.mark.parametrize("mode", ["exit1", "no-confirmation"])
 def test_a_launch_without_established_isolation_is_infrastructure_never_killed(world: dict[str, Path],
                                                                                mode: str) -> None:
-    launcher = world["tmp"] / f"fake-{mode}"
-    launcher.write_text(FAKE_LAUNCHER.format(python=sys.executable, mode=mode,
-                                             bwrap=shutil.which("bwrap", path="/usr/bin:/bin")), encoding="utf-8")
-    launcher.chmod(0o755)
+    launcher = fake_launcher(world, mode)
     kill = mutant("FAKE", "if value < low:", "if value > low:  # FAKE-LAUNCH")
     status, found, evidence = run_campaign(world, mode, [kill, mutant("NEXT", "value >= 10", "value > 10")],
                                            bwrap=str(launcher))
