@@ -199,9 +199,9 @@ def _relative_parts(rel: str) -> tuple[str, ...]:
 
 
 def open_beneath(root: Path, expected: tuple[int, int] | None, rel: str, flags: int) -> int | None:
-    """Open the regular file *rel* below *root*, component by component, never following a symlink; the file must be
-    a regular file of the harness's user with a single link. None when the file itself does not exist (a missing or
-    substituted directory on the way is a ContainmentError)."""
+    """Open the regular file *rel* below *root* component by component, never following a symlink; it must be a regular
+    file of the harness's user with one link. None when the file itself does not exist (a missing or substituted
+    directory on the way is a ContainmentError)."""
     parts = _relative_parts(rel)
     fd = open_dir(root, expected)
     try:
@@ -267,9 +267,8 @@ def _digest_fd(fd: int) -> str:
 
 def tree_state(root: Path, expected: tuple[int, int] | None = None) -> dict[str, str]:
     """Every entry below *root* (directories, files, links), by relative path, in entry_state's format. Nothing is
-    followed: *root* must be a real directory (with *expected*'s identity when given), every directory is entered
-    through its parent's descriptor and must be the one that was listed, and only regular files are opened. A tree
-    that cannot be read this way raises ContainmentError."""
+    followed: *root* must be a real directory (with *expected*'s identity), every directory is entered through its
+    parent's descriptor and must be the one listed, only regular files are opened; otherwise ContainmentError."""
     state: dict[str, str] = {}
     fd = open_dir(root, expected)
     try:
@@ -767,10 +766,10 @@ IMPORT_CHECK = (
 
 
 def _sandbox_collector() -> None:  # pragma: no cover - runs inside the sandbox
-    """Collect (pytest --collect-only, the arguments in argv[2:]) and write every collected item's node id and the
-    test identity its JUnit report entry would carry, computed by the installed pytest's own functions, as JSON to
-    argv[1]. Running pytest.main here instead of `python -m pytest` changes nothing pytest sees (sys.path[0] is the
-    working directory either way); a difference could only make the baseline's identity check fail, never pass."""
+    """Collect (pytest --collect-only, arguments argv[2:]) and write each item's node id and the identity its JUnit
+    entry would carry, computed by the installed pytest's own functions, as JSON to argv[1]. pytest.main sees what
+    `python -m pytest` would (sys.path[0] is the working directory); a difference could only fail the baseline's
+    identity check."""
     # pylint: disable=import-outside-toplevel,reimported
     import json as _json
     import os as _os
@@ -859,9 +858,9 @@ class RunRecord:  # pylint: disable=too-many-instance-attributes
 
 @contextlib.contextmanager
 def _signals_deferred() -> Any:
-    """In the main thread: SIGINT and SIGTERM arriving inside the block are handled when it ends (R6), so that an
-    interruption can never fall between starting a sandbox and registering it. Elsewhere a no-op: Python runs signal
-    handlers in the main thread only."""
+    """In the main thread, SIGINT and SIGTERM arriving inside the block are handled when it ends (R6): an interruption
+    never falls between starting a sandbox and registering it. Elsewhere a no-op (Python handles signals in the main
+    thread only)."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -882,9 +881,9 @@ def _signals_deferred() -> Any:
 
 
 class Registry:
-    """Every sandbox of the campaign, by the worker (scratch directory) that owns it: the running ones, so that a stop
-    can kill all of them, and whether each launched one is confirmed terminated. Starting and registering a sandbox
-    and the stop transition (close) take the same lock: once close has returned, no sandbox starts (R6)."""
+    """Every sandbox of the campaign by the scratch directory that owns it: the running ones, killed by a stop, and
+    whether each is confirmed terminated. Launch and stop (close) take the same lock: no sandbox starts after close
+    (R6)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -894,20 +893,22 @@ class Registry:
         self.launched = 0
         self.terminated = 0
 
-    def launch(self, owner: str, start: Callable[[], Any]) -> Any:
-        """Start a sandbox (*start*) and register it for *owner*, unless the campaign is stopping (Aborted)."""
+    def launch(self, owner: str, start: Callable[[Callable[[Any], None]], Any]) -> Any:
+        """Start a sandbox for *owner* unless the campaign is stopping (Aborted). *start* receives the registration and
+        calls it the moment the sandbox's process exists, before any initialization that could fail (R5.1)."""
+        def register(item: Any) -> None:
+            self._live[item] = owner
+            self.launched += 1
         with self._lock, _signals_deferred():
             if self.closed:
                 raise Aborted("the campaign is stopping: no new sandbox is started")
-            item = start()
-            self._live[item] = owner
-            self.launched += 1
-        return item
+            return start(register)
 
-    def discard(self, item: Any, label: str, terminated: bool, basis: str) -> None:
-        """Forget a finished sandbox and record whether (and how) its termination was confirmed."""
+    def discard(self, item: Any, owner: str, label: str, terminated: bool, basis: str) -> None:
+        """Forget a finished sandbox, recording how its termination was confirmed (counting one never registered)."""
         with self._lock:
-            owner = self._live.pop(item, "?")
+            if self._live.pop(item, None) is None:
+                self.launched += 1
             if terminated:
                 self.terminated += 1
             else:
@@ -923,8 +924,8 @@ class Registry:
             item.abort()
 
     def blocking(self, owner: str) -> str | None:
-        """Why *owner*'s scratch directory may not be touched: a sandbox of it is still registered, or one's
-        termination was not confirmed. Independent of the worker's thread (R5)."""
+        """Why *owner*'s scratch directory may not be touched (a registered or unconfirmed sandbox), whatever its
+        thread."""
         with self._lock:
             running = sum(1 for o in self._live.values() if o == owner)
             found = [f"running: {running} sandbox(es)"] if running else []
@@ -938,22 +939,30 @@ class Registry:
                     "running": len(self._live), "unconfirmed": [text for _, text in self._unconfirmed]}
 
 
-class _Launch:
-    """One bubblewrap process: its status report, its sandbox's verified pidfd, and its termination."""
+class _Launch:  # pylint: disable=too-many-instance-attributes
+    """One bubblewrap process: its status report, its sandbox's verified pidfd, and its termination. Its readers start
+    on the pipes before the process exists, so that only the registration follows Popen (R5.1)."""
 
-    def __init__(self, proc: subprocess.Popen[bytes], status_fd: int, conf_fd: int) -> None:
-        self.proc, self.records, self.confirmation = proc, [], b""
-        self.lock = threading.Lock()
-        self.aborted = False
-        self.signalled = False      # the harness killed the launcher: its exit then proves nothing about its sandbox
-        self.init_gone = False      # the reported init no longer existed when its pidfd was opened
+    def __init__(self, status_fd: int, conf_fd: int) -> None:
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.records: list[dict[str, Any]] = []
+        self.confirmation, self.lock = b"", threading.Lock()
+        # aborted: killed by the campaign's stop; signalled: the harness killed the launcher (its exit then proves
+        # nothing); init_gone: the reported init no longer existed; status_closed: every writer closed the channel
+        self.aborted = self.signalled = self.init_gone = self.status_closed = False
+        self.settled: tuple[bool, str] | None = None
         self.pidfd: int | None = None
         self.child_pid: int | None = None
         self.pid_namespace = ""
-        self._threads = [threading.Thread(target=self._status, args=(status_fd,), daemon=True),
-                         threading.Thread(target=self._confirm, args=(conf_fd,), daemon=True)]
-        for thread in self._threads:
-            thread.start()
+        self._threads = [threading.Thread(target=target, args=(fd,), daemon=True)
+                         for target, fd in ((self._status, status_fd), (self._confirm, conf_fd))]
+        for index, thread in enumerate(self._threads):
+            try:
+                thread.start()
+            except BaseException:
+                for fd in (status_fd, conf_fd)[index:]:   # not owned by a started reader (one ends at end of file)
+                    os.close(fd)
+                raise
 
     def _status(self, fd: int) -> None:
         decoder, buffer = json.JSONDecoder(), ""
@@ -969,6 +978,7 @@ class _Launch:
                     self.records.append(obj)
                     if "child-pid" in obj and self.pidfd is None:
                         self._open_pidfd(obj)
+        self.status_closed = True
 
     def _open_pidfd(self, obj: dict[str, Any]) -> None:
         """A pidfd for the sandbox's init, verified to be the process in the namespace bubblewrap reported."""
@@ -1003,7 +1013,7 @@ class _Launch:
                     signal.pidfd_send_signal(self.pidfd, signal.SIGKILL)
                 except OSError:
                     pass
-        if self.proc.returncode is None:
+        if self.proc is not None and self.proc.returncode is None:
             self.signalled = True
             self.proc.kill()
 
@@ -1013,15 +1023,15 @@ class _Launch:
         self.kill()
 
     def finish(self, deadline: float) -> tuple[bool, str]:
-        """Wait for the readers; whether the sandbox is confirmed terminated, and the evidence (R5). Only positive
-        evidence counts: 'pidfd' (the verified pidfd of its init became readable; a PID namespace's init cannot finish
-        exiting before the kernel has killed and reaped every other process of the namespace); 'init gone' (the
-        reported init no longer existed); 'exit-code' (bubblewrap writes it once the init has exited); 'no sandbox'
-        (bubblewrap ended by itself, never signalled, and its status channel closed without reporting the sandbox it
-        reports as soon as it creates it). A killed launcher confirms nothing; nor would a /proc scan (namespace inodes
-        are reused)."""
+        """Wait for the readers; whether the sandbox is confirmed terminated, and the evidence (R5), positive only:
+        'pidfd' (its init's verified pidfd became readable: a PID namespace's init exits only after every other process
+        of it was killed and reaped), 'init gone', 'exit-code' (written once the init has exited), or 'no sandbox'
+        (bubblewrap ended by itself, never signalled, its status channel closed, no sandbox reported). A killed launcher
+        confirms nothing; nor would a /proc scan (namespace inodes are reused)."""
         for thread in self._threads:
             thread.join(max(0.1, deadline - time.monotonic()))
+        if self.signalled:          # being stopped: an init reported only after the kill is killed through its pidfd
+            self.kill()
         with self.lock:
             pidfd, self.pidfd = self.pidfd, None
         if pidfd is not None:
@@ -1034,8 +1044,8 @@ class _Launch:
                 os.close(pidfd)
         if self.init_gone or any("exit-code" in r for r in self.records):
             return True, "init gone" if self.init_gone else "exit-code"
-        ended = self.proc.poll() is not None and self.proc.returncode >= 0 and not self.signalled
-        if ended and not self._threads[0].is_alive() and not any("child-pid" in r for r in self.records):
+        ended = self.proc is not None and self.proc.poll() is not None and self.proc.returncode >= 0
+        if ended and not self.signalled and self.status_closed and not any("child-pid" in r for r in self.records):
             return True, "no sandbox"
         return False, ("the harness killed the launcher and never saw the sandbox's init exit" if self.signalled
                        else "the sandbox's init was never seen to exit")
@@ -1053,8 +1063,8 @@ class Sandbox:
         self.quarantined: str | None = None                  # why this scratch directory is never touched again
 
     def quarantine(self, reason: str) -> None:
-        """R5: a sandbox of this directory is not confirmed terminated. Nothing below the directory is inspected,
-        restored, rebuilt or removed by this harness any more; the operator has to establish termination."""
+        """R5: a sandbox of this directory is not confirmed terminated: nothing below it is ever touched by the
+        harness."""
         if self.quarantined is None:
             self.quarantined = reason
 
@@ -1068,13 +1078,17 @@ class Sandbox:
                 "XDG_RUNTIME_DIR": f"{home}/.run", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CEILING_DIRECTORIES": str(self.dir),
                 "PWD": str(self.copy)}   # bubblewrap sets PWD itself (--chdir); every run starts in the copy
 
-    def invisible(self) -> list[str]:
-        """Paths no sandboxed process may see: the protected paths."""
-        return [str(p) for p in self.plan.protected]
+    def untouchable(self) -> str | None:
+        """Why nothing below this directory may be touched: its quarantine, or an unconfirmed or still registered
+        sandbox."""
+        blocked = self.registry.blocking(self.dir.name)
+        if blocked:
+            self.quarantine(blocked)
+        return self.quarantined
 
     def stray(self) -> list[str]:
         """Entries a run left in the worker directory itself (only the scratch parts belong there)."""
-        if self.quarantined:
+        if self.untouchable():
             raise IntegrityError(f"{self.dir} is quarantined: {self.quarantined}")
         fd = open_dir(self.dir, self.identities.get("."))
         try:
@@ -1088,9 +1102,9 @@ class Sandbox:
         self.identities["."] = identity(self.dir.lstat())
 
     def own_directory(self) -> list[str]:
-        """Problems of the worker directory itself: it must still be the directory the harness created, with its
-        owner and mode, and not quarantined. Otherwise nothing below it is ever read, written or removed."""
-        if self.quarantined:
+        """Problems of the worker directory itself (replaced, owner or mode changed, untouchable): nothing below is
+        touched."""
+        if self.untouchable():
             return [f"quarantined: {self.quarantined}"]
         try:
             info = self.dir.lstat()
@@ -1105,8 +1119,7 @@ class Sandbox:
 
     def containment(self) -> list[str]:
         """After a run whose sandbox is confirmed terminated: every scratch part must still be the real directory the
-        harness created (the basetemp, which pytest itself removes and recreates, may be any real directory or
-        absent). A symlink, a special file or a replaced directory is a containment violation."""
+        harness created (the basetemp may be absent: pytest recreates it); anything else is a containment violation."""
         problems = self.own_directory()
         if problems:
             return problems
@@ -1125,8 +1138,8 @@ class Sandbox:
         return problems
 
     def reset(self) -> None:
-        """Fresh, empty HOME, basetemp, JUnit, /tmp and /dev/shm for the next run; strays are removed. Nothing is
-        followed (remove_entry), and nothing is touched when the worker directory itself is not the harness's."""
+        """Fresh, empty HOME, basetemp, JUnit, /tmp and /dev/shm; strays removed; nothing followed or touched if
+        untouchable."""
         problems = self.own_directory()
         if problems:
             raise IntegrityError(f"{self.dir}: {problems[0]}; nothing below it is touched")
@@ -1140,7 +1153,7 @@ class Sandbox:
 
     def read_scratch(self, name: str) -> bytes | None:
         """A file the sandbox wrote into <scratch>/j (a report), read without following anything (read_beneath)."""
-        if self.quarantined:
+        if self.untouchable():
             raise IntegrityError(f"{self.dir} is quarantined: {self.quarantined}")
         return read_beneath(self.dir, self.identities.get("."), f"j/{name}")
 
@@ -1181,56 +1194,54 @@ class Sandbox:
 
     def run(self, kind: str, argv: list[str], *, cwd: Path, timeout: float, enforce: bool = True,
             launcher_env: dict[str, str] | None = None) -> RunRecord:
-        """Run *argv* in a fresh sandbox; kill and reap it on timeout or when the campaign stops; verify the launch
-        (see verify_launch). The scratch directory is not examined here (Worker.execute does, once the sandbox is
-        confirmed terminated)."""
+        """Run *argv* in a fresh sandbox, killed and reaped on timeout or stop, its launch verified (verify_launch); the
+        scratch directory is examined only by Worker.execute, once the sandbox is confirmed terminated."""
         if self.registry.closed:      # early; Registry.launch decides under its lock
             raise Aborted("the campaign is stopping: no new sandbox is started")
         record, label = RunRecord(kind, argv, env=self.env()), f"{self.dir.name} {kind}"
         self.reset()
         nonce, box = secrets.token_hex(16), []
 
-        def start() -> _Launch:
+        def start(register: Callable[[Any], None]) -> _Launch:
             conf_r, conf_w = os.pipe()
             status_r, status_w = os.pipe()
             boot = {"argv": argv, "cwd": str(cwd), "enforce": enforce, "env_keys": sorted(self.env()), "fd": conf_w,
-                    "host_ns": self.plan.host_ns, "invisible": self.invisible(), "nonce": nonce, "uid": os.getuid()}
+                    "host_ns": self.plan.host_ns, "invisible": [str(p) for p in self.plan.protected], "nonce": nonce,
+                    "uid": os.getuid()}
             command = self.command(cwd, status_w, boot)
             record.sandbox_argv = [*command[:-2], f"<bootstrap sha256={sha256(BOOTSTRAP.encode())}>", "<arguments>"]
             try:
-                proc = subprocess.Popen(  # pylint: disable=consider-using-with  # reaped by run/_stop
+                box.append(_Launch(status_r, conf_r))      # its readers start before the process exists
+                box[0].proc = subprocess.Popen(  # pylint: disable=consider-using-with  # reaped by run/_stop
                     command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     pass_fds=(conf_w, status_w), env=launcher_env or {"PATH": SYSTEM_PATH}, start_new_session=True)
-            except OSError:
-                os.close(conf_r)
-                os.close(status_r)
-                raise
-            finally:
+                register(box[0])                          # accounted for the moment the process exists (R5.1)
+            finally:                                      # the readers see end of file once the launcher has gone
                 os.close(conf_w)
                 os.close(status_w)
-            box.append(_Launch(proc, status_r, conf_r))
             return box[0]
         started = time.monotonic()
         try:
             launch = self.registry.launch(self.dir.name, start)
-        except OSError as exc:        # Popen failed: nothing was started
-            record.problems = [f"the launcher could not be started: {exc}"]
-            return record
-        except BaseException:         # an interruption delivered right after the registration (_signals_deferred)
-            if box:
-                self._stop(box[0])
-                self._confirm(box[0], label)
-            raise
-        try:
-            record.stdout, record.stderr = launch.proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            record.timed_out = True
-            record.stdout, record.stderr = self._stop(launch)
-        except BaseException:         # interrupted: the sandbox is stopped and settled before the interruption goes on
-            self._stop(launch)
-            self._confirm(launch, label)
-            raise
-        terminated, record.termination = self._confirm(launch, label)
+            try:
+                record.stdout, record.stderr = launch.proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                record.timed_out = True
+                record.stdout, record.stderr = self._stop(launch)
+            terminated, record.termination = self._confirm(launch, label)
+        except BaseException as exc:  # settled, then re-raised (as IntegrityError) or reported
+            started_ok = bool(box) and box[0].proc is not None
+            if not started_ok and isinstance(exc, OSError):
+                record.problems = [f"the launcher could not be started: {exc}"]
+                return record
+            if started_ok:
+                with contextlib.suppress(Exception):   # stopped, then confirmed terminated or quarantined
+                    self._settle(box[0], label)
+            if isinstance(exc, (HarnessError, Aborted)) or not isinstance(exc, Exception):
+                raise
+            state = f"quarantined: {self.quarantined}" if self.quarantined else "its termination is confirmed"
+            state = f"after its launcher started: {state}" if started_ok else "nothing was started"
+            raise IntegrityError(f"{label}: {type(exc).__name__}: {exc}; {state}") from exc
         record.seconds = round(time.monotonic() - started, 3)
         record.returncode, record.launcher = launch.proc.returncode, launch.records
         record.confirmation = launch.confirmation.decode(errors="replace")
@@ -1247,14 +1258,29 @@ class Sandbox:
         except subprocess.TimeoutExpired:
             return b"", b""
 
+    def _settle(self, launch: _Launch, label: str) -> None:
+        """A run that failed after its launcher started: stopped, then confirmed or quarantined (_confirm decides:
+        R5.1)."""
+        try:
+            if launch.settled is None:
+                self._stop(launch)
+        finally:
+            self._confirm(launch, label)
+
     def _confirm(self, launch: _Launch, label: str) -> tuple[bool, str]:
-        """Whether the sandbox is confirmed terminated (_Launch.finish); it is unregistered either way, and this
-        scratch directory is quarantined when it is not (R5)."""
-        terminated, basis = False, "not examined"
+        """Whether the sandbox is confirmed terminated (_Launch.finish), decided once; it is unregistered either way,
+        and this scratch directory is quarantined when it is not, also when the decision itself fails (R5)."""
+        if launch.settled is not None:
+            return launch.settled
+        terminated, basis = False, "termination handling failed"
         try:
             terminated, basis = launch.finish(time.monotonic() + 30)
+        except BaseException as exc:
+            basis = f"termination handling failed: {type(exc).__name__}: {exc}"
+            raise
         finally:
-            self.registry.discard(launch, label, terminated, basis)
+            launch.settled = (terminated, basis)
+            self.registry.discard(launch, self.dir.name, label, terminated, basis)
             if not terminated:
                 self.quarantine(f"{label}: {basis} (launcher pid {launch.proc.pid}, sandbox init pid "
                                 f"{launch.child_pid}, {launch.pid_namespace or 'no namespace reported'})")
@@ -1668,9 +1694,8 @@ def identity_problems(collected: list[list[str]], executed: frozenset[str]) -> l
 
 
 def collection_problems(collected: RunRecord, expected: frozenset[str] | None) -> list[str]:
-    """R7: a baseline collection must have ended normally in a verified sandbox without any file system change, with
-    a valid record of unique test identities (equal to the first baseline's, once there is one), before any test
-    run starts."""
+    """R7: before any test run, a baseline collection must have ended normally in a verified sandbox without file system
+    changes, with a valid record of unique identities (equal to the first baseline's, once there is one)."""
     problems = []
     if collected.returncode != 0 or run_signals(collected):
         problems.append(f"exit {collected.returncode}, {run_signals(collected) or 'no infrastructure signal'}"
@@ -1694,9 +1719,8 @@ class Worker:
         self.pristine: dict[str, str] = {}
 
     def build(self) -> None:
-        """(Re)build the copy from the original repository, verified against the campaign's source manifest (and,
-        when rebuilt, against the first build). Only inside the worker directory the harness created, and only while
-        none of this worker's sandboxes runs."""
+        """(Re)build the copy from the original repository, verified against the source manifest (and the first build),
+        only inside the worker directory the harness created and only while none of this worker's sandboxes runs."""
         if "." not in self.sandbox.identities:
             self.sandbox.create()
         problems = self.sandbox.own_directory()
@@ -1722,8 +1746,9 @@ class Worker:
         return ["-p", "no:cacheprovider", "-q", "-rfEsx", "--color=no", f"--basetemp={self.sandbox.basetemp}"]
 
     def _deselect(self, exclusions: bool = True) -> list[str]:
-        return [arg for entry in self.campaign.inventory_exclusions for arg in ("--deselect", entry.subject)] \
-            if exclusions else []
+        inventory = self.campaign.inventory
+        return [arg for entry in inventory.exclusions for arg in ("--deselect", entry.subject)] \
+            if exclusions and inventory else []
 
     def pytest_argv(self, selection: tuple[str, ...]) -> list[str]:
         """The pytest command: no bytecode, no cache provider, the worker's own basetemp and JUnit report."""
@@ -1737,10 +1762,10 @@ class Worker:
 
     def execute(self, kind: str, argv: list[str], expected: dict[str, str], where: Path,
                 **kwargs: Any) -> RunRecord:
-        """One sandboxed run in the copy. Only once its sandbox is confirmed terminated (otherwise the scratch is
-        never touched and the campaign stops): the containment check of the scratch directory, the copy's state
-        against *expected*, the reports read without following anything, and the evidence. A changed copy is
-        rebuilt; a run killed by the campaign's stop raises Aborted after its evidence is kept."""
+        """One sandboxed run in the copy; only once its sandbox is confirmed terminated (else the directory is
+        quarantined and the campaign stops): the containment check, the copy's state against *expected*, the reports
+        (never followed) and the evidence. A changed copy is rebuilt; a run killed by the campaign's stop raises Aborted
+        (evidence kept)."""
         run = self.sandbox.run(kind, argv, cwd=self.sandbox.copy, timeout=self.campaign.setup.config.timeout,
                                **kwargs)
         files: dict[str, bytes] = {}
@@ -1777,10 +1802,6 @@ class Worker:
             raise Aborted(f"{self.dir.name} {kind} was killed by the campaign's stop")
         return run
 
-    def preflight(self, where: Path) -> dict[str, Any]:
-        """The four isolation canaries (plus AF_UNIX and the launch confirmation), before any mutant."""
-        return run_preflight(self, where)
-
     def import_check(self, rel: str, expected: dict[str, str], where: Path) -> RunRecord:
         """Import the module of *rel* from the copy inside the sandbox (exit 3 when the import raised)."""
         module, root = module_name(self.sandbox.copy, rel)
@@ -1789,10 +1810,10 @@ class Worker:
 
     def baseline(self, label: str, selections: dict[str, tuple[str, ...]],
                  modules: list[str]) -> list[dict[str, Any]]:
-        """Rule 3/7, D6 and R4: every selection must collect at least one test, run completely and pass entirely (no
-        failure, error or skip), with executed test identities equal to the collected ones and, after the first
-        baseline, to the first baseline's; every mutated module must import unmutated. Stops at the first failed
-        check (the campaign then stops: R3); a failed collection is never followed by the test run (R7)."""
+        """Rule 3/7, D6, R4, R7: every selection must collect (validated before the test run starts), run completely and
+        pass entirely (no failure, error or skip) with executed identities equal to the collected ones and to the first
+        baseline's; every mutated module must import unmutated. Stops at the first failed check (then the campaign:
+        R3)."""
         results = []
         for name, selection in selections.items():
             where = self.campaign.evidence / label / f"w{self.index}" / name
@@ -1827,9 +1848,6 @@ class Worker:
                 return results
         return results
 
-    def mutant(self, mutant: Mutant) -> dict[str, Any]:
-        """Apply, verify, import-check, test (twice for a kill candidate), restore, and re-run on the restored copy."""
-        return run_mutant(self, mutant)
 
 
 def run_signals(run: RunRecord) -> list[str]:
@@ -2112,12 +2130,10 @@ def _repeat(worker: Worker, mutant: Mutant, expected: dict[str, str], where: Pat
 
 
 def _restore(worker: Worker, mutant: Mutant, original: bytes, mutated: dict[str, str]) -> str:
-    """Rule 6 and R2: the original is written back only when the copy is exactly the mutated copy (every directory
-    the harness's, no substituted path), through read/write_beneath, and verified by hash and by the whole copy.
-    Any other state of the copy (a run changed it, a path was substituted) is not written to: the copy is rebuilt
-    from the original repository. A restoration that cannot be verified stops the campaign. A quarantined copy is
-    not even inspected (R5)."""
-    if worker.sandbox.quarantined:
+    """Rule 6, R2 and R5: the original is written back (read/write_beneath; verified by hash and whole copy) only into
+    the exactly mutated copy, any other state is rebuilt from the original repository, and an unverifiable restoration
+    stops the campaign. An untouchable copy (quarantined, or its sandbox unconfirmed) is not even inspected."""
+    if worker.sandbox.untouchable():
         return "quarantined"
     state = worker.copy_state()
     if state == worker.pristine:
@@ -2184,11 +2200,6 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
                          support=self.setup.scratch / "s", socket_reserve=config.socket_reserve,
                          host_ns=host_namespaces(), weaken=frozenset(config.weaken))
 
-    @property
-    def inventory_exclusions(self) -> tuple[Entry, ...]:
-        """The inventory's documented test exclusions (deselected in every run)."""
-        return self.inventory.exclusions if self.inventory else ()
-
     def keep(self, where: Path, run: RunRecord, files: dict[str, bytes]) -> None:
         """Rule 8: a run's command, output, launcher status, confirmation, reports (*files*: the bytes the harness
         read safely, never a path into the scratch) and file system changes."""
@@ -2209,9 +2220,8 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
             self.timing["runs"][str(where.relative_to(self.evidence))] = run.seconds
 
     def fail(self, failure: dict[str, Any]) -> None:
-        """R3: the first infrastructure, integrity or harness failure stops the campaign: it is kept as THE first
-        failure, no further mutant is scheduled and no new sandbox starts, and every running sandbox is killed (its
-        run is then reported as interrupted, never judged). There is no retry."""
+        """R3: the first infrastructure, integrity or harness failure is kept, no further mutant or sandbox starts, and
+        every running sandbox is killed (its run reported as interrupted, never judged). There is no retry."""
         with self.lock:
             if self.first_failure is None:
                 self.first_failure = failure
@@ -2279,7 +2289,7 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
             worker.build()
         record["preflight"] = {}
         for worker in workers:      # R3: the first failed preflight stops; no further sandbox starts
-            found = worker.preflight(self.evidence / "preflight" / f"w{worker.index}")
+            found = run_preflight(worker, self.evidence / "preflight" / f"w{worker.index}")
             write_json(self.evidence / "preflight" / f"w{worker.index}" / "preflight.json", found)
             record["preflight"][f"w{worker.index}"] = {
                 "passed": found["passed"], "classes": {k: {"ok": v["ok"]} for k, v in found["classes"].items()},
@@ -2390,9 +2400,8 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
             raise HarnessError(f"excluded tests that the selections do not collect: {missing}", EXIT_BASELINE)
 
     def _run_workers(self, workers: list[Worker], mutants: list[Mutant]) -> None:
-        """The workers take mutants from one queue until it is empty or the campaign stops (R3: any INFRASTRUCTURE
-        outcome, integrity failure or harness exception stops it; see fail). Mutants never started are reported as
-        not executed (in _finish)."""
+        """The workers take mutants from one queue until it is empty or the campaign stops (R3, see fail); mutants never
+        started are reported as not executed (_finish)."""
         work: queue.Queue[Mutant] = queue.Queue()
         for mutant in mutants:
             work.put(mutant)
@@ -2406,7 +2415,7 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
                     return
                 started, failure = time.monotonic(), None
                 try:
-                    result = worker.mutant(mutant)
+                    result = run_mutant(worker, mutant)
                 except IntegrityError as exc:
                     result = {**mutant.record(), "outcome": None, "execution": "interrupted",
                               "infrastructure_class": None, "detail": f"integrity failure: {exc}", "runs": []}
@@ -2436,10 +2445,9 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
                 thread.join(0.5)
 
     def _verify_copies(self) -> dict[str, bool]:
-        """Every copy must equal its pristine state, also after a stop or an abort; a copy that does not (its
-        restoration was interrupted) is rebuilt and verified again. A copy is not touched (and not restored) while
-        its worker's thread runs, and never when a sandbox of its scratch directory is still registered or not
-        confirmed terminated: the registry, not the thread, decides (R5); such a directory is quarantined."""
+        """Every copy must equal its pristine state, also after a stop (else it is rebuilt and verified again), except
+        while its thread runs or when it is untouchable (quarantined, or its sandbox unconfirmed: the registry decides,
+        R5)."""
         restored = {}
         alive = {index for index, thread in enumerate(self.threads) if thread.is_alive()}
         for worker in self.workers:
@@ -2471,7 +2479,7 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
             self.results.setdefault(mutant.id, {**mutant.record(), "outcome": None, "execution": "not-executed",
                                                 "infrastructure_class": None, "runs": [],
                                                 "detail": "not executed: the campaign stopped before it started"})
-        if self.workers and "copies_restored" not in record:
+        if self.workers:       # after all sandbox activity: a later quarantine overrides an earlier verification (R5.2)
             record["copies_restored"] = self._verify_copies()
         record["sandboxes"] = self.registry.summary()
         self._quarantine_record()
@@ -2536,16 +2544,15 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
 
 
     def _quarantine_record(self) -> None:
-        """R5: quarantined scratch directories, with their reasons, in the results and in QUARANTINE.md (the evidence,
-        never the scratch directory). The operator's procedure is in mutation-testing.md ("Quarantine")."""
+        """R5: quarantined scratch directories with their reasons in the results and in QUARANTINE.md (in the evidence,
+        never the scratch directory); the operator's procedure: mutation-testing.md, "Quarantine"."""
         quarantined = {f"w{w.index}": {"scratch": str(w.dir), "reason": w.sandbox.quarantined}
                        for w in self.workers if w.sandbox.quarantined}
         if quarantined:
             self.record.update(quarantined=quarantined, operator_action_required="see QUARANTINE.md")
-            lines = ["# Operator action required: sandbox termination not established", "",
-                     "Not inspected, restored, rebuilt or removed by the harness; the copies are NOT restored. "
-                     "Establish that no process uses a directory before removing it (mutation-testing.md, Quarantine).",
-                     "",
+            lines = ["# Operator action required: sandbox termination not established\n\nNot inspected, restored, "
+                     "rebuilt or removed by the harness; the copies are NOT restored. Establish that no process uses a "
+                     "directory before removing it (mutation-testing.md, Quarantine).\n",
                      *(f"- {key}: `{entry['scratch']}`: {entry['reason']}" for key, entry in quarantined.items())]
             (self.evidence / "QUARANTINE.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -2633,9 +2640,8 @@ def check_inventory(repo: Path, inventory: Inventory) -> dict[str, Any]:
 
 
 def junit_identity(nodeid: str) -> str:
-    """The test identity pytest's JUnit report gives the node id *nodeid* (pytest 9's mangle_test_address). The
-    campaigns themselves take identities from pytest inside the sandbox; this host-side equivalent only matches the
-    node ids that exclusions and coverage reductions name to recorded identities (a mismatch can only refuse)."""
+    """The test identity pytest's JUnit report gives the node id *nodeid* (pytest 9's mangle_test_address); used only to
+    match declared exclusions and coverage reductions (a mismatch can only refuse)."""
     path, sep, tail = nodeid.partition("::")
     names = [re.sub(r"\.py$", "", path.replace("/", "."))]
     if sep:
@@ -2664,9 +2670,8 @@ def mutation_edit(target: str, replacement: str) -> list[list[str]]:
 
 
 def change_kind(was: dict[str, Any], now: dict[str, Any]) -> str | None:
-    """How an active mutant's definition changed between two campaigns: None (unchanged), 'moved' (another file or
-    indentation only), 'retargeted' (another target with the same edit) or 'changed' (another edit: changed mutation
-    semantics, for example an easier replacement)."""
+    """How an active mutant's definition changed: None, 'moved' (another file or indentation only), 'retargeted'
+    (another target, the same edit) or 'changed' (another edit: changed mutation semantics)."""
     def dedent(text: str) -> str:
         return "\n".join(line.strip() for line in text.splitlines())
     if all(was[key] == now[key] for key in ("file", "target", "replacement")):
@@ -2680,9 +2685,8 @@ def change_kind(was: dict[str, Any], now: dict[str, Any]) -> str | None:
 
 def _results_problems(name: str, result: dict[str, Any],
                       raw: bytes | None) -> tuple[list[str], Inventory | None, dict[str, dict[str, Any]]]:
-    """A campaign's results as a basis for a comparison: acceptable evidence, unique and well-formed mutant ids,
-    definitions equal to the inventory the results name (verified by its hash), and outcomes, kill set and counts
-    that agree."""
+    """A campaign's results as a basis for a comparison: acceptable evidence, unique well-formed ids, definitions equal
+    to the inventory they name (by hash), and outcomes, kill set and counts that agree."""
     if result.get("schema") != RESULTS_SCHEMA:
         return [f"the {name} file is not a {RESULTS_SCHEMA} result"], None, {}
     problems = []
@@ -2774,10 +2778,9 @@ def _approved(subject: str, entries: list[Entry], removed_suite: bool = False) -
 
 def compare(before: dict[str, Any], after: dict[str, Any],
             inventories: tuple[bytes | None, bytes | None] = (None, None)) -> dict[str, Any]:
-    """R1 (review) and R6/MC3, as specified in mutation-testing.md ("Comparison"): both results verified against
-    their inventories (embedded, or *inventories*, by hash); strictly equivalent inventories (a changed file, target
-    or replacement needs `retargets.from` and a reason, a changed edit also an approval; status changes listed);
-    preserved coverage (removed suites, lost tests and new exclusions need an approval); kill set after ⊇ before."""
+    """R1 (review) and R6/MC3, as specified in mutation-testing.md ("Comparison"): both results verified against their
+    inventories (embedded or *inventories*, by hash); strictly equivalent inventories; preserved coverage; kill set
+    after ⊇ before."""
     problems: list[str] = []
     old = _Side.of("before", before, inventories[0], problems)
     new = _Side.of("after", after, inventories[1], problems)
