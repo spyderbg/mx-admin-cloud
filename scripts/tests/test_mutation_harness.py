@@ -1,9 +1,12 @@
 """scripts/mutation_harness.py on synthetic Git repositories in tmp_path (no Coordinator code).
 
-The pure parts (inventory, JUnit parsing, launch verification, classification, comparison, configuration checks) are
-tested directly. The campaigns run the real harness in real bubblewrap sandboxes: one campaign carries a mutant for
-every outcome and infrastructure class, further campaigns cover failing and incomplete baselines, a failure that
-persists after restoration, fake launchers, deliberately weakened isolation, and a changed original repository.
+The pure parts (inventory, JUnit parsing, launch verification, classification, the access to sandbox-writable paths,
+test identities, comparison, configuration checks) are tested directly. The campaigns run the real harness in real
+bubblewrap sandboxes: one campaign carries a mutant for every outcome that lets a campaign continue; one campaign per
+infrastructure class shows that the first infrastructure failure stops the campaign; further campaigns cover that stop
+with parallel workers, sandbox-substituted paths (containment), failing, incomplete and inconsistent baselines, a
+failure that persists after restoration, fake launchers, deliberately weakened isolation, and a changed original
+repository. Every path a sandbox redirects the harness to is a synthetic decoy in tmp_path.
 """
 
 # pylint: disable=missing-function-docstring,redefined-outer-name
@@ -18,10 +21,12 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
+from _pytest.junitxml import bin_xml_escape, mangle_test_address
 
 import mutation_harness as mh
 
@@ -44,6 +49,7 @@ DELAY = 0
 OPTIONAL = False
 BROKEN_FIXTURE = False
 LONG_SOCKET = False
+ESCAPE = ""
 
 
 def clamp(value, low, high):
@@ -80,7 +86,9 @@ def side_effects(root):
 CONFTEST = '''import ctypes
 import os
 import resource
+import shutil
 import signal
+from pathlib import Path
 
 import pytest
 
@@ -102,7 +110,40 @@ def pytest_collection_finish(session):
         raise RuntimeError("mutant: internal error")
 
 
+def escape(config, kind, decoy):
+    """After the report is written: substitute a path that the harness reads, restores or removes afterwards."""
+    report = Path(config.option.xmlpath)
+    scratch = report.parents[1]
+    if kind == "links":   # inside the sandbox's own HOME and /tmp: removed later, never followed
+        os.symlink(decoy, Path(os.environ["HOME"]) / "escape")
+        os.symlink(decoy, "/tmp/escape")
+    elif kind == "report-dir":
+        shutil.rmtree(report.parent)
+        os.symlink(decoy, report.parent)
+    elif kind == "report-file":
+        report.unlink()
+        os.symlink(f"{decoy}/report.xml", report)
+    elif kind == "report-fifo":
+        report.unlink()
+        os.mkfifo(report)
+    elif kind == "parent":
+        shutil.rmtree(scratch / "r" / "pkg")
+        os.symlink(f"{decoy}/pkg", scratch / "r" / "pkg")
+    elif kind == "root":
+        shutil.rmtree(scratch / "r")
+        os.symlink(decoy, scratch / "r")
+    elif kind == "root-swap":     # the same content in another directory
+        shutil.copytree(scratch / "r", scratch / "r.new", symlinks=True)
+        shutil.rmtree(scratch / "r")
+        os.rename(scratch / "r.new", scratch / "r")
+    elif kind == "scratch-part":
+        shutil.rmtree(scratch / "h")
+        os.symlink(decoy, scratch / "h")
+
+
 def pytest_unconfigure(config):
+    if calc.ESCAPE:
+        escape(config, *calc.ESCAPE.split("|", 1))
     if calc.CRASH:   # after the JUnit report is complete; never a core dump or a crash report on the host
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
@@ -161,6 +202,9 @@ FILES = {"pkg/__init__.py": "", "pkg/calc.py": CALC, "tests/conftest.py": CONFTE
          "tests/test_nested.py": "def test_nested():\n    assert True\n", ".gitignore": "__pycache__/\n*.log\n"}
 SUITE = ["tests/test_calc.py"]
 EXCLUDED = "tests/test_calc.py::test_excluded_example"
+MARKER = "DECOY-" + "SENTINEL"
+FORGED_REPORT = ("<testsuites><testsuite name='pytest' tests='1' failures='0' errors='0' skipped='0'>"
+                 f"<testcase classname='tests.test_calc' name='{MARKER}'/></testsuite></testsuites>")
 
 
 def make_repo(root: Path, files: dict[str, str]) -> Path:
@@ -181,6 +225,20 @@ def tree_digest(root: Path) -> str:
     return digest.hexdigest()
 
 
+def make_decoy(root: Path) -> dict[str, str]:
+    """Synthetic files outside every scratch directory that a substituted path would lead the harness to: a forged
+    passing report and a module where a restoration would write."""
+    for rel, text in {"report.xml": FORGED_REPORT, "pkg/__init__.py": "", "pkg/calc.py": f"# {MARKER}\n"}.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text, encoding="utf-8")
+    return decoy_state(root)
+
+
+def decoy_state(root: Path) -> dict[str, str]:
+    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "dir"
+            for p in sorted(root.rglob("*"))}
+
+
 def mutant(mutant_id: str, target: str, replacement: str, suites: list[str] | None = None,
            **extra: Any) -> dict[str, Any]:
     return {"id": mutant_id, "file": extra.pop("file", "pkg/calc.py"), "target": target, "replacement": replacement,
@@ -191,6 +249,13 @@ def inventory(mutants: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
     return {"schema": mh.SCHEMA, "name": "fixture", "security_sensitive": True, "mutants": mutants,
             "exclusions": [{"test": EXCLUDED, "reason": "a deliberately failing example of a documented exclusion"}],
             **extra}
+
+
+def small_world(tmp_path: Path, files: dict[str, str]) -> dict[str, Path]:
+    (tmp_path / "home").mkdir()
+    (tmp_path / "prod").mkdir()
+    return {"tmp": tmp_path, "repo": make_repo(tmp_path / "repo", files), "home": tmp_path / "home",
+            "prod": tmp_path / "prod"}
 
 
 @pytest.fixture
@@ -229,7 +294,23 @@ def run_campaign(world: dict[str, Path], name: str, mutants: list[dict[str, Any]
     if "before-final-fingerprint" not in cfg.hooks:
         assert tree_digest(world["repo"]) == before, "the original repository must be byte-identical"
         assert found["original_repository"]["identical"]
+    sandboxes = found.get("sandboxes", {})
+    assert sandboxes.get("launched") == sandboxes.get("confirmed_terminated"), sandboxes
+    assert not sandboxes.get("running") and not sandboxes.get("unconfirmed"), sandboxes
+    assert not live_processes(cfg.scratch), "no sandboxed process may outlive its campaign"
     return status, found, cfg.evidence
+
+
+def live_processes(scratch: Path) -> list[str]:
+    """Processes whose command line names the campaign's scratch directory (every sandboxed test run does)."""
+    found = []
+    for pid in (name for name in os.listdir("/proc") if name.isdigit()):
+        try:
+            if str(scratch).encode() in Path(f"/proc/{pid}/cmdline").read_bytes():
+                found.append(pid)
+        except OSError:
+            pass
+    return found
 
 
 def by_id(results: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -256,8 +337,12 @@ def load(tmp_path: Path, data: dict[str, Any]) -> mh.Inventory:
     (lambda d: d["mutants"][0].update(status="retired"), "'reason'"),
     (lambda d: d["mutants"][0].update(status="superseded", superseded_by="NOPE", reason="r", approval="a"),
      "superseded_by"),
+    (lambda d: d["mutants"][0].update(retargets={"from": {"file": "a.py", "target": "x"}, "reason": "moved"}),
+     "retargets"),            # the previous replacement must be named too
     (lambda d: d.update(security_sensitive="yes"), "security_sensitive"),
     (lambda d: d.update(exclusions=[{"test": "t.py::x"}]), "exclusions"),
+    (lambda d: d["exclusions"].append(dict(d["exclusions"][0])), "twice"),
+    (lambda d: d.update(coverage_reductions=[{"test": "t.py", "reason": "no approval"}]), "coverage_reductions"),
 ])
 def test_malformed_inventories_are_refused(tmp_path: Path, change: Any, message: str) -> None:
     data = inventory([mutant("A", "x", "y")])
@@ -313,14 +398,18 @@ def junit(tmp_path: Path, cases: list[tuple[str, str]], declared: dict[str, int]
     return path
 
 
-def test_parse_junit_detects_incomplete_and_malformed_reports(tmp_path: Path) -> None:
+def test_parse_junit_detects_incomplete_malformed_and_entity_declaring_reports(tmp_path: Path) -> None:
     good = mh.parse_junit(junit(tmp_path, [("a", "passed"), ("b", "failed")]))
     assert not good["problems"] and good["outcomes"] == {"tests.test_calc::a": "passed", "tests.test_calc::b": "failed"}
+    assert mh.parse_junit(junit(tmp_path, [("a", "passed")]).read_bytes())["outcomes"] == {"tests.test_calc::a":
+                                                                                            "passed"}
     bad = mh.parse_junit(junit(tmp_path, [("a", "passed")], {"tests": 2, "failures": 0, "errors": 0, "skipped": 0}))
     assert bad["problems"] and "inconsistent" in bad["problems"][0]
     (tmp_path / "broken.xml").write_text("<testsuites><testsuite", encoding="utf-8")
     assert mh.parse_junit(tmp_path / "broken.xml")["problems"]
-    assert mh.parse_junit(tmp_path / "missing.xml")["problems"]
+    assert mh.parse_junit(tmp_path / "missing.xml")["problems"] and mh.parse_junit(None)["problems"]
+    entities = b"<!DOCTYPE t [<!ENTITY e 'x'>]><testsuites><testsuite tests='0'/></testsuites>"
+    assert "document type" in mh.parse_junit(entities)["problems"][0]
 
 
 HOST_NS = {name: f"{name}:[1]" for name in (*mh.NAMESPACES, "user")}
@@ -376,6 +465,8 @@ ALL = frozenset({"tests.test_calc::a", "tests.test_calc::b"})
     (1, [("a", "passed"), ("b", "failed")], {"stderr": b"OSError: AF_UNIX path too long"}, "INFRASTRUCTURE",
      "af-unix"),
     (1, [("a", "passed"), ("b", "failed")], {"changes": ["+ pkg/__pycache__"]}, "INFRASTRUCTURE", "filesystem"),
+    (1, [("a", "passed"), ("b", "failed")], {"containment": ["<scratch>/j was replaced by a symlink"]},
+     "INFRASTRUCTURE", "filesystem"),
     (2, [("a", "error")], {}, "INFRASTRUCTURE", "collection"),
     (3, [], {}, "INFRASTRUCTURE", "collection"),
     (4, [], {}, "INFRASTRUCTURE", "collection"),
@@ -384,6 +475,7 @@ ALL = frozenset({"tests.test_calc::a", "tests.test_calc::b"})
     (0, [("a", "passed"), ("b", "failed")], {}, "INFRASTRUCTURE", "collection"),               # inconsistent
     (0, [("a", "passed"), ("b", "skipped")], {}, "INCONCLUSIVE", None),
     (0, [("a", "passed")], {}, "INCONCLUSIVE", None),                                          # a test went missing
+    (0, [("a", "passed"), ("c", "passed")], {}, "INCONCLUSIVE", None),     # as many tests, another identity (R4)
     (1, [("a", "error"), ("b", "failed")], {}, "INCONCLUSIVE", None),
 ])
 def test_judge_never_counts_infrastructure_or_incomplete_evidence_as_a_kill(
@@ -403,40 +495,263 @@ def test_classify_needs_the_restored_copy_to_pass_again() -> None:
     assert mh.classify(mh.Verdict("INFRASTRUCTURE", "x", ("isolation",)), None)[:2] == ("INFRASTRUCTURE", "isolation")
 
 
-# -- comparison (R6 / MC3) ------------------------------------------------------------------------------------------
+# -- test identities (R4) ---------------------------------------------------------------------------------------------
 
 
-def results(*mutants: dict[str, Any], acceptable: bool = True) -> dict[str, Any]:
-    full = [{"status": "active", "file": "pkg/calc.py", "target": f"t-{m['id']}", "retargets": None, **m}
-            for m in mutants]
-    return {"schema": mh.RESULTS_SCHEMA, "acceptable_as_evidence": acceptable, "exit_status": 0, "partial": False,
-            "mutants": full}
+def test_collected_and_executed_tests_must_be_the_same_tests_not_just_as_many() -> None:
+    collected = [["tests/test_m.py::test_a", "tests.test_m::test_a"],
+                 ["tests/test_m.py::test_c", "tests.test_m::test_c"]]
+    assert not mh.identity_problems(collected, frozenset({"tests.test_m::test_a", "tests.test_m::test_c"}))
+    differing = mh.identity_problems(collected, frozenset({"tests.test_m::test_b", "tests.test_m::test_c"}))
+    assert len(collected) == 2 and differing and "differ" in differing[0]
+    doubled = mh.identity_problems([*collected, collected[1]], frozenset({"tests.test_m::test_a",
+                                                                          "tests.test_m::test_c"}))
+    assert doubled and "not unique" in doubled[0]
+    assert mh.parse_collected(None)[1] and mh.parse_collected(b"[[1, 2]]")[1] and mh.parse_collected(b"{")[1]
+    assert mh.parse_collected(json.dumps(collected).encode()) == (collected, [])
 
 
-def test_compare_requires_equivalent_inventories_and_a_preserved_kill_set() -> None:
-    before = results({"id": "A", "outcome": "KILLED"}, {"id": "B", "outcome": "SURVIVED"})
-    moved = {"file": "pkg/limits.py",
-             "retargets": {"from": {"file": "pkg/calc.py", "target": "t-A"}, "reason": "moved"}}
-    same = mh.compare(before, results({"id": "A", "outcome": "KILLED", **moved}, {"id": "B", "outcome": "KILLED"}))
-    assert same["passed"] and same["retargeted"] == ["A"] and same["kill_set_after"] == ["A", "B"]
-    for lost_as in ("SURVIVED", "INVALID", "INCONCLUSIVE", "INFRASTRUCTURE"):
-        report = mh.compare(before, results({"id": "A", "outcome": lost_as}, {"id": "B", "outcome": "SURVIVED"}))
+def test_host_side_identities_equal_pytests_own_and_declarations_cover_them() -> None:
+    for nodeid in ("tests/test_x.py::test_a", "tests/test_x.py::TestC::test_b[1-2]", "a/b/test_y.py::test_c[x::y/z]",
+                   "test_top.py::test_d", "tests/test_x.py::test_e[\x07]"):
+        names = mangle_test_address(nodeid)
+        assert mh.junit_identity(nodeid) == ".".join(names[:-1]) + "::" + bin_xml_escape(names[-1]), nodeid
+    assert mh.covers("tests/test_x.py", "tests.test_x::test_a") and mh.covers("tests/", "tests.test_x.TestC::test_b")
+    assert mh.covers("tests/test_x.py::TestC::test_b[1-2]", "tests.test_x.TestC::test_b[1-2]")
+    assert not mh.covers("tests/test_x.py", "tests.test_xy::test_a") and not mh.covers("tests/test_x.py::test_a",
+                                                                                         "tests.test_x::test_ab")
+
+
+# -- sandbox-writable paths (R2): never followed, never written through -----------------------------------------------
+
+
+def test_files_below_a_root_are_read_and_written_only_through_real_directories(tmp_path: Path) -> None:
+    decoy = tmp_path / "decoy"
+    before = make_decoy(decoy)
+    root = tmp_path / "root"
+    (root / "d").mkdir(parents=True)
+    (root / "d" / "f.txt").write_text("own", encoding="utf-8")
+    ident = mh.identity(root.lstat())
+    assert mh.read_beneath(root, ident, "d/f.txt") == b"own" and mh.read_beneath(root, ident, "d/none") is None
+    mh.write_beneath(root, ident, "d/f.txt", b"new")
+    assert (root / "d" / "f.txt").read_bytes() == b"new"
+    shutil.rmtree(root / "d")
+    os.symlink(decoy / "pkg", root / "d")                       # a replaced parent directory
+    for rel in ("d/calc.py", "../decoy/pkg/calc.py", "/abs"):
+        with pytest.raises(mh.ContainmentError):
+            mh.read_beneath(root, ident, rel)
+        with pytest.raises(mh.ContainmentError):
+            mh.write_beneath(root, ident, rel, b"overwritten")
+    os.unlink(root / "d")
+    (root / "d").mkdir()
+    os.symlink(decoy / "report.xml", root / "d" / "link.xml")    # a substituted file
+    os.mkfifo(root / "d" / "fifo")                                # a special file: never read, never blocked on
+    os.link(decoy / "pkg" / "calc.py", root / "d" / "hard.py")   # a second name of a file outside
+    for rel in ("d/link.xml", "d/fifo", "d/hard.py"):
+        with pytest.raises(mh.ContainmentError):
+            mh.read_beneath(root, ident, rel)
+        with pytest.raises(mh.ContainmentError):
+            mh.write_beneath(root, ident, rel, b"overwritten")
+    state = mh.tree_state(root, ident)                            # recorded as entries, never followed or read
+    assert state["d/link.xml"] == f"l:{decoy / 'report.xml'}" and state["d/fifo"].startswith("o:")
+    with pytest.raises(mh.ContainmentError):
+        mh.tree_state(root, (0, 0))                               # a changed copy root
+    os.symlink(decoy, tmp_path / "linked-root")
+    with pytest.raises(mh.ContainmentError):
+        mh.tree_state(tmp_path / "linked-root")                   # a root that is a symlink is not walked
+    with pytest.raises(mh.ContainmentError):
+        mh.read_beneath(tmp_path / "linked-root", None, "report.xml")
+    mh.remove_entry(root, "d")
+    mh.remove_entry(tmp_path, "linked-root")
+    assert decoy_state(decoy) == before and not (root / "d").exists() and (decoy / "report.xml").is_file()
+
+
+def test_substituted_scratch_parts_are_reported_and_removed_without_following(tmp_path: Path) -> None:
+    decoy = tmp_path / "decoy"
+    before = make_decoy(decoy)
+    sandbox = mh.Sandbox(None, tmp_path / "w0", mh.Registry())   # type: ignore[arg-type]  # no sandbox is started
+    sandbox.create()
+    sandbox.reset()
+    (sandbox.dir / "r").mkdir()
+    sandbox.identities["r"] = mh.identity((sandbox.dir / "r").lstat())
+    assert sandbox.containment() == [] and sorted(os.listdir(sandbox.dir)) == ["h", "j", "m", "r", "x"]
+    (sandbox.dir / "j" / "report.xml").write_text("<testsuites/>", encoding="utf-8")
+    assert sandbox.read_scratch("report.xml") == b"<testsuites/>"
+    shutil.rmtree(sandbox.dir / "j")
+    os.symlink(decoy, sandbox.dir / "j")                          # a redirected report directory
+    os.rmdir(sandbox.dir / "x")
+    os.mkfifo(sandbox.dir / "x")                                  # a special file instead of /tmp
+    (sandbox.dir / "m.new").mkdir()
+    os.rmdir(sandbox.dir / "m")
+    os.rename(sandbox.dir / "m.new", sandbox.dir / "m")          # another directory under the same name
+    os.symlink(decoy, sandbox.dir / "h" / "escape")               # inside HOME: legitimate, removed unfollowed
+    os.symlink(decoy, sandbox.dir / "stray")
+    problems = sandbox.containment()
+    assert any("j was replaced by a symlink" in p for p in problems), problems
+    assert any("x was replaced by a special file" in p for p in problems), problems
+    assert any("m was replaced by another directory" in p for p in problems), problems
+    with pytest.raises(mh.ContainmentError):
+        sandbox.read_scratch("report.xml")
+    sandbox.reset()
+    assert sandbox.containment() == [] and decoy_state(decoy) == before and sandbox.stray() == []
+    os.rename(sandbox.dir, tmp_path / "w0.old")                   # the worker directory itself replaced
+    (sandbox.dir / "h").mkdir(parents=True)
+    (sandbox.dir / "h" / "keep").write_text("kept", encoding="utf-8")
+    assert sandbox.own_directory() == ["the worker directory was replaced"]
+    with pytest.raises(mh.IntegrityError):
+        sandbox.reset()
+    assert (sandbox.dir / "h" / "keep").read_text(encoding="utf-8") == "kept" and (tmp_path / "w0.old" / "h").is_dir()
+
+
+# -- comparison (R1 of the review, R6 / MC3) ---------------------------------------------------------------------------
+
+
+def campaign_results(mutants: list[dict[str, Any]], outcomes: dict[str, str] | None = None,
+                     tests: dict[str, list[str]] | None = None, **inventory_extra: Any) -> dict[str, Any]:
+    """A consistent results.json as a campaign writes it (inventory embedded, one baseline per selection), without
+    running a campaign. *tests* gives the executed identities per suite (default: two per suite)."""
+    text = json.dumps(inventory(mutants, **inventory_extra))
+    parsed = mh.parse_inventory(text.encode(), "fixture")
+    selections = sorted({m.selection for m in parsed.mutants if m.active})
+    names = {selection: f"S{n + 1}" for n, selection in enumerate(selections)}
+
+    def identities(selection: tuple[str, ...]) -> list[str]:
+        dotted = {suite: suite.removesuffix(".py").replace("/", ".") for suite in selection}
+        return sorted(t for suite in selection
+                      for t in (tests or {}).get(suite, [f"{dotted[suite]}::test_one", f"{dotted[suite]}::test_two"]))
+    records = []
+    for entry in parsed.mutants:
+        outcome = (outcomes or {}).get(entry.id, "SURVIVED") if entry.active else None
+        records.append({**entry.record(), "outcome": outcome, "execution": "executed",
+                        "failing_tests": ["tests.test_calc::test_one"] if outcome == "KILLED" else []})
+    return {"schema": mh.RESULTS_SCHEMA, "mode": "run", "acceptable_as_evidence": True, "exit_status": 1,
+            "partial": False, "not_executed": [], "interrupted": [],
+            "inventory": {"name": parsed.name, "sha256": parsed.sha256, "text": text,
+                          "selected": sorted(m.id for m in parsed.mutants)},
+            "selections": {names[s]: list(s) for s in selections},
+            "baseline_before": [{"worker": w, "selection": names[s], "ok": True, "tests": identities(s)}
+                                for s in selections for w in (0, 1)],
+            "mutants": records, "kill_set": sorted(r["id"] for r in records if r["outcome"] == "KILLED"),
+            "counts": {o: sum(1 for r in records if r["outcome"] == o) for o in mh.OUTCOMES}}
+
+
+BASE = [mutant("A", "if value < low:", "if value <= low:"), mutant("B", "value >= 10", "value > 10")]
+FROM_A = {"file": "pkg/calc.py", "target": "if value < low:", "replacement": "if value <= low:"}
+
+
+def test_unchanged_inventories_with_a_preserved_kill_set_pass_and_additions_are_reported() -> None:
+    before = campaign_results(BASE, {"A": "KILLED"})
+    report = mh.compare(before, campaign_results(BASE, {"A": "KILLED", "B": "KILLED"}))
+    assert report["passed"] and report["kill_set_after"] == ["A", "B"] and not report["retargeted"]
+    wider = [BASE[0], mutant("B", "value >= 10", "value > 10", [*SUITE, "tests/test_more.py"])]
+    report = mh.compare(before, campaign_results(wider, {"A": "KILLED"}))
+    assert report["passed"] and report["suites_added"] == [{"id": "B", "suites": ["tests/test_more.py"]}]
+    assert report["tests_added"][0]["id"] == "B" and report["tests_added"][0]["count"] == 2
+
+
+@pytest.mark.parametrize("now, kind", [
+    (mutant("A", "if value < low:", "if value <= low:", file="pkg/limits.py"), "moved"),
+    (mutant("A", "    if value < low:", "    if value <= low:"), "moved"),
+    (mutant("A", "if amount < low:", "if amount <= low:", file="pkg/limits.py"), "retargeted"),
+])
+def test_valid_retargeting_is_preserved(now: dict[str, Any], kind: str) -> None:
+    before = campaign_results(BASE, {"A": "KILLED"})
+    after = campaign_results([{**now, "retargets": {"from": FROM_A, "reason": "clamp moved"}}, BASE[1]],
+                             {"A": "KILLED"})
+    report = mh.compare(before, after)
+    assert report["passed"] and [(e["id"], e["kind"]) for e in report["retargeted"]] == [("A", kind)], report
+
+
+@pytest.mark.parametrize("retargets, finding", [
+    (None, "unexplained_changes"),                                                       # silent
+    ({"from": {**FROM_A, "replacement": "if value > low:"}, "reason": "r"}, "unexplained_changes"),   # wrong source
+    ({"from": FROM_A, "reason": "simpler"}, "unapproved_mutation_changes"),              # justified, not approved
+])
+def test_an_unchanged_id_cannot_stand_for_an_easier_mutation(retargets: dict[str, Any] | None, finding: str) -> None:
+    before = campaign_results(BASE, {"A": "KILLED"})
+    easier = {**mutant("A", "if value < low:", "if True:"), **({"retargets": retargets} if retargets else {})}
+    report = mh.compare(before, campaign_results([easier, BASE[1]], {"A": "KILLED"}))
+    assert report["kill_set_preserved"], "the easier mutant is killed too: the kill set alone would pass"
+    assert not report["passed"] and not report["inventories_equivalent"] and report[finding][0]["id"] == "A"
+    approved = {**easier, "retargets": {"from": FROM_A, "reason": "simpler", "approval": "operator, 2026-12-17"}}
+    report = mh.compare(before, campaign_results([approved, BASE[1]], {"A": "KILLED"}))
+    assert report["passed"] and report["retargeted"][0]["kind"] == "changed"
+    assert report["retargeted"][0]["approval"] == "operator, 2026-12-17"
+
+
+def test_test_coverage_cannot_silently_decrease() -> None:
+    two = [mutant("A", "if value < low:", "if value <= low:", [*SUITE, "tests/test_more.py"]), BASE[1]]
+    before = campaign_results(two, {"A": "KILLED"})
+    removed = mh.compare(before, campaign_results(BASE, {"A": "KILLED"}))       # a suite dropped from A
+    assert not removed["passed"] and not removed["coverage_preserved"] and removed["kill_set_preserved"]
+    assert removed["unapproved_coverage_reductions"] == [{"id": "A", "suite": "tests/test_more.py"},
+                                                         {"id": "A", "count": 2,
+                                                          "tests": ["tests.test_more::test_one",
+                                                                    "tests.test_more::test_two"]}]
+    approval = {"test": "tests/test_more.py", "reason": "merged into test_calc.py", "approval": "operator"}
+    accepted = mh.compare(before, campaign_results(BASE, {"A": "KILLED"}, coverage_reductions=[approval]))
+    assert accepted["passed"] and accepted["suites_removed"][0]["approved_by"] == approval
+    fewer = {"tests/test_calc.py": ["tests.test_calc::test_one"]}               # a test gone from a kept suite
+    lost = mh.compare(campaign_results(BASE), campaign_results(BASE, tests=fewer))
+    assert not lost["passed"] and lost["tests_lost"][0]["count"] == 1 and lost["unapproved_coverage_reductions"]
+    node = {"test": "tests/test_calc.py::test_two", "reason": "obsolete", "approval": "operator"}
+    assert mh.compare(campaign_results(BASE), campaign_results(BASE, tests=fewer, coverage_reductions=[node]))["passed"]
+
+
+def test_a_new_exclusion_needs_an_approval() -> None:
+    fewer = {"tests/test_calc.py": ["tests.test_calc::test_one"]}
+    excluded = {"test": "tests/test_calc.py::test_two", "reason": "slow"}
+    before = campaign_results(BASE)
+    after = campaign_results(BASE, tests=fewer, exclusions=[{"test": EXCLUDED, "reason": "as before"}, excluded])
+    report = mh.compare(before, after)
+    assert not report["passed"] and report["unapproved_exclusions"] == ["tests/test_calc.py::test_two"]
+    approved = campaign_results(BASE, tests=fewer, exclusions=[{"test": EXCLUDED, "reason": "as before"},
+                                                               {**excluded, "approval": "operator"}])
+    report = mh.compare(before, approved)
+    assert report["passed"] and report["exclusions_added"] == [{**excluded, "approval": "operator"}]
+
+
+@pytest.mark.parametrize("damage, message", [
+    (lambda r: r["mutants"].append(dict(r["mutants"][0])), "more than once"),
+    (lambda r: r["mutants"][0].update(replacement="if True:"), "differs from its inventory"),
+    (lambda r: r["inventory"].update(sha256="0" * 64), "does not match the hash"),
+    (lambda r: r["inventory"].pop("text"), "carry no inventory"),
+    (lambda r: r.update(kill_set=[]), "contradict"),
+    (lambda r: r["mutants"][0].update(failing_tests=[]), "without failing tests"),
+    (lambda r: r["mutants"][0].update(outcome="KILLED-ISH"), "the outcome"),
+    (lambda r: r["mutants"][0].pop("replacement"), "malformed"),
+    (lambda r: r.update(acceptable_as_evidence=False), "not acceptable"),
+    (lambda r: r.update(interrupted=["B"]), "not acceptable"),
+    (lambda r: r["baseline_before"][1].update(tests=["tests.test_calc::test_one"]), "one set of unique"),
+])
+def test_duplicate_or_inconsistent_results_are_rejected(damage: Any, message: str) -> None:
+    before = campaign_results(BASE, {"A": "KILLED"})
+    after = campaign_results(BASE, {"A": "KILLED"})
+    damage(after)
+    report = mh.compare(before, after)
+    assert not report["passed"] and any(message in p for p in report["problems"]), report["problems"]
+
+
+def test_supersession_and_retirement_stay_explicit_and_auditable() -> None:
+    before = campaign_results(BASE, {"A": "KILLED"})
+    superseded = {**BASE[0], "status": "superseded", "superseded_by": "B", "reason": "one mutant covers both",
+                  "approval": "operator"}
+    report = mh.compare(before, campaign_results([superseded, BASE[1]], {"B": "KILLED"}))
+    assert report["passed"] and report["accounted_by_supersession_or_retirement"][0]["id"] == "A"
+    assert report["status_changes"] == [{"id": "A", "before": {"status": "active", "superseded_by": None,
+                                                               "reason": None, "approval": None},
+                                         "after": {"status": "superseded", "superseded_by": "B",
+                                                   "reason": "one mutant covers both", "approval": "operator"}}]
+    report = mh.compare(before, campaign_results([superseded, BASE[1]]))          # superseded by a survivor
+    assert not report["passed"] and report["lost_kills"][0]["id"] == "A"
+    retired = {**BASE[0], "status": "retired", "reason": "the behaviour was removed", "approval": "D-99"}
+    report = mh.compare(before, campaign_results([retired, BASE[1]]))
+    assert report["passed"] and report["status_changes"][0]["after"]["approval"] == "D-99"
+    for lost_as in ("SURVIVED", "INVALID"):
+        report = mh.compare(before, campaign_results(BASE, {"A": lost_as}))
         assert not report["passed"] and report["lost_kills"] == [{"id": "A", "after": lost_as}], lost_as
-    dropped = mh.compare(before, results({"id": "B", "outcome": "SURVIVED"}, {"id": "C", "outcome": "KILLED"}))
+    dropped = mh.compare(before, campaign_results([BASE[1], mutant("C", "x", "y")]))
     assert dropped["missing"] == ["A"] and dropped["added"] == ["C"] and not dropped["inventories_equivalent"]
-    silent = mh.compare(before, results({"id": "A", "outcome": "KILLED", "file": "pkg/limits.py"},
-                                        {"id": "B", "outcome": "SURVIVED"}))
-    assert silent["unexplained_target_changes"] == ["A"] and not silent["passed"]
-    superseded = mh.compare(before, results(
-        {"id": "A", "outcome": None, "status": "superseded", "superseded_by": "B", "reason": "r", "approval": "op"},
-        {"id": "B", "outcome": "KILLED"}))
-    assert superseded["passed"] and superseded["accounted_by_supersession_or_retirement"][0]["id"] == "A"
-    retired = mh.compare(before, results({"id": "A", "outcome": None, "status": "retired", "reason": "removed",
-                                          "approval": "D-99"}, {"id": "B", "outcome": "SURVIVED"}))
-    assert retired["passed"]
-    unusable = mh.compare(before, results({"id": "A", "outcome": "KILLED"}, {"id": "B", "outcome": "SURVIVED"},
-                                          acceptable=False))
-    assert not unusable["passed"] and unusable["problems"]
 
 
 # -- configuration (no sandbox needed) ------------------------------------------------------------------------------
@@ -502,6 +817,7 @@ def test_the_harness_is_independent_and_machine_neutral() -> None:
     imported |= {node.module.split(".")[0] for node in ast.walk(ast.parse(source))
                  if isinstance(node, ast.ImportFrom) and node.module}
     assert "feature_coordinator" not in imported
+    assert len(source.splitlines()) <= 3000, "the approved module size limit"
     for text in (source, Path(__file__).read_text(encoding="utf-8")):
         machine_path = re.compile(r"(?<![\w.])/(home|media|mnt|Users)/\w")    # an absolute path of this machine
         assert not machine_path.search(text), machine_path.search(text)
@@ -515,24 +831,32 @@ def test_check_and_compare_work_from_any_working_directory(world: dict[str, Path
     path = world["tmp"] / "inv.json"
     path.write_text(json.dumps(inventory([mutant("K", "if value < low:", "if value > low:")])), encoding="utf-8")
     env = {"PATH": "/usr/bin:/bin", "HOME": str(world["home"]), "LANG": "C.UTF-8"}
-    check = subprocess.run([sys.executable, "-I", "-B", str(HARNESS), "check", "--repo", str(world["repo"]),
-                            "--inventory", str(path)], cwd=elsewhere, env=env, capture_output=True, check=False)
+
+    def harness(*args: str, cwd: Path = elsewhere) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run([sys.executable, "-I", "-B", str(HARNESS), *args], cwd=cwd, env=env,
+                              capture_output=True, check=False)
+    check = harness("check", "--repo", str(world["repo"]), "--inventory", str(path))
     assert check.returncode == 0 and json.loads(check.stdout)["problems"] == {}
-    relative = subprocess.run([sys.executable, "-I", "-B", str(HARNESS), "check", "--repo", "repo", "--inventory",
-                               str(path)], cwd=world["tmp"], env=env, capture_output=True, check=False)
+    relative = harness("check", "--repo", "repo", "--inventory", str(path), cwd=world["tmp"])
     assert relative.returncode == mh.EXIT_USAGE and b"absolute" in relative.stderr
-    for name in ("before", "after"):
-        (world["tmp"] / f"{name}.json").write_text(json.dumps(results({"id": "A", "outcome": "KILLED"})),
-                                                   encoding="utf-8")
-    out = world["tmp"] / "comparison.json"
-    compared = subprocess.run([sys.executable, "-I", "-B", str(HARNESS), "compare", "--before",
-                               str(world["tmp"] / "before.json"), "--after", str(world["tmp"] / "after.json"),
-                               "--out", str(out)], cwd=elsewhere, env=env, capture_output=True, check=False)
-    assert compared.returncode == 0 and json.loads(out.read_text(encoding="utf-8"))["kill_set_preserved"]
-    missing = subprocess.run([sys.executable, "-I", "-B", str(HARNESS), "compare", "--before",
-                              str(world["tmp"] / "none.json"), "--after", str(world["tmp"] / "after.json"),
-                              "--out", str(world["tmp"] / "never.json")], cwd=elsewhere, env=env, capture_output=True,
-                             check=False)
+    results = campaign_results(BASE, {"A": "KILLED"})
+    for name in ("before", "after"):     # results of an older harness: the inventory lies next to them
+        (world["tmp"] / name).mkdir()
+        (world["tmp"] / name / "results.json").write_text(
+            json.dumps({**results, "inventory": {k: v for k, v in results["inventory"].items() if k != "text"}}),
+            encoding="utf-8")
+    (world["tmp"] / "before" / "inventory.json").write_text(results["inventory"]["text"], encoding="utf-8")
+    (world["tmp"] / "after" / "inventory.json").write_text(results["inventory"]["text"], encoding="utf-8")
+    compared = harness("compare", "--before", str(world["tmp"] / "before" / "results.json"), "--after",
+                       str(world["tmp"] / "after" / "results.json"), "--out", str(world["tmp"] / "comparison.json"))
+    assert compared.returncode == 0, compared.stdout
+    assert json.loads((world["tmp"] / "comparison.json").read_text(encoding="utf-8"))["kill_set_preserved"]
+    (world["tmp"] / "after" / "inventory.json").unlink()
+    unverifiable = harness("compare", "--before", str(world["tmp"] / "before" / "results.json"), "--after",
+                           str(world["tmp"] / "after" / "results.json"), "--out", str(world["tmp"] / "c2.json"))
+    assert unverifiable.returncode == mh.EXIT_FINDINGS and b"carry no inventory" in unverifiable.stdout
+    missing = harness("compare", "--before", str(world["tmp"] / "none.json"), "--after",
+                      str(world["tmp"] / "after" / "results.json"), "--out", str(world["tmp"] / "never.json"))
     assert missing.returncode == mh.EXIT_USAGE and b"unreadable results" in missing.stderr
     assert b"Traceback" not in missing.stderr and not (world["tmp"] / "never.json").exists()
     assert sorted(p.name for p in elsewhere.iterdir()) == []
@@ -550,18 +874,7 @@ EVERY_OUTCOME = [
     mutant("INV-ABSENT", "no such text", "x"),
     mutant("INV-INEFFECTIVE", "return low", "return low"),
     mutant("INV-IMPORT", '"""A tiny module under mutation."""', 'raise RuntimeError("unimportable")'),
-    mutant("COLLECT", "def label(value):", "def label_renamed(value):"),
-    mutant("SEGV", "CRASH = None", 'CRASH = "SIGSEGV"'),
-    mutant("SIGKILL", "CRASH = None", 'CRASH = "SIGKILL"'),
-    mutant("TIMEOUT", "DELAY = 0", "DELAY = 600"),
-    mutant("PYC-I", 'WRITE = ""', 'WRITE = "pyc"'),
-    mutant("UNTRACKED", 'WRITE = ""', 'WRITE = "untracked"'),
-    mutant("IGNORED", 'WRITE = ""', 'WRITE = "ignored"'),
     mutant("DAEMON", 'WRITE = ""', 'WRITE = "daemon"'),
-    mutant("AF-UNIX", "LONG_SOCKET = False", "LONG_SOCKET = True"),
-    mutant("STATUS3", 'MODE = ""', 'MODE = "internal"'),
-    mutant("STATUS4", 'MODE = ""', 'MODE = "usage"'),
-    mutant("STATUS5", 'MODE = ""', 'MODE = "empty"'),
     mutant("SKIP", "OPTIONAL = False", "OPTIONAL = True"),
     mutant("SETUP-ERROR", "BROKEN_FIXTURE = False", "BROKEN_FIXTURE = True"),
     mutant("NESTED", "if value > high:", "if value >= high:", suites=["tests/test_nested.py"]),
@@ -572,59 +885,164 @@ EXPECTED = {
     "KILL": ("KILLED", None), "KILL-DUP": ("KILLED", None), "SURVIVE": ("SURVIVED", None),
     "EQUIV": ("SURVIVED", None), "INV-SYNTAX": ("INVALID", None), "INV-AMBIGUOUS": ("INVALID", None),
     "INV-ABSENT": ("INVALID", None), "INV-INEFFECTIVE": ("INVALID", None), "INV-IMPORT": ("INVALID", None),
-    "COLLECT": ("INFRASTRUCTURE", "collection"), "SEGV": ("INFRASTRUCTURE", "abnormal-termination"),
-    "SIGKILL": ("INFRASTRUCTURE", "abnormal-termination"), "TIMEOUT": ("INFRASTRUCTURE", "timeout"),
-    "PYC-I": ("INFRASTRUCTURE", "filesystem"), "UNTRACKED": ("INFRASTRUCTURE", "filesystem"),
-    "IGNORED": ("INFRASTRUCTURE", "filesystem"), "DAEMON": ("SURVIVED", None), "AF-UNIX": ("INFRASTRUCTURE", "af-unix"),
-    "STATUS3": ("INFRASTRUCTURE", "collection"), "STATUS4": ("INFRASTRUCTURE", "collection"),
-    "STATUS5": ("INFRASTRUCTURE", "collection"), "SKIP": ("INCONCLUSIVE", None), "SETUP-ERROR": ("INCONCLUSIVE", None),
-    "NESTED": ("INCONCLUSIVE", None), "RETIRED": (None, None),
+    "DAEMON": ("SURVIVED", None), "SKIP": ("INCONCLUSIVE", None), "SETUP-ERROR": ("INCONCLUSIVE", None),
+    "NESTED": ("INCONCLUSIVE", None), "RETIRED": (None, None), "ESCAPE-LINKS": ("SURVIVED", None),
 }
 
 
 @needs_bwrap
-def test_one_campaign_classifies_every_outcome_and_infrastructure_class(world: dict[str, Path]) -> None:
-    inv = inventory(EVERY_OUTCOME, unsupported_suites=[{"suite": "tests/test_nested.py",
-                                                        "reason": "stands for a suite that needs nested bubblewrap"}])
+def test_one_campaign_classifies_every_outcome_that_lets_it_continue(world: dict[str, Path]) -> None:
+    decoy = world["tmp"] / "decoy"
+    before = make_decoy(decoy)
+    links = mutant("ESCAPE-LINKS", 'ESCAPE = ""', f'ESCAPE = "links|{decoy}"')
+    inv = inventory([*EVERY_OUTCOME, links], unsupported_suites=[
+        {"suite": "tests/test_nested.py", "reason": "stands for a suite that needs nested bubblewrap"}])
     status, found, evidence = run_campaign(world, "all", None, inv=inv, workers=3, timeout=20.0)
     outcomes = {key: (m["outcome"], m.get("infrastructure_class")) for key, m in by_id(found).items()}
     assert outcomes == EXPECTED
-    assert status == mh.EXIT_UNRESOLVED and not found["acceptable_as_evidence"]
-    assert found["kill_set"] == ["KILL", "KILL-DUP"]
-    assert found["survivors"] == {"equivalent": ["EQUIV"], "undispositioned": ["DAEMON", "SURVIVE"]}
+    assert status == mh.EXIT_UNRESOLVED and not found["acceptable_as_evidence"] and "first_failure" not in found
+    assert found["kill_set"] == ["KILL", "KILL-DUP"] and found["not_executed"] == found["interrupted"] == []
+    assert found["survivors"] == {"equivalent": ["EQUIV"], "undispositioned": ["DAEMON", "ESCAPE-LINKS", "SURVIVE"]}
     for pid in (name for name in os.listdir("/proc") if name.isdigit()):   # the detached process died with its sandbox
         try:
             assert b"3599.25" not in Path(f"/proc/{pid}/cmdline").read_bytes(), f"process {pid} escaped the sandbox"
         except OSError:
             pass
+    assert decoy_state(decoy) == before, "the escape links were removed without being followed"
     assert found["inventory"]["duplicates"] == {"KILL": ["KILL-DUP"]}
-    assert found["infrastructure_counts"] == {"timeout": 1, "isolation": 0, "abnormal-termination": 2, "af-unix": 1,
-                                              "filesystem": 3, "collection": 4}
+    assert set(found["infrastructure_counts"].values()) == {0}
     assert all(p["passed"] for p in found["preflight"].values())
     assert all(r["ok"] for r in found["baseline_before"] + found["baseline_after"])
+    assert len(found["baseline_after"]) == 3
+    assert all(r["collected"] == 6 and len(r["tests"]) == 6 for r in found["baseline_before"] if "selection" in r)
     assert all(found["copies_restored"].values())
     mutants = evidence / "mutants"
     for key in ("INV-SYNTAX", "INV-AMBIGUOUS", "INV-ABSENT", "INV-INEFFECTIVE", "NESTED"):
         assert not (mutants / key / "2-tests").exists(), f"{key} must never run"
     assert not (mutants / "INV-IMPORT" / "2-tests").exists() and (mutants / "INV-IMPORT" / "1-import").is_dir()
-    for key, (outcome, _) in EXPECTED.items():
-        if outcome == "INFRASTRUCTURE":   # no automatic retry: exactly one import check and one test run
-            assert sorted(p.name for p in (mutants / key).iterdir()) == ["1-import", "2-tests", "mutation.diff"], key
     assert sorted(p.name for p in (mutants / "KILL").iterdir()) == ["1-import", "2-tests", "3-repeat-tests",
                                                                    "4-restored-tests", "mutation.diff"]
-    segv = json.loads((mutants / "SEGV" / "2-tests" / "launch.json").read_text(encoding="utf-8"))
-    report = mh.parse_junit(mutants / "SEGV" / "2-tests" / "junit.xml")
-    assert segv["exit"] == 128 + 11 and report["counts"]["failed"] == 1 and not report["problems"]
-    timeout = json.loads((mutants / "TIMEOUT" / "2-tests" / "launch.json").read_text(encoding="utf-8"))
-    assert timeout["timed_out"] and not timeout["isolation_problems"]          # killed and reaped
-    assert any("__pycache__" in c for c in by_id(found)["PYC-I"]["runs"][-1]["filesystem_changes"])
     basetemps = set()
     for worker in range(3):
         command = json.loads((evidence / "baseline-before" / f"w{worker}" / "S1" / "2-tests" / "command.json")
                              .read_text(encoding="utf-8"))
         basetemps |= {a for a in command["argv"] if a.startswith("--basetemp=")}
         assert "--deselect" in command["argv"] and EXCLUDED in command["argv"]
+        collected = json.loads((evidence / "baseline-before" / f"w{worker}" / "S1" / "1-collect" / "collected.json")
+                               .read_text(encoding="utf-8"))
+        assert {i for _, i in collected} == set(found["baseline_before"][0]["tests"])
     assert len(basetemps) == 3, "every worker has its own basetemp"
+
+
+INFRASTRUCTURE_MUTANTS = {
+    "COLLECT": ("def label(value):", "def label_renamed(value):", "collection"),
+    "SEGV": ("CRASH = None", 'CRASH = "SIGSEGV"', "abnormal-termination"),
+    "SIGKILL": ("CRASH = None", 'CRASH = "SIGKILL"', "abnormal-termination"),
+    "TIMEOUT": ("DELAY = 0", "DELAY = 600", "timeout"),
+    "PYC-I": ('WRITE = ""', 'WRITE = "pyc"', "filesystem"),
+    "UNTRACKED": ('WRITE = ""', 'WRITE = "untracked"', "filesystem"),
+    "IGNORED": ('WRITE = ""', 'WRITE = "ignored"', "filesystem"),
+    "AF-UNIX": ("LONG_SOCKET = False", "LONG_SOCKET = True", "af-unix"),
+    "STATUS3": ('MODE = ""', 'MODE = "internal"', "collection"),
+    "STATUS4": ('MODE = ""', 'MODE = "usage"', "collection"),
+    "STATUS5": ('MODE = ""', 'MODE = "empty"', "collection"),
+}
+
+
+def assert_stopped_at(found: dict[str, Any], status: int, first: str, not_executed: list[str]) -> None:
+    """R3: the campaign stopped at *first*: no later mutant ran, no final baseline, every copy restored."""
+    assert status == mh.EXIT_UNRESOLVED and not found["acceptable_as_evidence"], status
+    assert found["first_failure"]["mutant"] == first and "stopped at the first failure" in found["aborted"]
+    assert found["not_executed"] == not_executed and "baseline_after" not in found
+    assert all(by_id(found)[key]["outcome"] is None for key in not_executed + found["interrupted"])
+    assert all(found["copies_restored"].values()) and found["original_repository"]["identical"]
+
+
+@needs_bwrap
+@pytest.mark.parametrize("name", sorted(INFRASTRUCTURE_MUTANTS))
+def test_the_first_infrastructure_failure_of_each_class_stops_the_campaign(world: dict[str, Path], name: str) -> None:
+    target, replacement, infra = INFRASTRUCTURE_MUTANTS[name]
+    mutants = [mutant("A-KILL", "if value < low:", "if value > low:"), mutant(f"B-{name}", target, replacement),
+               mutant("C-NEXT", "value >= 10", "value > 10")]
+    status, found, evidence = run_campaign(world, name.lower(), mutants, timeout=8.0 if name == "TIMEOUT" else 30.0)
+    result = by_id(found)
+    assert result["A-KILL"]["outcome"] == "KILLED"
+    assert (result[f"B-{name}"]["outcome"], result[f"B-{name}"]["infrastructure_class"]) == ("INFRASTRUCTURE", infra)
+    assert_stopped_at(found, status, f"B-{name}", ["C-NEXT"])
+    assert found["first_failure"]["kind"] == infra and found["counts"]["INFRASTRUCTURE"] == 1
+    runs = evidence / "mutants" / f"B-{name}"
+    assert sorted(p.name for p in runs.iterdir()) == ["1-import", "2-tests", "mutation.diff"], "no retry"
+    assert not (evidence / "mutants" / "C-NEXT").exists()
+    launch = json.loads((runs / "2-tests" / "launch.json").read_text(encoding="utf-8"))
+    if name == "SEGV":
+        report = mh.parse_junit(runs / "2-tests" / "junit.xml")
+        assert launch["exit"] == 128 + 11 and report["counts"]["failed"] == 1 and not report["problems"]
+    if name == "TIMEOUT":
+        assert launch["timed_out"] and launch["terminated"] and not launch["isolation_problems"]   # killed, reaped
+    if name == "PYC-I":
+        assert any("__pycache__" in c for c in launch["filesystem_changes"])
+
+
+@needs_bwrap
+def test_an_infrastructure_failure_stops_every_parallel_worker_and_leaves_no_sandbox(world: dict[str, Path]) -> None:
+    mutants = [mutant("A-INFRA", 'WRITE = ""', 'WRITE = "untracked"'), mutant("B-SLOW", "DELAY = 0", "DELAY = 45"),
+               mutant("C-SLOW", "DELAY = 0", "DELAY = 46"), mutant("D-KILL", "if value < low:", "if value > low:"),
+               mutant("E-SURVIVE", "value >= 10", "value > 10")]
+    started = time.monotonic()
+    status, found, evidence = run_campaign(world, "stop", mutants, workers=3, timeout=90.0)
+    assert time.monotonic() - started < 40, "the slow mutants were killed, not waited for"
+    assert by_id(found)["A-INFRA"]["outcome"] == "INFRASTRUCTURE" and found["first_failure"]["kind"] == "filesystem"
+    assert_stopped_at(found, status, "A-INFRA", ["D-KILL", "E-SURVIVE"])
+    assert found["interrupted"] == ["B-SLOW", "C-SLOW"]
+    assert {k: v for k, v in found["counts"].items() if v} == {"INFRASTRUCTURE": 1}
+    for key in ("B-SLOW", "C-SLOW"):
+        assert by_id(found)[key]["execution"] == "interrupted" and by_id(found)[key]["restoration"] == "restored"
+        runs = sorted(p for p in (evidence / "mutants" / key).iterdir() if p.is_dir())
+        assert json.loads((runs[-1] / "launch.json").read_text(encoding="utf-8"))["aborted"] or len(runs) == 1
+
+
+DECOY_KINDS = ["parent", "report-dir", "report-fifo", "report-file", "root", "root-swap", "scratch-part"]
+
+
+@needs_bwrap
+@pytest.mark.parametrize("kind", DECOY_KINDS)
+def test_a_substituted_sandbox_path_is_never_followed_and_stops_the_campaign(world: dict[str, Path],
+                                                                             kind: str) -> None:
+    decoy = world["tmp"] / "decoy"
+    before = make_decoy(decoy)
+    mutants = [mutant("A-ESCAPE", 'ESCAPE = ""', f'ESCAPE = "{kind}|{decoy}"'),
+               mutant("Z-NEXT", "value >= 10", "value > 10")]
+    status, found, evidence = run_campaign(world, kind, mutants)
+    result = by_id(found)["A-ESCAPE"]
+    assert (result["outcome"], result["infrastructure_class"]) == ("INFRASTRUCTURE", "filesystem"), result
+    assert ("containment" in result["detail"]) == (kind != "parent"), result["detail"]   # parent: a changed copy
+    assert_stopped_at(found, status, "A-ESCAPE", ["Z-NEXT"])
+    assert decoy_state(decoy) == before, "nothing outside the scratch directory was read into evidence or written"
+    for path in (p for p in evidence.rglob("*") if p.is_file()):
+        assert MARKER.encode() not in path.read_bytes(), path
+    assert not (evidence / "mutants" / "A-ESCAPE" / "2-tests" / "junit.xml").exists() or kind == "parent"
+
+
+IDENTITY_CONFTEST = '''def pytest_collection_modifyitems(config, items):
+    drop = "test_b" if config.getoption("collectonly") else "test_a"     # as many tests, other tests
+    items[:] = [item for item in items if item.name != drop]
+'''
+
+
+@needs_bwrap
+def test_a_baseline_that_executes_other_tests_than_it_collects_is_refused(tmp_path: Path) -> None:
+    files = {"pkg/__init__.py": "", "pkg/m.py": "VALUE = 1\n", "tests/conftest.py": IDENTITY_CONFTEST,
+             "tests/test_m.py": "from pkg.m import VALUE\n\n\ndef test_a():\n    assert VALUE == 1\n\n\n"
+                                "def test_b():\n    assert VALUE\n\n\ndef test_c():\n    assert VALUE > 0\n"}
+    world = small_world(tmp_path, files)
+    inv = {"schema": mh.SCHEMA, "name": "identity", "security_sensitive": True,
+           "mutants": [mutant("M", "VALUE = 1", "VALUE = 2", ["tests/test_m.py"], file="pkg/m.py")]}
+    status, found, evidence = run_campaign(world, "identity", None, inv=inv)
+    baseline = found["baseline_before"][0]
+    assert baseline["collected"] == baseline["executed"]["passed"] == 2, "equal counts"
+    assert not baseline["ok"] and "collected and the executed test identities differ" in baseline["detail"]
+    assert status == mh.EXIT_BASELINE and found["first_failure"]["phase"] == "baseline-before"
+    assert not (evidence / "mutants").exists() and len(found["baseline_before"]) == 1, "stopped at the first failure"
 
 
 @needs_bwrap
@@ -661,10 +1079,7 @@ def test_a_failure_that_persists_after_restoration_is_inconclusive(tmp_path: Pat
                                     "def test_a_is_not_newer_than_b():\n"
                                     "    assert (ROOT / 'pkg/a.py').stat().st_mtime_ns <= "
                                     "(ROOT / 'pkg/b.py').stat().st_mtime_ns\n"}
-    (tmp_path / "home").mkdir()
-    (tmp_path / "prod").mkdir()
-    world = {"tmp": tmp_path, "repo": make_repo(tmp_path / "repo", files), "home": tmp_path / "home",
-             "prod": tmp_path / "prod"}
+    world = small_world(tmp_path, files)
     inv = {"schema": mh.SCHEMA, "name": "order", "security_sensitive": True,
            "mutants": [mutant("M", "VALUE = 1", "VALUE = 3", ["tests/test_order.py"], file="pkg/a.py")]}
     status, found, _ = run_campaign(world, "order", None, inv=inv)
@@ -696,10 +1111,11 @@ def test_a_launch_without_established_isolation_is_infrastructure_never_killed(w
                                              bwrap=shutil.which("bwrap", path="/usr/bin:/bin")), encoding="utf-8")
     launcher.chmod(0o755)
     kill = mutant("FAKE", "if value < low:", "if value > low:  # FAKE-LAUNCH")
-    status, found, evidence = run_campaign(world, mode, [kill], bwrap=str(launcher))
+    status, found, evidence = run_campaign(world, mode, [kill, mutant("NEXT", "value >= 10", "value > 10")],
+                                           bwrap=str(launcher))
     result = by_id(found)["FAKE"]
     assert (result["outcome"], result["infrastructure_class"]) == ("INFRASTRUCTURE", "isolation"), result
-    assert status == mh.EXIT_UNRESOLVED
+    assert_stopped_at(found, status, "FAKE", ["NEXT"])
     if mode == "no-confirmation":     # the tests did run and fail inside a real sandbox: still never KILLED
         report = mh.parse_junit(evidence / "mutants" / "FAKE" / "2-tests" / "junit.xml")
         assert report["counts"]["failed"] == 1 and not report["problems"]
@@ -713,11 +1129,14 @@ def test_a_launch_without_established_isolation_is_infrastructure_never_killed(w
 def test_each_canary_fails_when_its_isolation_is_missing_and_nothing_runs(world: dict[str, Path], weakening: str,
                                                                           failing: str) -> None:
     status, found, evidence = run_campaign(world, weakening, [mutant("K", "if value < low:", "if value > low:")],
-                                           weaken=frozenset({weakening}))
+                                           weaken=frozenset({weakening}), workers=2)
     assert status == mh.EXIT_REFUSED and "no mutant was executed" in found["refused"]
     classes = json.loads((evidence / "preflight" / "w0" / "preflight.json").read_text(encoding="utf-8"))["classes"]
     assert not classes[failing]["ok"], classes[failing]
     assert not (evidence / "mutants").exists() and "baseline_before" not in found and "mutants" not in found
+    assert list(found["preflight"]) == ["w0"] and not (evidence / "preflight" / "w1").exists(), "stopped at w0"
+    assert found["first_failure"] == {"phase": "preflight", "worker": 0, "kind": "isolation",
+                                      "detail": found["first_failure"]["detail"], "evidence": "preflight/w0"}
     if weakening == "expose-home":
         assert not classes["production-state"]["ok"]
 
@@ -733,6 +1152,7 @@ def test_the_preflight_report_shows_all_four_isolation_classes(world: dict[str, 
     assert checks["only the loopback interface"]["ok"]
     assert checks["no endpoint outside the sandbox received anything"]["ok"]
     assert checks["the parent's canary variables are absent"]["ok"] and checks["no write in /usr"]["ok"]
+    assert checks["the copy and the scratch directory are unchanged after the canary"]["ok"]
     assert not list(world["home"].glob(".mutation-harness-sentinel-*")), "the sentinels are removed"
 
 
@@ -765,14 +1185,17 @@ def test_kill_sets_are_compared_across_a_relocation(world: dict[str, Path]) -> N
     (world["repo"] / "pkg" / "limits.py").write_text(limits, encoding="utf-8")
     subprocess.run(["git", "add", "-A"], cwd=world["repo"], env=GIT_ENV, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "move"], cwd=world["repo"], env=GIT_ENV, check=True)
-    retarget = {"from": {"file": "pkg/calc.py", "target": "if value < low:"}, "reason": "clamp moved to limits"}
+    retarget = {"from": {"file": "pkg/calc.py", "target": "if value < low:", "replacement": "if value > low:"},
+                "reason": "clamp moved to limits"}
     after_inv = [mutant("CLAMP-LOW", "if value < low:", "if value > low:", file="pkg/limits.py", retargets=retarget),
                  mutant("LABEL", "value >= 10", "value > 10")]
     _, after, _ = run_campaign(world, "after", after_inv, workers=2)
     report = mh.compare(before, after)
-    assert report["passed"] and report["retargeted"] == ["CLAMP-LOW"] and report["kill_set_after"] == ["CLAMP-LOW"]
+    assert report["passed"] and [(e["id"], e["kind"]) for e in report["retargeted"]] == [("CLAMP-LOW", "moved")]
+    assert report["kill_set_after"] == ["CLAMP-LOW"] and not report["tests_lost"]
     weakened = [mutant("CLAMP-LOW", '"""Moved."""', '"""Moved, unchanged."""', file="pkg/limits.py",
-                       retargets=retarget), mutant("LABEL", "value >= 10", "value > 10")]
+                       retargets={**retarget, "approval": "fixture"}), mutant("LABEL", "value >= 10", "value > 10")]
     _, lost, _ = run_campaign(world, "lost", weakened)
     report = mh.compare(before, lost)
     assert not report["passed"] and report["lost_kills"] == [{"id": "CLAMP-LOW", "after": "SURVIVED"}]
+    assert report["retargeted"][0]["kind"] == "changed"

@@ -21,15 +21,19 @@ and the worker's own scratch directory (the disposable copy, HOME, pytest's base
 isolation classes (environment, filesystem, production state, network) are verified by canaries before any mutant
 runs, and every single sandbox launch is verified again: bubblewrap's own status report and a nonce confirmation
 written from inside the sandbox before the tests start. There is no degraded mode: if isolation cannot be established,
-nothing is run.
+nothing is run. The harness itself runs outside the sandbox: it reaches a sandbox-writable path only after the sandbox
+is confirmed terminated, never through a symlink, and only through directories whose identity it recorded (R2 of the
+F3 review). The first infrastructure, integrity or harness failure stops the whole campaign (R3), and test identities,
+not counts, are compared from the baseline's collection to the final baseline (R4).
 
 Exit status of run: 0 a valid campaign whose every survivor is dispositioned as equivalent; 1 a valid campaign with
 findings (an undispositioned survivor, an INVALID mutant, a contradicted equivalence claim, or a partial --only run);
 2 usage or inventory error; 3 refused before any mutant (unsafe configuration, isolation not established); 4 a
-baseline failed, no mutant was applied; 5 a mutant ended INFRASTRUCTURE or INCONCLUSIVE; 6 the campaign failed (the
-original repository changed, a copy could not be restored, the final baseline failed, or the run was aborted).
-check: 0 every active mutant applies, 1 otherwise. preflight: 0 or 3. compare: 0 the inventories are equivalent and
-the kill set is preserved, 1 otherwise.
+baseline failed, no mutant was applied; 5 a mutant ended INFRASTRUCTURE (the campaign stopped there) or INCONCLUSIVE;
+6 the campaign failed (the original repository changed, a copy could not be restored, a sandbox's termination could
+not be confirmed, an integrity failure or a harness exception, the final baseline failed, or an interruption).
+check: 0 every active mutant applies, 1 otherwise. preflight: 0 or 3. compare: 0 both results are consistent, the
+inventories are strictly equivalent, test coverage is preserved and the kill set is preserved (R1), 1 otherwise.
 """
 
 from __future__ import annotations
@@ -82,8 +86,12 @@ SENSITIVE_HOME = (".config", ".local/state", ".local/share", ".cache", ".ssh", "
                   ".codex", ".netrc", ".git-credentials", ".gitconfig", ".git", ".docker", ".kube", ".aws", ".npmrc",
                   ".pypirc", ".mozilla", ".pki")
 SCRATCH_PARTS = ("r", "h", "t", "j", "x", "m")   # copy, HOME, basetemp, JUnit, /tmp, /dev/shm
+REPORT_FILE, COLLECTED_FILE = "report.xml", "collected.json"    # written by pytest / the collector into <scratch>/j
+REPORT_LIMIT = 64 * 1024 * 1024      # the largest test report the harness reads
+MAX_DEPTH = 256                      # the deepest directory nesting the harness walks in a copy
 ROOT_LINKS = ("bin", "sbin", "lib", "lib32", "lib64", "libx32")
 WEAKENINGS = frozenset({"keep-env", "share-net", "share-pid", "writable-root", "expose-home", "expose-protected"})
+NOFOLLOW = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 
 
 class HarnessError(Exception):
@@ -99,6 +107,14 @@ class IntegrityError(HarnessError):
 
     def __init__(self, message: str) -> None:
         super().__init__(message, EXIT_FAILED)
+
+
+class ContainmentError(Exception):
+    """A sandbox-writable path is not what the harness created (a symlink, a special file, a replaced directory)."""
+
+
+class Aborted(Exception):
+    """The campaign is stopping: this run was killed by the stop, or no new sandbox may start."""
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -129,7 +145,8 @@ def write_json(path: Path, data: Any) -> None:
 
 
 def entry_state(path: Path) -> str:
-    """One file system entry, as compared in fingerprints: type, permission bits and content hash or link target."""
+    """One file system entry of the ORIGINAL repository, as compared in fingerprints: type, permission bits and content
+    hash or link target. (Sandbox-writable paths are read only through tree_state and read_beneath.)"""
     info = path.lstat()
     mode = stat.S_IMODE(info.st_mode)
     if stat.S_ISLNK(info.st_mode):
@@ -141,15 +158,172 @@ def entry_state(path: Path) -> str:
     return f"o:{info.st_mode:o}"
 
 
-def tree_state(root: Path) -> dict[str, str]:
-    """Every entry below *root* (directories, files, links; links are not followed), by relative path."""
+# ---------------------------------------------------------------------------------------------------------------------
+# Sandbox-writable paths (R2). The parent harness runs OUTSIDE the sandbox, so everything a sandbox could have written
+# (the worker's scratch directory: the copy, HOME, basetemp, reports, /tmp, /dev/shm) is reached only after its
+# sandbox is confirmed terminated, never through a symbolic link, and only through directories whose identity
+# (device and inode) the harness recorded when it created them. Only regular files are read or written.
+
+
+def identity(info: os.stat_result) -> tuple[int, int]:
+    """The device and inode of a file system entry."""
+    return info.st_dev, info.st_ino
+
+
+def open_dir(path: Path, expected: tuple[int, int] | None = None) -> int:
+    """A directory file descriptor for *path*, which must be a real directory (not a symlink), with *expected*'s
+    identity when given."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW)
+    except OSError as exc:
+        raise ContainmentError(f"{path} is not a directory the harness created ({exc.strerror})") from exc
+    if expected is not None and identity(os.fstat(fd)) != expected:
+        os.close(fd)
+        raise ContainmentError(f"{path} was replaced by another directory")
+    return fd
+
+
+def _open_at(directory: int, name: str, flags: int, listed: os.stat_result | None = None) -> int:
+    """Open *name* in *directory* without following a symlink; it must be the entry that was listed (if given)."""
+    try:
+        fd = os.open(name, flags | NOFOLLOW, dir_fd=directory)
+    except OSError as exc:
+        raise ContainmentError(f"{name}: {exc.strerror}") from exc
+    if listed is not None and identity(os.fstat(fd)) != identity(listed):
+        os.close(fd)
+        raise ContainmentError(f"{name} changed while it was read")
+    return fd
+
+
+def _relative_parts(rel: str) -> tuple[str, ...]:
+    parts = Path(rel).parts
+    if not parts or os.path.isabs(rel) or any(part in (".", "..") for part in parts):
+        raise ContainmentError(f"not a clean relative path: {rel!r}")
+    return parts
+
+
+def open_beneath(root: Path, expected: tuple[int, int] | None, rel: str, flags: int) -> int | None:
+    """Open the regular file *rel* below *root*, component by component, never following a symlink; the file must be
+    a regular file of the harness's user with a single link. None when the file itself does not exist (a missing or
+    substituted directory on the way is a ContainmentError)."""
+    parts = _relative_parts(rel)
+    fd = open_dir(root, expected)
+    try:
+        for part in parts[:-1]:
+            child = _open_at(fd, part, os.O_RDONLY | os.O_DIRECTORY)
+            os.close(fd)
+            fd = child
+        try:
+            target = os.open(parts[-1], flags | NOFOLLOW, dir_fd=fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ContainmentError(f"{rel}: {exc.strerror}") from exc
+    finally:
+        os.close(fd)
+    info = os.fstat(target)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+        os.close(target)
+        raise ContainmentError(f"{rel} is not a regular file of the harness (mode {info.st_mode:o}, "
+                               f"{info.st_nlink} links, owner {info.st_uid})")
+    return target
+
+
+def read_beneath(root: Path, expected: tuple[int, int] | None, rel: str, limit: int = REPORT_LIMIT) -> bytes | None:
+    """The contents of the regular file *rel* below *root* (see open_beneath); None when it does not exist."""
+    fd = open_beneath(root, expected, rel, os.O_RDONLY)
+    if fd is None:
+        return None
+    try:
+        if os.fstat(fd).st_size > limit:
+            raise ContainmentError(f"{rel} is larger than {limit} bytes")
+        chunks = []
+        while chunk := os.read(fd, 1 << 20):
+            chunks.append(chunk)
+            if sum(map(len, chunks)) > limit:
+                raise ContainmentError(f"{rel} is larger than {limit} bytes")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def write_beneath(root: Path, expected: tuple[int, int] | None, rel: str, data: bytes) -> None:
+    """Overwrite the existing regular file *rel* below *root* (see open_beneath); it is truncated only after the
+    checks, so a substituted file is never touched."""
+    fd = open_beneath(root, expected, rel, os.O_WRONLY)
+    if fd is None:
+        raise ContainmentError(f"{rel} is missing")
+    try:
+        os.ftruncate(fd, 0)
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+    finally:
+        os.close(fd)
+
+
+def _digest_fd(fd: int) -> str:
+    digest = hashlib.sha256()
+    while chunk := os.read(fd, 1 << 20):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def tree_state(root: Path, expected: tuple[int, int] | None = None) -> dict[str, str]:
+    """Every entry below *root* (directories, files, links), by relative path, in entry_state's format. Nothing is
+    followed: *root* must be a real directory (with *expected*'s identity when given), every directory is entered
+    through its parent's descriptor and must be the one that was listed, and only regular files are opened. A tree
+    that cannot be read this way raises ContainmentError."""
     state: dict[str, str] = {}
-    for directory, dirs, files in os.walk(root, followlinks=False):
-        base = Path(directory)
-        for name in sorted(dirs + files):
-            path = base / name
-            state[str(path.relative_to(root))] = entry_state(path)
+    fd = open_dir(root, expected)
+    try:
+        _walk(fd, "", state, 0)
+    except OSError as exc:
+        raise ContainmentError(f"{root} cannot be read safely: {exc}") from exc
+    finally:
+        os.close(fd)
     return state
+
+
+def _walk(fd: int, prefix: str, state: dict[str, str], depth: int) -> None:
+    if depth > MAX_DEPTH:
+        raise ContainmentError(f"{prefix} is nested deeper than {MAX_DEPTH} directories")
+    with os.scandir(fd) as entries:
+        names = sorted(entry.name for entry in entries)
+    for name in names:
+        rel, info = prefix + name, os.stat(name, dir_fd=fd, follow_symlinks=False)
+        mode = stat.S_IMODE(info.st_mode)
+        if stat.S_ISDIR(info.st_mode):
+            state[rel] = f"d:{mode:o}"
+            child = _open_at(fd, name, os.O_RDONLY | os.O_DIRECTORY, info)
+            try:
+                _walk(child, rel + "/", state, depth + 1)
+            finally:
+                os.close(child)
+        elif stat.S_ISLNK(info.st_mode):
+            state[rel] = f"l:{os.readlink(name, dir_fd=fd)}"
+        elif stat.S_ISREG(info.st_mode):
+            handle = _open_at(fd, name, os.O_RDONLY, info)
+            try:
+                state[rel] = f"f:{mode:o}:{_digest_fd(handle)}"
+            finally:
+                os.close(handle)
+        else:
+            state[rel] = f"o:{info.st_mode:o}"
+
+
+def remove_entry(parent: Path, name: str) -> None:
+    """Remove *parent*/*name* without following it: a real directory with shutil.rmtree (which never follows a
+    symlink inside the tree), anything else (a symlink, a special file) with unlink."""
+    path = parent / name
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(info.st_mode):
+        shutil.rmtree(path)
+    else:
+        path.unlink()
 
 
 def state_changes(expected: dict[str, str], actual: dict[str, str]) -> list[str]:
@@ -244,15 +418,31 @@ class Mutant:
 
 
 @dataclasses.dataclass(frozen=True)
+class Entry:
+    """A documented test-selection entry: an exclusion, an unsupported suite or a coverage reduction."""
+
+    subject: str
+    reason: str
+    approval: str | None = None
+
+    def record(self, field: str) -> dict[str, Any]:
+        """The entry as written in the inventory."""
+        return {field: self.subject, "reason": self.reason,
+                **({"approval": self.approval} if self.approval is not None else {})}
+
+
+@dataclasses.dataclass(frozen=True)
 class Inventory:
     """A validated mutant inventory."""
 
     name: str
     security_sensitive: bool
     mutants: tuple[Mutant, ...]
-    exclusions: tuple[tuple[str, str], ...]
-    unsupported_suites: tuple[tuple[str, str], ...]
+    exclusions: tuple[Entry, ...]
+    unsupported_suites: tuple[Entry, ...]
+    coverage_reductions: tuple[Entry, ...]
     sha256: str
+    text: str
 
     def duplicates(self) -> dict[str, list[str]]:
         """Active mutants that apply the same change with the same suites as an earlier one (reported, still run)."""
@@ -312,11 +502,14 @@ def _mutant(entry: Any, index: int) -> Mutant:  # pylint: disable=too-many-branc
     retargets = entry.get("retargets")
     if retargets is not None:
         source = retargets.get("from") if isinstance(retargets, dict) else None
-        if (not isinstance(source, dict) or set(retargets) != {"from", "reason"} or set(source) != {"file", "target"}
-                or not all(isinstance(v, str) and v for v in source.values())):
-            raise HarnessError(f"{where}: 'retargets' must be {{\"from\": {{\"file\", \"target\"}}, \"reason\"}}",
-                               EXIT_USAGE)
+        if (not isinstance(source, dict) or not {"from", "reason"} <= set(retargets) <= {"from", "reason", "approval"}
+                or set(source) != {"file", "target", "replacement"}
+                or not all(isinstance(v, str) and (v or k == "replacement") for k, v in source.items())):
+            raise HarnessError(f"{where}: 'retargets' must be {{\"from\": {{\"file\", \"target\", \"replacement\"}}, "
+                               "\"reason\", optional \"approval\"}", EXIT_USAGE)
         _text(retargets, "reason", f"{where} retargets")
+        if "approval" in retargets:
+            _text(retargets, "approval", f"{where} retargets")
     extra = {key: entry.get(key) for key in ("superseded_by", "reason", "approval")}
     if status == "superseded":
         for key in extra:
@@ -331,42 +524,63 @@ def _mutant(entry: Any, index: int) -> Mutant:  # pylint: disable=too-many-branc
                   _text(entry, "rationale", where), equivalent, retargets, **extra)
 
 
-def _documented(data: dict[str, Any], key: str, field: str) -> tuple[tuple[str, str], ...]:
-    found = []
-    for entry in data.get(key, []):
-        if not isinstance(entry, dict) or set(entry) != {field, "reason"}:
-            raise HarnessError(f"'{key}' entries must be {{\"{field}\": ..., \"reason\": ...}}", EXIT_USAGE)
-        found.append((_relative(_text(entry, field, key), key), _text(entry, "reason", key)))
+def _documented(data: dict[str, Any], key: str, field: str, approval: str) -> tuple[Entry, ...]:
+    """The entries of *key*; *approval* is 'never', 'optional' or 'required'. A subject may occur only once."""
+    found: list[Entry] = []
+    entries = data.get(key, [])
+    if not isinstance(entries, list):
+        raise HarnessError(f"'{key}' must be a list", EXIT_USAGE)
+    keys = {field, "reason"} | ({"approval"} if approval != "never" else set())
+    for entry in entries:
+        if not isinstance(entry, dict) or not {field, "reason"} <= set(entry) <= keys or (
+                approval == "required" and "approval" not in entry):
+            raise HarnessError(f"'{key}' entries must be {{\"{field}\", \"reason\""
+                               + {"never": "", "optional": ", optional \"approval\"", "required": ", \"approval\""}
+                               [approval] + "}", EXIT_USAGE)
+        found.append(Entry(_relative(_text(entry, field, key), key), _text(entry, "reason", key),
+                           _text(entry, "approval", key) if "approval" in entry else None))
+    subjects = [e.subject for e in found]
+    if len(set(subjects)) != len(subjects):
+        raise HarnessError(f"'{key}' names an entry twice: {sorted({s for s in subjects if subjects.count(s) > 1})}",
+                           EXIT_USAGE)
     return tuple(found)
 
 
 def load_inventory(path: Path) -> Inventory:
-    """Read and validate an inventory: unknown keys, duplicate ids and malformed entries are refused."""
-    raw = path.read_bytes()
+    """Read and validate an inventory file (see parse_inventory)."""
+    return parse_inventory(path.read_bytes(), str(path))
+
+
+def parse_inventory(raw: bytes, where: str) -> Inventory:
+    """Validate an inventory: unknown keys, duplicate ids and malformed entries are refused."""
     try:
-        data = json.loads(raw)
+        text = raw.decode("utf-8")
+        data = json.loads(text)
     except ValueError as exc:
-        raise HarnessError(f"{path}: not JSON: {exc}", EXIT_USAGE) from exc
-    allowed = {"schema", "name", "security_sensitive", "mutants", "exclusions", "unsupported_suites", "description"}
+        raise HarnessError(f"{where}: not UTF-8 JSON: {exc}", EXIT_USAGE) from exc
+    allowed = {"schema", "name", "security_sensitive", "mutants", "exclusions", "unsupported_suites",
+               "coverage_reductions", "description"}
     if not isinstance(data, dict) or data.get("schema") != SCHEMA or set(data) - allowed:
-        raise HarnessError(f"{path}: not a {SCHEMA} inventory (or unknown keys)", EXIT_USAGE)
+        raise HarnessError(f"{where}: not a {SCHEMA} inventory (or unknown keys)", EXIT_USAGE)
     if not isinstance(data.get("security_sensitive"), bool):
-        raise HarnessError(f"{path}: 'security_sensitive' must be true or false", EXIT_USAGE)
+        raise HarnessError(f"{where}: 'security_sensitive' must be true or false", EXIT_USAGE)
     entries = data.get("mutants")
     if not isinstance(entries, list) or not entries:
-        raise HarnessError(f"{path}: 'mutants' must be a non-empty list", EXIT_USAGE)
+        raise HarnessError(f"{where}: 'mutants' must be a non-empty list", EXIT_USAGE)
     mutants = [_mutant(entry, index) for index, entry in enumerate(entries)]
     ids = [m.id for m in mutants]
     duplicate_ids = sorted({i for i in ids if ids.count(i) > 1})
     if duplicate_ids:
-        raise HarnessError(f"{path}: duplicate mutant ids {duplicate_ids}", EXIT_USAGE)
+        raise HarnessError(f"{where}: duplicate mutant ids {duplicate_ids}", EXIT_USAGE)
     active = {m.id for m in mutants if m.active}
     for mutant in mutants:
         if mutant.status == "superseded" and mutant.superseded_by not in active:
             raise HarnessError(f"mutant {mutant.id}: superseded_by must name an active mutant", EXIT_USAGE)
-    return Inventory(_text(data, "name", str(path)), data["security_sensitive"],
-                     tuple(sorted(mutants, key=lambda m: m.id)), _documented(data, "exclusions", "test"),
-                     _documented(data, "unsupported_suites", "suite"), sha256(raw))
+    return Inventory(_text(data, "name", where), data["security_sensitive"],
+                     tuple(sorted(mutants, key=lambda m: m.id)),
+                     _documented(data, "exclusions", "test", "optional"),
+                     _documented(data, "unsupported_suites", "suite", "never"),
+                     _documented(data, "coverage_reductions", "test", "required"), sha256(raw), text)
 
 
 def apply_mutation(source: bytes, mutant: Mutant) -> tuple[bytes | None, str]:
@@ -556,12 +770,43 @@ IMPORT_CHECK = (
     "print('IMPORTED ' + sys.argv[1])\n")
 
 
+def _sandbox_collector() -> None:  # pragma: no cover - runs inside the sandbox
+    """Collect (pytest --collect-only, the arguments in argv[2:]) and write every collected item's node id and the
+    test identity its JUnit report entry would carry, computed by the installed pytest's own functions, as JSON to
+    argv[1]. Running pytest.main here instead of `python -m pytest` changes nothing pytest sees (sys.path[0] is the
+    working directory either way); a difference could only make the baseline's identity check fail, never pass."""
+    # pylint: disable=import-outside-toplevel,reimported
+    import json as _json
+    import os as _os
+    import sys as _sys
+
+    import pytest as _pytest
+    from _pytest.junitxml import bin_xml_escape, mangle_test_address
+
+    class Collected:  # pylint: disable=too-few-public-methods
+        """The plugin that records the final item list (after --deselect and every modifyitems hook)."""
+
+        @staticmethod
+        def pytest_collection_finish(session: Any) -> None:
+            """Write [node id, JUnit identity] for every item."""
+            found = []
+            for item in session.items:
+                names = mangle_test_address(item.nodeid)
+                found.append([item.nodeid, ".".join(names[:-1]) + "::" + bin_xml_escape(names[-1])])
+            with open(_sys.argv[1], "x", encoding="utf-8") as handle:
+                _json.dump(found, handle)
+
+    _sys.path[0] = _os.getcwd()
+    _sys.exit(int(_pytest.main(_sys.argv[2:], plugins=[Collected()])))
+
+
 def _sandbox_source(function: Callable[[], None]) -> str:
     return "from typing import Any\n" + textwrap.dedent(inspect.getsource(function)) + f"\n{function.__name__}()\n"
 
 
 BOOTSTRAP = _sandbox_source(_sandbox_bootstrap)
 CANARY = _sandbox_source(_sandbox_canary)
+COLLECTOR = _sandbox_source(_sandbox_collector)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -603,6 +848,11 @@ class RunRecord:  # pylint: disable=too-many-instance-attributes
     report: dict[str, Any] = dataclasses.field(default_factory=dict)
     env: dict[str, str] = dataclasses.field(default_factory=dict)
     sandbox_argv: list[str] = dataclasses.field(default_factory=list)
+    containment: list[str] = dataclasses.field(default_factory=list)
+    aborted: bool = False         # killed because the campaign is stopping (never judged)
+    reaped: bool = True           # the sandbox's init (and with it its whole PID namespace) is confirmed gone
+    collected: list[list[str]] | None = None
+    collection_problems: list[str] = dataclasses.field(default_factory=list)
 
     @property
     def af_unix(self) -> bool:
@@ -611,28 +861,49 @@ class RunRecord:  # pylint: disable=too-many-instance-attributes
 
 
 class Registry:
-    """The sandboxes running now, so that an abort can stop all of them."""
+    """Every sandbox of the campaign: the running ones, so that a stop can kill all of them, and whether each one that
+    was launched is confirmed terminated. Once closed, no new sandbox may run."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._live: set[Any] = set()
+        self.closed = False
+        self.launched = 0
+        self.terminated = 0
+        self.unconfirmed: list[str] = []
 
-    def add(self, item: Any) -> None:
-        """Track a running sandbox."""
+    def add(self, item: Any) -> bool:
+        """Track a running sandbox; False (and the sandbox is killed at once) when the registry is closed."""
         with self._lock:
-            self._live.add(item)
+            self.launched += 1
+            if not self.closed:
+                self._live.add(item)
+                return True
+        item.abort()
+        return False
 
-    def discard(self, item: Any) -> None:
-        """Forget a finished sandbox."""
+    def discard(self, item: Any, label: str, terminated: bool) -> None:
+        """Forget a finished sandbox and record whether its termination was confirmed."""
         with self._lock:
             self._live.discard(item)
+            if terminated:
+                self.terminated += 1
+            else:
+                self.unconfirmed.append(label)
 
-    def kill_all(self) -> None:
-        """Kill every running sandbox (its PID namespace through a verified pidfd, then the launcher)."""
+    def close(self) -> None:
+        """No new sandbox; kill every running one (its PID namespace through a verified pidfd, then the launcher)."""
         with self._lock:
+            self.closed = True
             live = list(self._live)
         for item in live:
-            item.kill()
+            item.abort()
+
+    def summary(self) -> dict[str, Any]:
+        """Launched and confirmed-terminated sandboxes."""
+        with self._lock:
+            return {"launched": self.launched, "confirmed_terminated": self.terminated,
+                    "running": len(self._live), "unconfirmed": list(self.unconfirmed)}
 
 
 class _Launch:
@@ -641,6 +912,7 @@ class _Launch:
     def __init__(self, proc: subprocess.Popen[bytes], status_fd: int, conf_fd: int) -> None:
         self.proc, self.records, self.confirmation = proc, [], b""
         self.lock = threading.Lock()
+        self.aborted = False
         self.pidfd: int | None = None
         self.child_pid: int | None = None
         self.pid_namespace = ""
@@ -697,6 +969,11 @@ class _Launch:
         if self.proc.returncode is None:
             self.proc.kill()
 
+    def abort(self) -> None:
+        """Kill the sandbox because the campaign is stopping (its run is then never judged)."""
+        self.aborted = True
+        self.kill()
+
     def finish(self, deadline: float) -> bool:
         """Wait for the readers; True when the sandbox's init has terminated: polled on its verified pidfd, or implied
         by bubblewrap's own exit (bubblewrap waits for it). That proves the whole sandbox is gone: the init of a PID
@@ -726,7 +1003,9 @@ class Sandbox:
     def __init__(self, plan: Plan, directory: Path, registry: Registry) -> None:
         self.plan, self.dir, self.registry = plan, directory, registry
         self.copy, self.home, self.basetemp = directory / "r", directory / "h", directory / "t"
-        self.junit = directory / "j" / "report.xml"
+        self.junit = directory / "j" / REPORT_FILE
+        self.collected = directory / "j" / COLLECTED_FILE
+        self.identities: dict[str, tuple[int, int]] = {}    # "." (the worker directory) and its parts but "t"
 
     def env(self) -> dict[str, str]:
         """The complete, allow-listed child environment."""
@@ -744,17 +1023,69 @@ class Sandbox:
 
     def stray(self) -> list[str]:
         """Entries a run left in the worker directory itself (only the scratch parts belong there)."""
-        return [f"+ <scratch>/{entry}" for entry in sorted(os.listdir(self.dir)) if entry not in SCRATCH_PARTS]
+        fd = open_dir(self.dir, self.identities.get("."))
+        try:
+            return [entry for entry in sorted(os.listdir(fd)) if entry not in SCRATCH_PARTS]
+        finally:
+            os.close(fd)
+
+    def create(self) -> None:
+        """Create the worker directory (it must not exist) and record its identity."""
+        self.dir.mkdir(mode=0o700)
+        self.identities["."] = identity(self.dir.lstat())
+
+    def own_directory(self) -> list[str]:
+        """Problems of the worker directory itself: it must still be the directory the harness created, with its
+        owner and mode. When it is not, nothing below it is ever read, written or removed."""
+        try:
+            info = self.dir.lstat()
+        except OSError as exc:
+            return [f"the worker directory cannot be examined: {exc.strerror}"]
+        if not stat.S_ISDIR(info.st_mode) or identity(info) != self.identities.get("."):
+            return ["the worker directory was replaced"]
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            return [f"the worker directory's owner or mode changed (uid {info.st_uid}, mode "
+                    f"{stat.S_IMODE(info.st_mode):o})"]
+        return []
+
+    def containment(self) -> list[str]:
+        """After a run whose sandbox is confirmed terminated: every scratch part must still be the real directory the
+        harness created (the basetemp, which pytest itself removes and recreates, may be any real directory or
+        absent). A symlink, a special file or a replaced directory is a containment violation."""
+        problems = self.own_directory()
+        if problems:
+            return problems
+        for part in SCRATCH_PARTS:
+            try:
+                info = (self.dir / part).lstat()
+            except FileNotFoundError:
+                problems += [] if part == "t" else [f"<scratch>/{part} is missing"]
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                problems.append(f"<scratch>/{part} was replaced by a symlink to {os.readlink(self.dir / part)}")
+            elif not stat.S_ISDIR(info.st_mode):
+                problems.append(f"<scratch>/{part} was replaced by a special file or a file (mode {info.st_mode:o})")
+            elif part in self.identities and identity(info) != self.identities[part]:
+                problems.append(f"<scratch>/{part} was replaced by another directory")
+        return problems
 
     def reset(self) -> None:
-        """Fresh, empty HOME, basetemp, JUnit, /tmp and /dev/shm for the next run; strays are removed."""
-        for entry in sorted(os.listdir(self.dir)):
-            if entry not in SCRATCH_PARTS:
-                _remove(self.dir / entry)
+        """Fresh, empty HOME, basetemp, JUnit, /tmp and /dev/shm for the next run; strays are removed. Nothing is
+        followed (remove_entry), and nothing is touched when the worker directory itself is not the harness's."""
+        problems = self.own_directory()
+        if problems:
+            raise IntegrityError(f"{self.dir}: {problems[0]}; nothing below it is touched")
+        for entry in self.stray():
+            remove_entry(self.dir, entry)
         for part in SCRATCH_PARTS[1:]:
-            _remove(self.dir / part)
+            remove_entry(self.dir, part)
             if part != "t":
                 (self.dir / part).mkdir(mode=0o700)
+                self.identities[part] = identity((self.dir / part).lstat())
+
+    def read_scratch(self, name: str) -> bytes | None:
+        """A file the sandbox wrote into <scratch>/j (a report), read without following anything (read_beneath)."""
+        return read_beneath(self.dir, self.identities.get("."), f"j/{name}")
 
     def command(self, cwd: Path, status_fd: int, boot: dict[str, Any]) -> list[str]:
         """The bubblewrap command line."""
@@ -793,7 +1124,11 @@ class Sandbox:
 
     def run(self, kind: str, argv: list[str], *, cwd: Path, timeout: float, enforce: bool = True,
             launcher_env: dict[str, str] | None = None) -> RunRecord:
-        """Run *argv* in a fresh sandbox; kill and reap it on timeout; verify the launch (see verify_launch)."""
+        """Run *argv* in a fresh sandbox; kill and reap it on timeout or when the campaign stops; verify the launch
+        (see verify_launch). The scratch directory is not examined here (Worker.execute does, once the sandbox is
+        confirmed terminated)."""
+        if self.registry.closed:
+            raise Aborted("the campaign is stopping: no new sandbox is started")
         record = RunRecord(kind, argv, env=self.env())
         self.reset()
         nonce = secrets.token_hex(16)
@@ -817,37 +1152,32 @@ class Sandbox:
         os.close(status_w)
         launch = _Launch(proc, status_r, conf_r)
         self.registry.add(launch)
+        reaped = False
         try:
-            record.stdout, record.stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            record.timed_out = True
-            launch.kill()
             try:
-                record.stdout, record.stderr = proc.communicate(timeout=60)
-            except subprocess.TimeoutExpired as exc:
-                raise IntegrityError(f"a timed-out sandbox could not be reaped: {argv[:4]}") from exc
+                record.stdout, record.stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                record.timed_out = True
+                launch.kill()
+                try:
+                    record.stdout, record.stderr = proc.communicate(timeout=60)
+                except subprocess.TimeoutExpired as exc:
+                    raise IntegrityError(f"a timed-out sandbox could not be reaped: {argv[:4]}") from exc
+            reaped = launch.finish(time.monotonic() + 30)
         finally:
-            self.registry.discard(launch)
-        reaped = launch.finish(time.monotonic() + 30)
+            self.registry.discard(launch, f"{self.dir.name} {kind}", reaped)
         record.seconds = round(time.monotonic() - started, 3)
         record.returncode, record.launcher = proc.returncode, launch.records
         record.confirmation = launch.confirmation.decode(errors="replace")
+        record.aborted, record.reaped = launch.aborted, reaped
         record.problems = verify_launch(record, nonce, self.plan.host_ns, reaped)
-        record.changes = self.stray()
         return record
 
 
 def display_argv(argv: list[str]) -> list[str]:
     """An argument list for the evidence, with the harness's own code strings replaced by their hashes."""
-    names = {BOOTSTRAP: "bootstrap", CANARY: "canary", IMPORT_CHECK: "import check"}
+    names = {BOOTSTRAP: "bootstrap", CANARY: "canary", IMPORT_CHECK: "import check", COLLECTOR: "collector"}
     return [f"<{names[a]} sha256={sha256(a.encode())}>" if a in names else a for a in argv]
-
-
-def _remove(path: Path) -> None:
-    if path.is_symlink() or path.is_file():
-        path.unlink()
-    elif path.exists():
-        shutil.rmtree(path)
 
 
 def verify_launch(record: RunRecord, nonce: str, host_ns: dict[str, str], reaped: bool) -> list[str]:
@@ -883,13 +1213,24 @@ def verify_launch(record: RunRecord, nonce: str, host_ns: dict[str, str], reaped
 # Test reports and classification
 
 
-def parse_junit(path: Path) -> dict[str, Any]:
-    """A pytest JUnit report: every test id with its outcome, the counts, and whether the report is complete and
-    consistent with itself (declared totals equal to the recorded test cases)."""
+def parse_junit(source: Path | bytes | None) -> dict[str, Any]:
+    """A pytest JUnit report (its bytes, already read safely, or a harness-written evidence file): every test id with
+    its outcome, the counts, and whether the report is complete and consistent with itself (declared totals equal to
+    the recorded test cases). A report with a document type declaration (entities) is refused unparsed."""
     report: dict[str, Any] = {"outcomes": {}, "problems": []}
     try:
-        root = ET.parse(path).getroot()
-    except (OSError, ET.ParseError) as exc:
+        data = source.read_bytes() if isinstance(source, Path) else source
+    except OSError as exc:
+        data, report["problems"] = None, [f"no readable JUnit report: {exc.strerror}"]
+    if data is None:
+        report["problems"] = report["problems"] or ["no JUnit report"]
+        return report
+    if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
+        report["problems"].append("the JUnit report declares a document type or entities: not parsed")
+        return report
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as exc:
         report["problems"].append(f"no readable JUnit report: {exc}")
         return report
     suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
@@ -926,7 +1267,7 @@ def infrastructure(run: RunRecord) -> list[str]:
         classes.append("abnormal-termination")
     if run.af_unix:
         classes.append("af-unix")
-    if run.changes:
+    if run.changes or run.containment:
         classes.append("filesystem")
     counts = run.report.get("counts", {})
     failing = bool(counts.get("failed", 0) + counts.get("error", 0))
@@ -954,6 +1295,7 @@ def judge(run: RunRecord, expected: frozenset[str]) -> Verdict:
     if classes:
         return Verdict("INFRASTRUCTURE", f"{', '.join(classes)}: exit status {run.returncode}"
                        + (f"; {'; '.join(run.problems[:3])}" if run.problems else "")
+                       + (f"; containment: {'; '.join(run.containment[:3])}" if run.containment else "")
                        + (f"; {len(run.changes)} unexpected file system changes" if run.changes else ""),
                        tuple(classes))
     outcomes: dict[str, str] = run.report["outcomes"]
@@ -1101,6 +1443,9 @@ def validate(config: Config) -> Setup:  # pylint: disable=too-many-branches
     bwrap = config.bwrap or shutil.which("bwrap", path=SYSTEM_PATH)
     if not bwrap:
         raise HarnessError("bubblewrap (bwrap) is not installed: isolation cannot be established; nothing is run")
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise HarnessError("shutil.rmtree is not safe against symlink attacks on this platform: sandbox-written "
+                           "scratch directories cannot be removed safely; nothing is run")
     if config.weaken - WEAKENINGS:
         raise HarnessError(f"unknown weakening {sorted(config.weaken - WEAKENINGS)}", EXIT_USAGE)
     path_dirs = [str(Path(config.python).parent), *config.path_dirs, "/usr/local/bin", "/usr/bin", "/bin"]
@@ -1181,12 +1526,15 @@ def source_manifest(repo: Path, allow_dirty: bool) -> tuple[list[str], dict[str,
     return files, manifest
 
 
-def build_copy(repo: Path, files: list[str], manifest: dict[str, str], copy: Path) -> dict[str, str]:
-    """A standalone copy (no Git metadata, nothing ignored, no bytecode), verified entry by entry against the
-    manifest; returns its complete pristine state (with directories)."""
-    if copy.exists():
-        shutil.rmtree(copy)
+def build_copy(repo: Path, files: list[str], manifest: dict[str, str],
+               parent: Path) -> tuple[dict[str, str], tuple[int, int]]:
+    """A standalone copy <parent>/r (no Git metadata, nothing ignored, no bytecode), verified entry by entry against
+    the manifest; returns its complete pristine state (with directories) and the copy root's identity. A previous
+    copy is removed without following anything (remove_entry). Called only while no sandbox of the worker runs."""
+    remove_entry(parent, "r")
+    copy = parent / "r"
     copy.mkdir(mode=0o700)
+    root = identity(copy.lstat())
     for rel in files:
         source, target = repo / rel, copy / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1195,12 +1543,41 @@ def build_copy(repo: Path, files: list[str], manifest: dict[str, str], copy: Pat
         else:
             shutil.copyfile(source, target, follow_symlinks=False)
             os.chmod(target, stat.S_IMODE(source.lstat().st_mode))
-    state = tree_state(copy)
+    state = tree_state(copy, root)
     files_only = {rel: value for rel, value in state.items() if not value.startswith("d:")}
     if files_only != manifest:
         raise IntegrityError(f"the copy {copy} differs from the source manifest: "
                              f"{state_changes(manifest, files_only)[:5]}")
-    return state
+    return state, root
+
+
+def parse_collected(data: bytes | None) -> tuple[list[list[str]] | None, list[str]]:
+    """The collector's record: [node id, JUnit identity] per collected test."""
+    if data is None:
+        return None, ["no collection record"]
+    try:
+        found = json.loads(data)
+    except ValueError as exc:
+        return None, [f"unreadable collection record: {exc}"]
+    if not isinstance(found, list) or not all(isinstance(e, list) and len(e) == 2 and all(isinstance(s, str) for s in e)
+                                              for e in found):
+        return None, ["malformed collection record"]
+    return found, []
+
+
+def identity_problems(collected: list[list[str]], executed: frozenset[str]) -> list[str]:
+    """R4: the collected tests (normalized to the identities their JUnit entries carry) must be exactly the executed
+    tests: equal counts are not enough, and two collected tests may not share one identity."""
+    nodeids, ids = [n for n, _ in collected], [i for _, i in collected]
+    problems = []
+    if len(set(nodeids)) != len(nodeids) or len(set(ids)) != len(ids):
+        doubled = sorted({i for i in ids if ids.count(i) > 1} | {n for n in nodeids if nodeids.count(n) > 1})
+        problems.append(f"collected test identities are not unique: {doubled[:5]}")
+    only_collected, only_executed = sorted(set(ids) - executed), sorted(executed - set(ids))
+    if only_collected or only_executed:
+        problems.append(f"the collected and the executed test identities differ: collected only {only_collected[:5]} "
+                        f"({len(only_collected)}), executed only {only_executed[:5]} ({len(only_executed)})")
+    return problems
 
 
 class Worker:
@@ -1213,33 +1590,86 @@ class Worker:
         self.pristine: dict[str, str] = {}
 
     def build(self) -> None:
-        """(Re)build the copy from the original repository, verified against the campaign's source manifest."""
-        self.dir.mkdir(mode=0o700, exist_ok=True)
-        for part in SCRATCH_PARTS[1:]:
-            (self.dir / part).mkdir(mode=0o700, exist_ok=True)
-        self.pristine = build_copy(self.campaign.setup.repo, self.campaign.files, self.campaign.manifest,
-                                   self.sandbox.copy)
+        """(Re)build the copy from the original repository, verified against the campaign's source manifest (and,
+        when rebuilt, against the first build). Only inside the worker directory the harness created, and only while
+        none of this worker's sandboxes runs."""
+        if "." not in self.sandbox.identities:
+            self.sandbox.create()
+        problems = self.sandbox.own_directory()
+        if problems:
+            raise IntegrityError(f"{self.dir}: {problems[0]}; nothing below it is touched")
+        state, self.sandbox.identities["r"] = build_copy(self.campaign.setup.repo, self.campaign.files,
+                                                         self.campaign.manifest, self.dir)
+        if self.pristine and state != self.pristine:
+            raise IntegrityError(f"a rebuilt copy differs from the first: {state_changes(self.pristine, state)[:5]}")
+        self.pristine = state
 
-    def pytest_argv(self, selection: tuple[str, ...], collect: bool = False) -> list[str]:
+    def copy_state(self) -> dict[str, str] | None:
+        """The copy's state, read without following anything through the recorded identities; None when it cannot
+        be read safely (a containment violation)."""
+        if self.sandbox.own_directory():
+            return None
+        try:
+            return tree_state(self.sandbox.copy, self.sandbox.identities.get("r"))
+        except ContainmentError:
+            return None
+
+    def _common_argv(self) -> list[str]:
+        return ["-p", "no:cacheprovider", "-q", "-rfEsx", "--color=no", f"--basetemp={self.sandbox.basetemp}"]
+
+    def _deselect(self, exclusions: bool = True) -> list[str]:
+        return [arg for entry in self.campaign.inventory_exclusions for arg in ("--deselect", entry.subject)] \
+            if exclusions else []
+
+    def pytest_argv(self, selection: tuple[str, ...]) -> list[str]:
         """The pytest command: no bytecode, no cache provider, the worker's own basetemp and JUnit report."""
-        argv = [self.campaign.plan.python, "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q", "-rfEsx",
-                "--color=no", f"--basetemp={self.sandbox.basetemp}"]
-        argv += ["--collect-only"] if collect else [f"--junitxml={self.sandbox.junit}", "-o", "junit_family=xunit2"]
-        for test, _ in self.campaign.inventory_exclusions:
-            argv += ["--deselect", test]
-        return argv + list(selection)
+        return [self.campaign.plan.python, "-B", "-m", "pytest", *self._common_argv(),
+                f"--junitxml={self.sandbox.junit}", "-o", "junit_family=xunit2", *self._deselect(), *selection]
+
+    def collect_argv(self, selection: tuple[str, ...], exclusions: bool = True) -> list[str]:
+        """The collection command: the same options and deselections, through the collector (_sandbox_collector)."""
+        return [self.campaign.plan.python, "-B", "-c", COLLECTOR, str(self.sandbox.collected), *self._common_argv(),
+                "--collect-only", *self._deselect(exclusions), *selection]
 
     def execute(self, kind: str, argv: list[str], expected: dict[str, str], where: Path,
                 **kwargs: Any) -> RunRecord:
-        """One sandboxed run in the copy, its file system check against *expected*, and its evidence."""
+        """One sandboxed run in the copy. Only once its sandbox is confirmed terminated (otherwise the scratch is
+        never touched and the campaign stops): the containment check of the scratch directory, the copy's state
+        against *expected*, the reports read without following anything, and the evidence. A changed copy is
+        rebuilt; a run killed by the campaign's stop raises Aborted after its evidence is kept."""
         run = self.sandbox.run(kind, argv, cwd=self.sandbox.copy, timeout=self.campaign.setup.config.timeout,
                                **kwargs)
-        run.changes += state_changes(expected, tree_state(self.sandbox.copy))
-        if kind.startswith("tests"):
-            run.report = parse_junit(self.sandbox.junit)
-        self.campaign.keep(where, run, self.sandbox.junit if kind.startswith("tests") else None)
-        if run.changes:
+        files: dict[str, bytes] = {}
+        if not run.reaped:
+            self.campaign.keep(where, run, files)
+            raise IntegrityError(f"{self.dir.name} {kind}: the sandbox's processes are not confirmed terminated; "
+                                 "its scratch directory is not touched")
+        run.containment = self.sandbox.containment()
+        if not run.containment:
+            run.changes += [f"+ <scratch>/{entry}" for entry in self.sandbox.stray()]
+            try:
+                run.changes += state_changes(expected, tree_state(self.sandbox.copy, self.sandbox.identities["r"]))
+            except ContainmentError as exc:
+                run.containment.append(f"the copy: {exc}")
+        wanted = [REPORT_FILE] * kind.startswith("tests") + [COLLECTED_FILE] * (kind == "collect")
+        for name in wanted if not (run.containment or run.aborted) else []:
+            try:
+                data = self.sandbox.read_scratch(name)
+            except ContainmentError as exc:
+                run.containment.append(f"<scratch>/j/{name}: {exc}")
+                continue
+            if data is not None:
+                files[name] = data
+        if REPORT_FILE in wanted:
+            run.report = parse_junit(None if run.containment else files.get(REPORT_FILE))
+        if COLLECTED_FILE in wanted:
+            run.collected, run.collection_problems = parse_collected(
+                None if run.containment else files.get(COLLECTED_FILE))
+        self.campaign.keep(where, run, files)
+        if run.changes or run.containment:
             self.build()      # never reuse a copy that changed unexpectedly (its evidence is kept above)
+        if run.aborted:
+            raise Aborted(f"{self.dir.name} {kind} was killed by the campaign's stop")
         return run
 
     def preflight(self, where: Path) -> dict[str, Any]:
@@ -1254,26 +1684,41 @@ class Worker:
 
     def baseline(self, label: str, selections: dict[str, tuple[str, ...]],
                  modules: list[str]) -> list[dict[str, Any]]:
-        """Rule 3/7 and D6: every selection must collect at least one test, run completely, and pass entirely
-        (no failure, error or skip); every mutated module must import unmutated."""
+        """Rule 3/7, D6 and R4: every selection must collect at least one test, run completely and pass entirely (no
+        failure, error or skip), with executed test identities equal to the collected ones and, after the first
+        baseline, to the first baseline's; every mutated module must import unmutated. Stops at the first failed
+        check (the campaign then stops: R3)."""
         results = []
         for name, selection in selections.items():
             where = self.campaign.evidence / label / f"w{self.index}" / name
-            collected = self.execute("collect", self.pytest_argv(selection, collect=True), self.pristine,
-                                     where / "1-collect")
-            ids = [line for line in collected.stdout.decode(errors="replace").splitlines() if "::" in line]
+            collected = self.execute("collect", self.collect_argv(selection), self.pristine, where / "1-collect")
             run = self.execute("tests", self.pytest_argv(selection), self.pristine, where / "2-tests")
-            verdict = judge(run, self.campaign.expected.get(selection, frozenset(run.report.get("outcomes", {}))))
-            ok = (verdict.outcome == "SURVIVED" and collected.returncode == 0 and not run_signals(collected)
-                  and len(ids) == len(run.report["outcomes"]) > 0)   # the final baseline: the first one's exact tests
-            results.append({"worker": self.index, "selection": name, "ok": ok, "detail": verdict.detail,
-                            "collected": len(ids), "executed": run.report.get("counts", {}),
-                            "collect_problems": collected.problems, "tests": sorted(run.report.get("outcomes", {}))})
+            executed = frozenset(run.report.get("outcomes", {}))
+            expected = self.campaign.expected.get(selection)
+            verdict = judge(run, executed if expected is None else expected)
+            problems = [] if verdict.outcome == "SURVIVED" else [f"{verdict.outcome}: {verdict.detail}"]
+            if collected.returncode != 0 or run_signals(collected):
+                problems.append(f"the collection ended with exit {collected.returncode} {run_signals(collected)}"
+                                + (f": {'; '.join(collected.containment[:2])}" if collected.containment else ""))
+            problems += collected.collection_problems
+            if collected.collected is not None:
+                problems += identity_problems(collected.collected, executed)
+            if not executed:
+                problems.append("no test was executed")
+            results.append({"worker": self.index, "selection": name, "ok": not problems,
+                            "detail": "; ".join(problems) or verdict.detail,
+                            "collected": len(collected.collected or []), "executed": run.report.get("counts", {}),
+                            "collect_problems": collected.problems, "tests": sorted(executed)})
+            if problems:
+                return results
+            self.campaign.expected.setdefault(selection, executed)
         for rel in modules:
             where = self.campaign.evidence / label / f"w{self.index}" / f"import-{rel.replace('/', '_')}"
             run = self.import_check(rel, self.pristine, where)
-            ok = run.returncode == 0 and not run.problems and not run.changes and b"IMPORTED " in run.stdout
+            ok = run.returncode == 0 and not run_signals(run) and b"IMPORTED " in run.stdout
             results.append({"worker": self.index, "module": rel, "ok": ok, "detail": f"exit {run.returncode}"})
+            if not ok:
+                return results
         return results
 
     def mutant(self, mutant: Mutant) -> dict[str, Any]:
@@ -1283,7 +1728,8 @@ class Worker:
 
 def run_signals(run: RunRecord) -> list[str]:
     """Infrastructure signals of a non-test run (collect-only, import check)."""
-    found = ["timeout"] * run.timed_out + ["isolation"] * bool(run.problems) + ["filesystem"] * bool(run.changes)
+    found = (["timeout"] * run.timed_out + ["isolation"] * bool(run.problems)
+             + ["filesystem"] * bool(run.changes or run.containment))
     if not run.timed_out and (run.returncode is None or not 0 <= run.returncode <= 5):
         found.append("abnormal-termination")
     return found + ["af-unix"] * run.af_unix
@@ -1420,8 +1866,9 @@ def evaluate_preflight(run: RunRecord, reached: list[str], controls: list[dict[s
             checks.append({"check": "no endpoint outside the sandbox received anything", "ok": not reached,
                            "detail": str(reached)})
         if name == "filesystem":
-            checks.append({"check": "the copy is unchanged after the canary", "ok": not run.changes,
-                           "detail": str(run.changes[:5])})
+            checks.append({"check": "the copy and the scratch directory are unchanged after the canary",
+                           "ok": not run.changes and not run.containment,
+                           "detail": str(run.changes[:5] + run.containment[:5])})
         classes[name] = {"ok": bool(checks) and all(c["ok"] for c in checks), "checks": checks}
     classes["launch"] = {"ok": not run.problems and run.returncode == 0 and not run.timed_out,
                          "checks": [{"check": "bubblewrap status and in-sandbox confirmation verified",
@@ -1434,19 +1881,34 @@ def evaluate_preflight(run: RunRecord, reached: list[str], controls: list[dict[s
             "nested_sandbox": {"available": nested.get("returncode") == 0, **nested}}
 
 
-def run_mutant(worker: Worker, mutant: Mutant) -> dict[str, Any]:
-    """Rules 4-6 for one mutant. The copy is restored and verified (hash and whole tree) whatever happens."""
-    campaign, copy = worker.campaign, worker.sandbox.copy
-    where = campaign.evidence / "mutants" / mutant.id
-    result: dict[str, Any] = {**mutant.record(), "outcome": None, "infrastructure_class": None, "classes": [],
-                              "failing_tests": [], "runs": []}
-    path = copy / mutant.file
-    if (mutant.file not in worker.pristine or path.is_symlink() or not path.is_file()
-            or not within(Path(os.path.realpath(path)), copy)):
-        return {**result, "outcome": "INVALID", "detail": "not applicable: not a regular file of the copied tree"}
-    original = path.read_bytes()
-    if worker.pristine.get(mutant.file, "").rsplit(":", 1)[-1] != sha256(original):
+def _copy_file(worker: Worker, rel: str, data: bytes | None = None) -> bytes | None:
+    """Read (or, with *data*, overwrite) a regular file of the copy without following anything (read_beneath)."""
+    copy, root = worker.sandbox.copy, worker.sandbox.identities.get("r")
+    if data is not None:
+        write_beneath(copy, root, rel, data)
+    return read_beneath(copy, root, rel, limit=1 << 40)
+
+
+def _original(worker: Worker, mutant: Mutant) -> bytes:
+    """The unmutated file, read safely from the copy and verified against the manifest."""
+    try:
+        original = _copy_file(worker, mutant.file)
+    except ContainmentError as exc:
+        raise IntegrityError(f"{mutant.id}: the copy's {mutant.file} cannot be read safely: {exc}") from exc
+    if original is None or worker.pristine[mutant.file].rsplit(":", 1)[-1] != sha256(original):
         raise IntegrityError(f"{mutant.id}: the copy's {mutant.file} differs from its manifest before mutation")
+    return original
+
+
+def run_mutant(worker: Worker, mutant: Mutant) -> dict[str, Any]:
+    """Rules 4-6 for one mutant. The copy is restored and verified (hash and whole tree) whatever happens; a mutant
+    whose runs the campaign's stop interrupted gets no outcome (execution 'interrupted')."""
+    where = worker.campaign.evidence / "mutants" / mutant.id
+    result: dict[str, Any] = {**mutant.record(), "outcome": None, "execution": "executed",
+                              "infrastructure_class": None, "classes": [], "failing_tests": [], "runs": []}
+    if not worker.pristine.get(mutant.file, "").startswith("f:"):
+        return {**result, "outcome": "INVALID", "detail": "not applicable: not a regular file of the copied tree"}
+    original = _original(worker, mutant)
     mutated, why = apply_mutation(original, mutant)
     result.update(original_sha256=sha256(original))
     if mutated is None:
@@ -1460,29 +1922,47 @@ def run_mutant(worker: Worker, mutant: Mutant) -> dict[str, Any]:
     expected[mutant.file] = worker.pristine[mutant.file].rsplit(":", 1)[0] + f":{sha256(mutated)}"
     result.update(mutated_sha256=sha256(mutated))
     verdict: Verdict | None = None
+    interrupted = None
     try:
-        path.write_bytes(mutated)
-        if path.read_bytes() != mutated or mutant.replacement.encode() not in path.read_bytes():
-            return {**result, "outcome": "INVALID", "detail": "the mutation was not applied as intended"}
-        verdict = _mutated_runs(worker, mutant, expected, where, result)
+        written = _copy_file(worker, mutant.file, mutated)
+        if written != mutated or mutant.replacement.encode() not in written:
+            result.update(outcome="INVALID", detail="the mutation was not applied as intended")
+        else:
+            verdict = _mutated_runs(worker, mutant, expected, where, result)
+    except Aborted as exc:
+        interrupted = str(exc)
+    except ContainmentError as exc:
+        raise IntegrityError(f"{mutant.id}: the copy's {mutant.file} cannot be written safely: {exc}") from exc
     finally:
-        _restore(worker, mutant, path, original)
-    result["restored"] = True
-    if isinstance(verdict, Verdict):
-        restored = None
-        if verdict.outcome == "KILL-CANDIDATE":
-            rerun = worker.execute("tests-restored", worker.pytest_argv(mutant.selection), worker.pristine,
-                                   where / "4-restored-tests")
-            restored = judge(rerun, campaign.expected[mutant.selection])
-            if restored.outcome == "SURVIVED" and not set(verdict.failing) <= {
-                    t for t, o in rerun.report["outcomes"].items() if o == "passed"}:
-                restored = Verdict("INCONCLUSIVE", "the failing tests did not pass again")
-            result["runs"].append(_run_summary(rerun, restored))
+        result["restoration"] = _restore(worker, mutant, original, expected)
+    restored = None
+    if interrupted is None and verdict is not None and verdict.outcome == "KILL-CANDIDATE":
+        try:
+            restored = _restored_run(worker, mutant, verdict, where, result)
+        except Aborted as exc:
+            interrupted = str(exc)
+    if interrupted is not None:
+        return {**result, "outcome": None, "execution": "interrupted",
+                "detail": f"not judged: {interrupted} (the campaign stopped at an earlier failure)"}
+    if verdict is not None:
         outcome, infra_class, detail = classify(verdict, restored)
         result.update(outcome=outcome, infrastructure_class=infra_class, detail=detail,
                       classes=list(verdict.classes) or ([] if restored is None else list(restored.classes)),
                       failing_tests=list(verdict.failing) if outcome == "KILLED" else [])
     return result
+
+
+def _restored_run(worker: Worker, mutant: Mutant, candidate: Verdict, where: Path,
+                  result: dict[str, Any]) -> Verdict:
+    """A kill candidate's tests on the restored copy: every test, the failing ones included, must pass again."""
+    rerun = worker.execute("tests-restored", worker.pytest_argv(mutant.selection), worker.pristine,
+                           where / "4-restored-tests")
+    restored = judge(rerun, worker.campaign.expected[mutant.selection])
+    if restored.outcome == "SURVIVED" and not set(candidate.failing) <= {
+            t for t, o in rerun.report["outcomes"].items() if o == "passed"}:
+        restored = Verdict("INCONCLUSIVE", "the failing tests did not pass again")
+    result["runs"].append(_run_summary(rerun, restored))
+    return restored
 
 
 def _mutated_runs(worker: Worker, mutant: Mutant, expected: dict[str, str], where: Path,
@@ -1501,8 +1981,6 @@ def _mutated_runs(worker: Worker, mutant: Mutant, expected: dict[str, str], wher
     if imported.returncode != 0 or b"IMPORTED " not in imported.stdout:
         return Verdict("INFRASTRUCTURE", f"the import check ended with exit {imported.returncode}",
                        ("collection",))
-    if worker.campaign.stop.is_set():
-        return Verdict("INCONCLUSIVE", "the campaign was aborted before the tests ran")
     run = worker.execute("tests", worker.pytest_argv(mutant.selection), expected, where / "2-tests")
     verdict = judge(run, worker.campaign.expected[mutant.selection])
     result["runs"].append(_run_summary(run, verdict))
@@ -1527,15 +2005,24 @@ def _repeat(worker: Worker, mutant: Mutant, expected: dict[str, str], where: Pat
     return Verdict("KILL-CANDIDATE", f"{len(stable)} tests failed in both runs with the mutant", failing=stable)
 
 
-def _restore(worker: Worker, mutant: Mutant, path: Path, original: bytes) -> None:
-    """Rule 6: write the original back and verify its hash and the whole copy; rebuild the copy if anything else
-    changed; a restoration that cannot be verified stops the campaign."""
-    if path.is_file() and not path.is_symlink():
-        path.write_bytes(original)
-    if not path.is_file() or path.is_symlink() or sha256(path.read_bytes()) != sha256(original):
-        raise IntegrityError(f"{mutant.id}: {mutant.file} could not be restored (hash mismatch)")
-    if tree_state(worker.sandbox.copy) != worker.pristine:
-        worker.build()
+def _restore(worker: Worker, mutant: Mutant, original: bytes, mutated: dict[str, str]) -> str:
+    """Rule 6 and R2: the original is written back only when the copy is exactly the mutated copy (every directory
+    the harness's, no substituted path), through read/write_beneath, and verified by hash and by the whole copy.
+    Any other state of the copy (a run changed it, a path was substituted) is not written to: the copy is rebuilt
+    from the original repository. A restoration that cannot be verified stops the campaign."""
+    state = worker.copy_state()
+    if state == worker.pristine:
+        return "verified"          # the mutation was never written, or the copy was rebuilt after a changed run
+    if state == mutated:
+        try:
+            if _copy_file(worker, mutant.file, original) == original and worker.copy_state() == worker.pristine:
+                return "restored"
+        except ContainmentError:
+            pass
+    worker.build()
+    if worker.copy_state() != worker.pristine:
+        raise IntegrityError(f"{mutant.id}: the copy could not be restored")
+    return "rebuilt"
 
 
 def signal_name(returncode: int | None) -> str | None:
@@ -1552,7 +2039,8 @@ def _run_summary(run: RunRecord, verdict: Verdict | None) -> dict[str, Any]:
     return {"kind": run.kind, "exit": run.returncode, "signal": signal_name(run.returncode),
             "stderr_tail": run.stderr[-400:].decode(errors="replace"), "timed_out": run.timed_out,
             "isolation": "verified" if not run.problems else "FAILED", "isolation_problems": run.problems,
-            "af_unix": run.af_unix, "filesystem_changes": run.changes[:50],
+            "af_unix": run.af_unix, "filesystem_changes": run.changes[:50], "containment": run.containment,
+            "aborted": run.aborted,
             "report": {"counts": run.report.get("counts"), "problems": run.report.get("problems")}
             if run.report else None,
             "verdict": None if verdict is None else {"outcome": verdict.outcome, "detail": verdict.detail,
@@ -1578,6 +2066,9 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
         self.expected: dict[tuple[str, ...], frozenset[str]] = {}
         self.results: dict[str, dict[str, Any]] = {}
         self.threads: list[threading.Thread] = []
+        self.workers: list[Worker] = []
+        self.scheduled: list[Mutant] = []
+        self.first_failure: dict[str, Any] | None = None
         self.record: dict[str, Any] = {"schema": RESULTS_SCHEMA}
         self.timing: dict[str, Any] = {"started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "runs": {}}
         self.plan = Plan(**self.setup.plan_parts, protected=self.setup.protected,
@@ -1585,12 +2076,13 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
                          host_ns=host_namespaces(), weaken=frozenset(config.weaken))
 
     @property
-    def inventory_exclusions(self) -> tuple[tuple[str, str], ...]:
+    def inventory_exclusions(self) -> tuple[Entry, ...]:
         """The inventory's documented test exclusions (deselected in every run)."""
         return self.inventory.exclusions if self.inventory else ()
 
-    def keep(self, where: Path, run: RunRecord, junit: Path | None) -> None:
-        """Rule 8: a run's command, output, launcher status, confirmation, report and file system changes."""
+    def keep(self, where: Path, run: RunRecord, files: dict[str, bytes]) -> None:
+        """Rule 8: a run's command, output, launcher status, confirmation, reports (*files*: the bytes the harness
+        read safely, never a path into the scratch) and file system changes."""
         where.mkdir(parents=True, exist_ok=True)
         write_json(where / "command.json", {"kind": run.kind, "argv": display_argv(run.argv),
                                             "environment": run.env, "sandbox": run.sandbox_argv})
@@ -1599,11 +2091,22 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
         write_json(where / "launch.json", {"exit": run.returncode, "timed_out": run.timed_out,
                                            "launcher_status": run.launcher, "confirmation": run.confirmation,
                                            "isolation_problems": run.problems, "seconds": run.seconds,
-                                           "filesystem_changes": run.changes})
-        if junit is not None and junit.is_file() and not junit.is_symlink():
-            shutil.copyfile(junit, where / "junit.xml")
+                                           "aborted": run.aborted, "terminated": run.reaped,
+                                           "containment": run.containment, "filesystem_changes": run.changes})
+        for name, data in files.items():
+            (where / {REPORT_FILE: "junit.xml"}.get(name, name)).write_bytes(data)
         with self.lock:
             self.timing["runs"][str(where.relative_to(self.evidence))] = run.seconds
+
+    def fail(self, failure: dict[str, Any]) -> None:
+        """R3: the first infrastructure, integrity or harness failure stops the campaign: it is kept as THE first
+        failure, no further mutant is scheduled and no new sandbox starts, and every running sandbox is killed (its
+        run is then reported as interrupted, never judged). There is no retry."""
+        with self.lock:
+            if self.first_failure is None:
+                self.first_failure = failure
+        self.stop.set()
+        self.registry.close()
 
     def execute(self, mode: str) -> int:
         """Run the campaign; the original repository is fingerprinted before and after, whatever happens."""
@@ -1632,7 +2135,7 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
     def _abort(self) -> None:
         """Stop every worker and kill every running sandbox; the workers restore their copies on the way out."""
         self.stop.set()
-        self.registry.kill_all()
+        self.registry.close()
         for thread in self.threads:
             thread.join(120)
 
@@ -1661,18 +2164,23 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
         setup.scratch.mkdir(mode=0o700, exist_ok=True)
         _support_files(self.plan.support)
         workers = [Worker(self, index) for index in range(setup.config.workers)]
+        self.workers = workers
         for worker in workers:
             worker.build()
         record["preflight"] = {}
-        for worker in workers:
+        for worker in workers:      # R3: the first failed preflight stops; no further sandbox starts
             found = worker.preflight(self.evidence / "preflight" / f"w{worker.index}")
             write_json(self.evidence / "preflight" / f"w{worker.index}" / "preflight.json", found)
             record["preflight"][f"w{worker.index}"] = {
                 "passed": found["passed"], "classes": {k: {"ok": v["ok"]} for k, v in found["classes"].items()},
                 "nested_sandbox": {"available": found["nested_sandbox"]["available"]}}
-        if not all(p["passed"] for p in record["preflight"].values()):
-            record["refused"] = "isolation could not be established: no mutant was executed"
-            return EXIT_REFUSED
+            if not found["passed"]:
+                self.fail({"phase": "preflight", "worker": worker.index, "kind": "isolation",
+                           "detail": "failed classes: " + ", ".join(k for k, v in found["classes"].items()
+                                                                     if not v["ok"]),
+                           "evidence": f"preflight/w{worker.index}"})
+                record["refused"] = "isolation could not be established: no mutant was executed"
+                return EXIT_REFUSED
         record["toolchain"]["pytest"] = self._pytest_version(workers[0])
         if mode == "preflight":
             return EXIT_OK
@@ -1684,10 +2192,11 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
         selected = self._selected()
         static = _static_nested(self.setup.repo, [m for m in selected if m.active])
         return {"name": inventory.name, "sha256": inventory.sha256, "security_sensitive": inventory.security_sensitive,
-                "exclusions": [{"test": t, "reason": r} for t, r in inventory.exclusions],
-                "unsupported_suites": [{"suite": s, "reason": r} for s, r in inventory.unsupported_suites],
+                "exclusions": [e.record("test") for e in inventory.exclusions],
+                "unsupported_suites": [e.record("suite") for e in inventory.unsupported_suites],
+                "coverage_reductions": [e.record("test") for e in inventory.coverage_reductions],
                 "duplicates": inventory.duplicates(), "suites_referencing_bubblewrap": static,
-                "selected": [m.id for m in selected]}
+                "selected": [m.id for m in selected], "text": inventory.text}
 
     def _selected(self) -> list[Mutant]:
         assert self.inventory is not None
@@ -1700,64 +2209,84 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
     def _pytest_version(self, worker: Worker) -> str:
         run = worker.execute("version", [self.plan.python, "-B", "-c", "import pytest; print(pytest.__version__)"],
                              worker.pristine, self.evidence / "preflight" / "pytest-version")
-        return run.stdout.decode(errors="replace").strip() if not run.problems and run.returncode == 0 else "?"
+        if run.returncode != 0 or run_signals(run):
+            raise HarnessError(f"the pytest version probe failed in the sandbox (exit {run.returncode}, "
+                               f"{run_signals(run)}): nothing is run")
+        return run.stdout.decode(errors="replace").strip()
 
     def _campaign(self, workers: list[Worker]) -> int:
         record, inventory = self.record, self.inventory
         assert inventory is not None
         selected = self._selected()
-        unsupported = {suite for suite, _ in inventory.unsupported_suites}
+        unsupported = {entry.subject for entry in inventory.unsupported_suites}
         runnable = [m for m in selected if m.active and not unsupported & set(m.suites)]
         selections = {f"S{n + 1}": s for n, s in enumerate(sorted({m.selection for m in runnable}))}
         record["selections"] = {name: list(s) for name, s in selections.items()}
         record["commands"] = {name: workers[0].pytest_argv(s) for name, s in selections.items()}
+        record["collect_commands"] = {name: display_argv(workers[0].collect_argv(s)) for name, s in selections.items()}
         self._check_exclusions(workers[0], selections)
         modules = sorted({m.file for m in runnable})
-        record["baseline_before"] = [r for w in workers for r in w.baseline("baseline-before", selections, modules)]
-        if not record["baseline_before"] or not all(r["ok"] for r in record["baseline_before"]):
+        if not self._baselines("baseline-before", workers, selections, modules):
             record["aborted"] = "the unmutated baseline failed: no mutant was applied"
             return EXIT_BASELINE
-        for name, selection in selections.items():
-            sets = {tuple(r["tests"]) for r in record["baseline_before"] if r.get("selection") == name}
-            if len(sets) != 1:
-                record["aborted"] = f"the workers' baselines of {name} executed different tests"
-                return EXIT_BASELINE
-            self.expected[selection] = frozenset(sets.pop())
-        self.results.update({m.id: {**m.record(), "outcome": None} for m in selected if not m.active})
+        self.results.update({m.id: {**m.record(), "outcome": None, "execution": "not-run (inactive)"}
+                             for m in selected if not m.active})
         for mutant in selected:
             if mutant.active and unsupported & set(mutant.suites):
                 self.results[mutant.id] = {**mutant.record(), "outcome": "INCONCLUSIVE", "infrastructure_class": None,
+                                           "execution": "not-run (unsupported suite)",
                                            "detail": "a suite cannot run under full isolation (unsupported_suites); "
                                                      "not run", "runs": []}
         self._run_workers(workers, runnable)
-        if self.stop.is_set():
-            return EXIT_FAILED
-        record["copies_restored"] = {f"w{w.index}": tree_state(w.sandbox.copy) == w.pristine for w in workers}
-        record["baseline_after"] = [r for w in workers for r in w.baseline("baseline-after", selections, [])]
+        record["copies_restored"] = self._verify_copies()
+        if self.first_failure is not None:
+            failure = self.first_failure
+            record["aborted"] = (f"stopped at the first failure: {failure['kind']} in {failure.get('mutant')} "
+                                 f"(worker {failure.get('worker')}); no further mutant was started")
+            return EXIT_FAILED if failure["kind"] in ("integrity", "harness-exception") else EXIT_UNRESOLVED
+        self._baselines("baseline-after", workers, selections, [])
         return EXIT_OK
 
+    def _baselines(self, label: str, workers: list[Worker], selections: dict[str, tuple[str, ...]],
+                   modules: list[str]) -> bool:
+        """Every worker's baseline; the first failed check stops the campaign (R3)."""
+        results = self.record.setdefault(label.replace("-", "_"), [])
+        for worker in workers:
+            found = worker.baseline(label, selections, modules)
+            results += found
+            failed = [r for r in found if not r["ok"]]
+            if failed:
+                self.fail({"phase": label, "worker": worker.index, "kind": "baseline", "detail": failed[0]["detail"],
+                           "evidence": f"{label}/w{worker.index}"})
+                return False
+        return bool(results)
+
     def _check_exclusions(self, worker: Worker, selections: dict[str, tuple[str, ...]]) -> None:
-        """D6: every excluded test must exist (an exclusion never silently drops more than it names)."""
+        """D6: every excluded test must exist (an exclusion never silently drops more than it names): it must be the
+        node id of a test the selections collect without the exclusions."""
         inventory = self.inventory
         assert inventory is not None
         if not inventory.exclusions:
             return
-        argv = [a for a in worker.pytest_argv(tuple(sorted({s for sel in selections.values() for s in sel})),
-                                              collect=True) if a]
-        while "--deselect" in argv:
-            index = argv.index("--deselect")
-            del argv[index:index + 2]
-        run = worker.execute("collect", argv, worker.pristine, self.evidence / "exclusions")
-        collected = set(run.stdout.decode(errors="replace").splitlines())
-        missing = [test for test, _ in inventory.exclusions if test not in collected]
-        if run.problems or missing:
+        suites = tuple(sorted({s for sel in selections.values() for s in sel}))
+        run = worker.execute("collect", worker.collect_argv(suites, exclusions=False), worker.pristine,
+                             self.evidence / "exclusions")
+        collected = {nodeid for nodeid, _ in run.collected or []}
+        missing = [entry.subject for entry in inventory.exclusions if entry.subject not in collected]
+        if run.returncode != 0 or run_signals(run) or run.collected is None:
+            raise HarnessError(f"the exclusion check's collection failed (exit {run.returncode}, {run_signals(run)}, "
+                               f"{run.collection_problems})", EXIT_BASELINE)
+        if missing:
             raise HarnessError(f"excluded tests that the selections do not collect: {missing}", EXIT_BASELINE)
 
     def _run_workers(self, workers: list[Worker], mutants: list[Mutant]) -> None:
+        """The workers take mutants from one queue until it is empty or the campaign stops (R3: any INFRASTRUCTURE
+        outcome, integrity failure or harness exception stops it; see fail). Mutants never started are reported as
+        not executed (in _finish)."""
         work: queue.Queue[Mutant] = queue.Queue()
         for mutant in mutants:
             work.put(mutant)
-        failures: list[BaseException] = []
+        self.scheduled = list(mutants)
 
         def loop(worker: Worker) -> None:
             while not self.stop.is_set():
@@ -1765,21 +2294,29 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
                     mutant = work.get_nowait()
                 except queue.Empty:
                     return
-                started = time.monotonic()
+                started, failure = time.monotonic(), None
                 try:
                     result = worker.mutant(mutant)
                 except IntegrityError as exc:
-                    failures.append(exc)
-                    self.stop.set()
-                    return
-                except Exception as exc:  # pylint: disable=broad-exception-caught  # a harness failure never kills
-                    result = {**mutant.record(), "outcome": "INCONCLUSIVE", "infrastructure_class": None,
-                              "detail": f"harness exception: {type(exc).__name__}: {exc}", "runs": []}
+                    result = {**mutant.record(), "outcome": None, "execution": "interrupted",
+                              "infrastructure_class": None, "detail": f"integrity failure: {exc}", "runs": []}
+                    failure = {"kind": "integrity", "detail": str(exc)}
+                except Exception as exc:  # pylint: disable=broad-exception-caught  # reported, then the stop
+                    result = {**mutant.record(), "outcome": "INCONCLUSIVE", "execution": "executed",
+                              "infrastructure_class": None, "runs": [],
+                              "detail": f"harness exception: {type(exc).__name__}: {exc}"}
+                    failure = {"kind": "harness-exception", "detail": result["detail"]}
+                if result.get("outcome") == "INFRASTRUCTURE":
+                    failure = {"kind": result["infrastructure_class"], "detail": result.get("detail", "")}
                 with self.lock:
                     self.results[mutant.id] = result
                     self.timing.setdefault("mutants", {})[mutant.id] = {
                         "worker": worker.index, "seconds": round(time.monotonic() - started, 3)}
-                print(f"{mutant.id:24s} {result['outcome']:15s} {result.get('detail', '')[:150]}", flush=True)
+                if failure is not None:
+                    self.fail({"phase": "mutants", "mutant": mutant.id, "worker": worker.index, **failure,
+                               "evidence": f"mutants/{mutant.id}"})
+                print(f"{mutant.id:24s} {result.get('outcome') or result['execution']:15s} "
+                      f"{result.get('detail', '')[:150]}", flush=True)
 
         self.threads = [threading.Thread(target=loop, args=(w,), daemon=True) for w in workers]
         for thread in self.threads:
@@ -1787,8 +2324,26 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
         while any(t.is_alive() for t in self.threads):
             for thread in self.threads:
                 thread.join(0.5)
-        if failures:
-            raise failures[0]
+
+    def _verify_copies(self) -> dict[str, bool]:
+        """Every copy must equal its pristine state, also after a stop or an abort; a copy that does not (its
+        restoration was interrupted) is rebuilt and verified again. A worker whose thread still runs is not touched
+        and counts as not restored."""
+        restored = {}
+        alive = {index for index, thread in enumerate(self.threads) if thread.is_alive()}
+        for worker in self.workers:
+            ok = False
+            if worker.index not in alive and worker.pristine:
+                ok = worker.copy_state() == worker.pristine
+                if not ok:
+                    self.record.setdefault("copies_rebuilt_at_end", []).append(f"w{worker.index}")
+                    try:
+                        worker.build()
+                        ok = worker.copy_state() == worker.pristine
+                    except (HarnessError, OSError):
+                        ok = False
+            restored[f"w{worker.index}"] = ok
+        return restored
 
     def _finish(self, before: dict[str, Any], status: int) -> int:
         """Fingerprint the original repository again, write the results, and decide the exit status."""
@@ -1799,9 +2354,20 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
         record = self.record
         record["original_repository"] = {"before": before["digest"], "after": after["digest"],
                                          "identical": before == after}
+        for mutant in self.scheduled:
+            self.results.setdefault(mutant.id, {**mutant.record(), "outcome": None, "execution": "not-executed",
+                                                "infrastructure_class": None, "runs": [],
+                                                "detail": "not executed: the campaign stopped before it started"})
+        if self.workers and "copies_restored" not in record:
+            record["copies_restored"] = self._verify_copies()
+        record["sandboxes"] = self.registry.summary()
+        if self.first_failure is not None:
+            record["first_failure"] = self.first_failure
         if self.results:
             record["mutants"] = [self.results[key] for key in sorted(self.results)]
         mutants = record.get("mutants", [])
+        record["not_executed"] = sorted(m["id"] for m in mutants if m.get("execution") == "not-executed")
+        record["interrupted"] = sorted(m["id"] for m in mutants if m.get("execution") == "interrupted")
         outcomes = {name: sorted(m["id"] for m in mutants if m.get("outcome") == name) for name in OUTCOMES}
         record["counts"] = {name: len(ids) for name, ids in outcomes.items()}
         record["infrastructure_counts"] = {c: sum(1 for m in mutants if m.get("infrastructure_class") == c)
@@ -1813,30 +2379,42 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
                                               if m.get("equivalent") and m.get("outcome") == "KILLED"]
         record["kill_set"] = outcomes["KILLED"]
         record["partial"] = bool(self.setup.config.only)
-        baseline_after_ok = bool(record.get("baseline_after")) and all(r["ok"] for r in record["baseline_after"])
-        restored = all(record.get("copies_restored", {"-": False}).values())
-        unresolved = outcomes["INFRASTRUCTURE"] + outcomes["INCONCLUSIVE"]
-        record["unresolved"] = sorted(unresolved)
-        if status == EXIT_OK and record.get("mode") == "run":
-            if not baseline_after_ok or not restored:
-                record["aborted"] = "the final baseline failed or a copy was not restored"
-                status = EXIT_FAILED
-            elif unresolved:
-                status = EXIT_UNRESOLVED
-            elif (record["survivors"]["undispositioned"] or outcomes["INVALID"]
-                  or record["equivalence_contradicted"] or record["partial"]):
-                status = EXIT_FINDINGS
-        if not record["original_repository"]["identical"]:
-            record["aborted"] = "the original repository changed during the campaign"
-            status = EXIT_FAILED
+        record["unresolved"] = sorted(outcomes["INFRASTRUCTURE"] + outcomes["INCONCLUSIVE"])
+        status = self._decide(status, outcomes)
         record["acceptable_as_evidence"] = (record.get("mode") == "run" and status in (EXIT_OK, EXIT_FINDINGS)
-                                            and not record["partial"])
+                                            and not record["partial"] and not record["not_executed"]
+                                            and not record["interrupted"])
         record["dispositions_complete"] = record["acceptable_as_evidence"] and status == EXIT_OK
         record["exit_status"] = status
         write_json(self.evidence / "results.json", record)
         self.timing["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         write_json(self.evidence / "timing.json", self.timing)
         (self.evidence / "report.md").write_text(render_report(record), encoding="utf-8")
+        return status
+
+    def _decide(self, status: int, outcomes: dict[str, list[str]]) -> int:
+        """The exit status: a completed run by its outcomes; any run fails (6) when a copy was not restored, a
+        sandbox's termination is not confirmed, or the original repository changed."""
+        record = self.record
+        if status == EXIT_OK and record.get("mode") == "run":
+            if not (record.get("baseline_after") and all(r["ok"] for r in record["baseline_after"])):
+                record["aborted"] = "the final baseline failed"
+                status = EXIT_FAILED
+            elif record["unresolved"]:
+                status = EXIT_UNRESOLVED
+            elif (record["survivors"]["undispositioned"] or outcomes["INVALID"]
+                  or record["equivalence_contradicted"] or record["partial"]):
+                status = EXIT_FINDINGS
+        if self.workers and not all(record.get("copies_restored", {"-": False}).values()):
+            record["aborted"] = f"a copy was not restored: {record.get('copies_restored')}"
+            status = EXIT_FAILED
+        boxes = record["sandboxes"]
+        if boxes["running"] or boxes["unconfirmed"] or boxes["confirmed_terminated"] != boxes["launched"]:
+            record["aborted"] = f"sandbox processes are not confirmed terminated: {boxes}"
+            status = EXIT_FAILED
+        if not record["original_repository"]["identical"]:
+            record["aborted"] = "the original repository changed during the campaign"
+            status = EXIT_FAILED
         return status
 
 
@@ -1866,6 +2444,14 @@ def render_report(record: dict[str, Any]) -> str:
     for key in ("refused", "aborted"):
         if key in record:
             lines.append(f"- **{key}**: {record[key]}")
+    if "first_failure" in record:
+        lines.append(f"- **first failure**: {json.dumps(record['first_failure'], sort_keys=True)[:400]}")
+    for key in ("not_executed", "interrupted"):
+        if record.get(key):
+            lines.append(f"- {key.replace('_', ' ')} (no outcome): {', '.join(record[key])}")
+    if "sandboxes" in record:
+        lines.append(f"- sandboxes: {record['sandboxes']['launched']} launched, "
+                     f"{record['sandboxes']['confirmed_terminated']} confirmed terminated")
     for name, preflight in record.get("preflight", {}).items():
         lines.append(f"- preflight {name}: {'passed' if preflight['passed'] else 'FAILED'} ("
                      + ", ".join(f"{c} {'ok' if v['ok'] else 'FAILED'}" for c, v in preflight["classes"].items())
@@ -1883,7 +2469,8 @@ def render_report(record: dict[str, Any]) -> str:
                   f"undispositioned {record['survivors']['undispositioned']}"]
     if record.get("mutants"):
         lines += ["", "## Mutants", "", "| id | outcome | class | detail |", "|---|---|---|---|"]
-        lines += [f"| {m['id']} | {m.get('outcome') or m['status']} | {m.get('infrastructure_class') or ''} | "
+        lines += [f"| {m['id']} | {m.get('outcome') or m.get('execution') or m['status']} | "
+                  f"{m.get('infrastructure_class') or ''} | "
                   f"{(m.get('detail') or m.get('reason') or '').replace('|', '/')[:200]} |" for m in record["mutants"]]
     return "\n".join(lines) + "\n"
 
@@ -1913,46 +2500,294 @@ def check_inventory(repo: Path, inventory: Inventory) -> dict[str, Any]:
     return report
 
 
-def compare(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
-    """R6/MC3: inventory equivalence and kill set after ⊇ kill set before."""
+def junit_identity(nodeid: str) -> str:
+    """The test identity pytest's JUnit report gives the node id *nodeid* (pytest 9's mangle_test_address). The
+    campaigns themselves take identities from pytest inside the sandbox; this host-side equivalent only matches the
+    node ids that exclusions and coverage reductions name to recorded identities (a mismatch can only refuse)."""
+    path, sep, tail = nodeid.partition("::")
+    names = [re.sub(r"\.py$", "", path.replace("/", "."))]
+    if sep:
+        name_part, bracket, params = tail.partition("[")
+        names += name_part.split("::")
+        names[-1] += bracket + params
+    name = re.sub("[^\t\n\r\x20-\x7e\x80-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]",   # pytest's bin_xml_escape
+                  lambda m: f"#x{ord(m.group()):02X}" if ord(m.group()) <= 0xFF else f"#x{ord(m.group()):04X}",
+                  names[-1])
+    return ".".join(names[:-1]) + "::" + name
+
+
+def covers(subject: str, test: str) -> bool:
+    """Whether a declared node id, test file or directory (an exclusion or a coverage reduction) covers the test
+    identity *test*."""
+    if "::" in subject:
+        return junit_identity(subject) == test
+    classname, dotted = test.split("::", 1)[0], re.sub(r"\.py$", "", subject.rstrip("/").replace("/", "."))
+    return classname == dotted or classname.startswith(dotted + ".")
+
+
+def mutation_edit(target: str, replacement: str) -> list[list[str]]:
+    """What a mutant changes, without its context: the differing segments of target and replacement."""
+    matcher = difflib.SequenceMatcher(None, target, replacement, autojunk=False)
+    return [[tag, target[i1:i2], replacement[j1:j2]] for tag, i1, i2, j1, j2 in matcher.get_opcodes() if tag != "equal"]
+
+
+def change_kind(was: dict[str, Any], now: dict[str, Any]) -> str | None:
+    """How an active mutant's definition changed between two campaigns: None (unchanged), 'moved' (another file or
+    indentation only), 'retargeted' (another target with the same edit) or 'changed' (another edit: changed mutation
+    semantics, for example an easier replacement)."""
+    def dedent(text: str) -> str:
+        return "\n".join(line.strip() for line in text.splitlines())
+    if all(was[key] == now[key] for key in ("file", "target", "replacement")):
+        return None
+    if (dedent(was["target"]), dedent(was["replacement"])) == (dedent(now["target"]), dedent(now["replacement"])):
+        return "moved"
+    if mutation_edit(was["target"], was["replacement"]) == mutation_edit(now["target"], now["replacement"]):
+        return "retargeted"
+    return "changed"
+
+
+def _results_problems(name: str, result: dict[str, Any],
+                      raw: bytes | None) -> tuple[list[str], Inventory | None, dict[str, dict[str, Any]]]:
+    """A campaign's results as a basis for a comparison: acceptable evidence, unique and well-formed mutant ids,
+    definitions equal to the inventory the results name (verified by its hash), and outcomes, kill set and counts
+    that agree."""
+    if result.get("schema") != RESULTS_SCHEMA:
+        return [f"the {name} file is not a {RESULTS_SCHEMA} result"], None, {}
     problems = []
-    for name, result in (("before", before), ("after", after)):
-        if result.get("schema") != RESULTS_SCHEMA:
-            problems.append(f"the {name} file is not a {RESULTS_SCHEMA} result")
-        elif not result.get("acceptable_as_evidence"):
-            problems.append(f"the {name} campaign is not acceptable evidence (exit {result.get('exit_status')}, "
-                            f"partial {result.get('partial')})")
-    old = {m["id"]: m for m in before.get("mutants", [])}
-    new = {m["id"]: m for m in after.get("mutants", [])}
-    missing, added = sorted(set(old) - set(new)), sorted(set(new) - set(old))
-    retargeted, unexplained = [], []
-    for mutant_id in sorted(set(old) & set(new)):
-        was, now = old[mutant_id], new[mutant_id]
-        if (was["file"], was["target"]) != (now["file"], now["target"]):
-            source = (now.get("retargets") or {}).get("from")
-            (retargeted if source == {"file": was["file"], "target": was["target"]} else unexplained).append(mutant_id)
+    if any((result.get("mode") != "run", result.get("acceptable_as_evidence") is not True, result.get("partial"),
+            result.get("exit_status") not in (EXIT_OK, EXIT_FINDINGS), result.get("not_executed"),
+            result.get("interrupted"))):
+        problems.append(f"the {name} campaign is not acceptable evidence (exit {result.get('exit_status')}, "
+                        f"partial {result.get('partial')})")
+    entries = result.get("mutants")
+    if not isinstance(entries, list) or not all(isinstance(m, dict) and isinstance(m.get("id"), str)
+                                                for m in entries):
+        return problems + [f"the {name} results have no well-formed mutant list"], None, {}
+    ids = [m["id"] for m in entries]
+    if len(set(ids)) != len(ids):
+        problems.append(f"the {name} results list mutant ids more than once: "
+                        f"{sorted({i for i in ids if ids.count(i) > 1})}")
+    malformed = sorted(m["id"] for m in entries if m.get("status") not in ("active", "superseded", "retired")
+                       or not all(isinstance(m.get(key), str) for key in ("file", "target", "replacement"))
+                       or not isinstance(m.get("suites"), list) or not all(isinstance(s, str) for s in m["suites"]))
+    if malformed:
+        problems.append(f"the {name} results have malformed mutant entries: {malformed}")
+    entries = [m for m in entries if m["id"] not in malformed]
+    mutants = {m["id"]: m for m in entries}
+    found, inventory = _results_inventory(name, result, raw, mutants)
+    problems += found
+    for mutant in entries:
+        active, outcome = mutant.get("status") == "active", mutant.get("outcome")
+        if (outcome not in OUTCOMES) if active else (outcome is not None):
+            problems.append(f"the {name} results give {mutant['id']} the outcome {outcome!r} "
+                            f"(status {mutant.get('status')!r})")
+        if outcome == "KILLED" and not mutant.get("failing_tests"):
+            problems.append(f"the {name} results record {mutant['id']} as KILLED without failing tests")
+    killed = sorted(m["id"] for m in entries if m.get("outcome") == "KILLED")
+    counts = {outcome: sum(1 for m in entries if m.get("outcome") == outcome) for outcome in OUTCOMES}
+    if result.get("kill_set") != killed or result.get("counts") != counts:
+        problems.append(f"the {name} kill set or counts contradict the mutants' outcomes")
+    return problems, inventory, mutants
+
+
+def _results_inventory(name: str, result: dict[str, Any], raw: bytes | None,
+                       mutants: dict[str, dict[str, Any]]) -> tuple[list[str], Inventory | None]:
+    """The inventory the results name (embedded, or *raw*), verified by its hash; the results must list exactly its
+    mutants, each with the inventory's definition."""
+    meta = result.get("inventory") if isinstance(result.get("inventory"), dict) else {}
+    text = meta.get("text")
+    raw = text.encode("utf-8") if isinstance(text, str) else raw
+    if raw is None:
+        return [f"the {name} results carry no inventory (and no inventory.json lies next to them)"], None
+    if sha256(raw) != meta.get("sha256"):
+        return [f"the {name} inventory does not match the hash its results record"], None
+    try:
+        inventory = parse_inventory(raw, f"the {name} inventory")
+    except HarnessError as exc:
+        return [str(exc)], None
+    defined = {m.id: m.record() for m in inventory.mutants}
+    problems = []
+    if set(defined) != set(mutants) or meta.get("selected") != sorted(defined):
+        problems.append(f"the {name} results do not list exactly their inventory's mutants: "
+                        f"{sorted(set(defined) ^ set(mutants))}")
+    problems += [f"the {name} results' definition of {mid} differs from its inventory's"
+                 for mid in sorted(set(defined) & set(mutants))
+                 if {key: mutants[mid].get(key) for key in defined[mid]} != defined[mid]]
+    return problems, inventory
+
+
+def _selection_tests(name: str, result: dict[str, Any]) -> tuple[dict[tuple[str, ...], frozenset[str]], list[str]]:
+    """The executed test identities of each selection of a campaign (its baselines; every worker must agree)."""
+    tests, problems = {}, []
+    selections = result.get("selections") if isinstance(result.get("selections"), dict) else {}
+    for label, suites in sorted(selections.items()):
+        lists = [tuple(r.get("tests") or ()) for r in result.get("baseline_before") or []
+                 if isinstance(r, dict) and r.get("selection") == label]
+        if not lists or len(set(lists)) != 1 or len(set(lists[0])) != len(lists[0]) or not lists[0]:
+            problems.append(f"the {name} baselines of {label} do not give one set of unique test identities")
+        else:
+            tests[tuple(sorted(set(suites)))] = frozenset(lists[0])
+    return tests, problems
+
+
+def _approved(subject: str, entries: list[Entry], removed_suite: bool = False) -> Entry | None:
+    """The first declaration covering a lost test identity (or, with *removed_suite*, a removed suite path)."""
+    for entry in entries:
+        if removed_suite and (entry.subject == subject or subject.startswith(entry.subject.rstrip("/") + "/")):
+            return entry
+        if not removed_suite and covers(entry.subject, subject):
+            return entry
+    return None
+
+
+def compare(before: dict[str, Any], after: dict[str, Any],
+            inventories: tuple[bytes | None, bytes | None] = (None, None)) -> dict[str, Any]:
+    """R1 (review) and R6/MC3: two campaigns' results, before and after a change.
+
+    - Both must be acceptable evidence whose mutants are exactly their inventory's (verified by its hash: embedded in
+      the results, or *inventories*), with unique ids and consistent outcomes, kill set and counts.
+    - Inventory equivalence: the same ids. An unchanged id cannot silently stand for another mutation: a changed
+      file, target or replacement needs `retargets.from` naming exactly the previous file, target and replacement,
+      with a reason; changed mutation semantics (another edit, for example an easier replacement) also an approval.
+      Status changes (supersession, retirement) are listed with their reasons and approvals.
+    - Coverage: added suites and tests are reported. A removed suite, a test no longer executed for a mutant, and a
+      new exclusion each need an approval (`coverage_reductions`, or the exclusion's own `approval`).
+    - Kill set after ⊇ kill set before: a mutant killed before is KILLED after, superseded by a mutant KILLED after,
+      or retired with an approval."""
+    problems: list[str] = []
+    old = _Side.of("before", before, inventories[0], problems)
+    new = _Side.of("after", after, inventories[1], problems)
+    report: dict[str, Any] = {
+        "schema": COMPARISON_SCHEMA, "problems": problems, "missing": sorted(set(old.mutants) - set(new.mutants)),
+        "added": sorted(set(new.mutants) - set(old.mutants)), "retargeted": [], "unexplained_changes": [],
+        "unapproved_mutation_changes": [], "status_changes": [], "suites_added": [], "suites_removed": [],
+        "tests_added": [], "tests_lost": [], "unapproved_coverage_reductions": []}
+    declared = _selection_changes(old.inventory, new.inventory, report)
+    for mutant_id in sorted(set(old.mutants) & set(new.mutants)):
+        _compare_mutant(old.mutants[mutant_id], new.mutants[mutant_id], (old.tests, new.tests), declared, report)
+    lost, accounted = _kill_set_changes(old.mutants, new.mutants)
+    report.update(kill_set_before=sorted(m for m, v in old.mutants.items() if v.get("outcome") == "KILLED"),
+                  kill_set_after=sorted(m for m, v in new.mutants.items() if v.get("outcome") == "KILLED"),
+                  lost_kills=lost, accounted_by_supersession_or_retirement=accounted,
+                  inventories_equivalent=not (report["missing"] or report["added"] or report["unexplained_changes"]
+                                              or report["unapproved_mutation_changes"]),
+                  coverage_preserved=not (report["unapproved_coverage_reductions"]
+                                          or report["unapproved_exclusions"]),
+                  kill_set_preserved=not lost)
+    report["passed"] = (not problems and report["inventories_equivalent"] and report["coverage_preserved"]
+                        and report["kill_set_preserved"])
+    return report
+
+
+@dataclasses.dataclass(frozen=True)
+class _Side:
+    """One campaign of a comparison: its verified inventory, its mutants by id, and its selections' test identities."""
+
+    inventory: Inventory | None
+    mutants: dict[str, dict[str, Any]]
+    tests: dict[tuple[str, ...], frozenset[str]]
+
+    @classmethod
+    def of(cls, name: str, result: dict[str, Any], raw: bytes | None, problems: list[str]) -> _Side:
+        """Verify one campaign's results (problems are appended)."""
+        found, inventory, mutants = _results_problems(name, result, raw)
+        tests, more = _selection_tests(name, result)
+        problems += found + more
+        return cls(inventory, mutants, tests)
+
+
+def _selection_changes(before: Inventory | None, after: Inventory | None, report: dict[str, Any]) -> list[Entry]:
+    """Added and removed exclusions and unsupported suites; returns the declarations that approve a lost test (the
+    coverage reductions and the approved new exclusions)."""
+    exclusions_before = {e.subject: e for e in (before.exclusions if before else ())}
+    exclusions_after = {e.subject: e for e in (after.exclusions if after else ())}
+    added = [exclusions_after[s] for s in sorted(set(exclusions_after) - set(exclusions_before))]
+    report.update(exclusions_added=[e.record("test") for e in added],
+                  exclusions_removed=sorted(set(exclusions_before) - set(exclusions_after)),
+                  unapproved_exclusions=[e.subject for e in added if not e.approval],
+                  unsupported_suites_changed=sorted({e.subject for e in (before.unsupported_suites if before else ())}
+                                                    ^ {e.subject for e in (after.unsupported_suites if after else ())}))
+    return [*(after.coverage_reductions if after else ()), *(e for e in added if e.approval)]
+
+
+def _kill_set_changes(old: dict[str, dict[str, Any]],
+                      new: dict[str, dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """R6: the lost kills, and the kills accounted for by supersession (by a KILLED mutant) or approved retirement."""
     lost, accounted = [], []
     for mutant_id in sorted(m for m, v in old.items() if v.get("outcome") == "KILLED"):
         now = new.get(mutant_id)
         if now is None:
             lost.append({"id": mutant_id, "after": "missing"})
-        elif now["status"] == "superseded":
-            by = new.get(now["superseded_by"], {})
-            entry = {"id": mutant_id, "after": f"superseded by {now['superseded_by']} ({by.get('outcome')})"}
+        elif now.get("status") == "superseded":
+            by = new.get(now.get("superseded_by"), {})
+            entry = {"id": mutant_id, "after": f"superseded by {now.get('superseded_by')} ({by.get('outcome')})"}
             (accounted if by.get("outcome") == "KILLED" else lost).append(entry)
-        elif now["status"] == "retired":
-            accounted.append({"id": mutant_id, "after": f"retired: {now['reason']} (approval: {now['approval']})"})
+        elif now.get("status") == "retired":
+            accounted.append({"id": mutant_id, "after": f"retired: {now.get('reason')} "
+                                                        f"(approval: {now.get('approval')})"})
         elif now.get("outcome") != "KILLED":
             lost.append({"id": mutant_id, "after": now.get("outcome")})
-    equivalent = not (missing or added or unexplained)
-    report = {"schema": COMPARISON_SCHEMA, "problems": problems, "missing": missing, "added": added,
-              "retargeted": retargeted, "unexplained_target_changes": unexplained,
-              "kill_set_before": sorted(m for m, v in old.items() if v.get("outcome") == "KILLED"),
-              "kill_set_after": sorted(m for m, v in new.items() if v.get("outcome") == "KILLED"),
-              "lost_kills": lost, "accounted_by_supersession_or_retirement": accounted,
-              "inventories_equivalent": equivalent, "kill_set_preserved": not lost}
-    report["passed"] = equivalent and not lost and not problems
-    return report
+    return lost, accounted
+
+
+def _compare_mutant(was: dict[str, Any], now: dict[str, Any],
+                    tests: tuple[dict[tuple[str, ...], frozenset[str]], dict[tuple[str, ...], frozenset[str]]],
+                    declared: list[Entry], report: dict[str, Any]) -> None:
+    """One mutant id present before and after: its status, its definition and its coverage (see compare)."""
+    mutant_id = was["id"]
+    status_keys = ("status", "superseded_by", "reason", "approval")
+    if any(was.get(key) != now.get(key) for key in status_keys):
+        report["status_changes"].append({"id": mutant_id, "before": {k: was.get(k) for k in status_keys},
+                                         "after": {k: now.get(k) for k in status_keys}})
+    if was.get("status") != "active" or now.get("status") != "active":
+        return
+    kind = change_kind(was, now)
+    if kind is not None:
+        retargets = now.get("retargets") or {}
+        entry = {"id": mutant_id, "kind": kind, "reason": retargets.get("reason"),
+                 "approval": retargets.get("approval"),
+                 "before": {key: was[key] for key in ("file", "target", "replacement")},
+                 "after": {key: now[key] for key in ("file", "target", "replacement")}}
+        if retargets.get("from") != entry["before"]:
+            report["unexplained_changes"].append(entry)
+        elif kind == "changed" and not retargets.get("approval"):
+            report["unapproved_mutation_changes"].append(entry)
+        else:
+            report["retargeted"].append(entry)
+    _compare_coverage(was, now, tests, declared, report)
+
+
+def _compare_coverage(was: dict[str, Any], now: dict[str, Any],
+                      tests: tuple[dict[tuple[str, ...], frozenset[str]], dict[tuple[str, ...], frozenset[str]]],
+                      declared: list[Entry], report: dict[str, Any]) -> None:
+    """A mutant's suites and executed test identities before and after: additions are reported, every removal needs
+    a declaration (a coverage reduction or an approved new exclusion)."""
+    mutant_id = was["id"]
+    suites_before, suites_after = set(was.get("suites") or ()), set(now.get("suites") or ())
+    if suites_after - suites_before:
+        report["suites_added"].append({"id": mutant_id, "suites": sorted(suites_after - suites_before)})
+    for suite in sorted(suites_before - suites_after):
+        approval = _approved(suite, declared, removed_suite=True)
+        report["suites_removed"].append({"id": mutant_id, "suite": suite,
+                                         "approved_by": approval.record("test") if approval else None})
+        if approval is None:
+            report["unapproved_coverage_reductions"].append({"id": mutant_id, "suite": suite})
+    executed_before = tests[0].get(tuple(sorted(suites_before)))
+    executed_after = tests[1].get(tuple(sorted(suites_after)))
+    if executed_before is None or executed_after is None:
+        report["problems"].append(f"{mutant_id}: no baseline test identities for its selection")
+        return
+    if executed_after - executed_before:
+        report["tests_added"].append({"id": mutant_id, "count": len(executed_after - executed_before),
+                                      "tests": sorted(executed_after - executed_before)[:50]})
+    lost = sorted(executed_before - executed_after)
+    unapproved = [test for test in lost if _approved(test, declared) is None]
+    if lost:
+        report["tests_lost"].append({"id": mutant_id, "count": len(lost), "tests": lost[:50],
+                                     "unapproved_count": len(unapproved)})
+    if unapproved:
+        report["unapproved_coverage_reductions"].append({"id": mutant_id, "tests": unapproved[:50],
+                                                         "count": len(unapproved)})
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1995,18 +2830,23 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(report, indent=2, sort_keys=True))
             return EXIT_OK if not report["problems"] else EXIT_FINDINGS
         if args.command == "compare":
-            try:
-                before = json.loads(absolute(args.before, "--before").read_text(encoding="utf-8"))
-                after = json.loads(absolute(args.after, "--after").read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise HarnessError(f"unreadable results: {exc}", EXIT_USAGE) from exc
+            results, inventories = [], []
+            for option, value in (("--before", args.before), ("--after", args.after)):
+                path = absolute(value, option)
+                try:
+                    results.append(json.loads(path.read_text(encoding="utf-8")))
+                    sibling = path.parent / "inventory.json"     # the campaign's copy (results before the embedding)
+                    inventories.append(sibling.read_bytes() if sibling.is_file() else None)
+                except (OSError, ValueError) as exc:
+                    raise HarnessError(f"unreadable results: {exc}", EXIT_USAGE) from exc
             out = absolute(args.out, "--out")
             if out.exists():
                 raise HarnessError(f"{out} exists (evidence is never overwritten)")
-            report = compare(before, after)
+            report = compare(results[0], results[1], (inventories[0], inventories[1]))
             write_json(out, report)
-            print(json.dumps({k: report[k] for k in ("passed", "inventories_equivalent", "kill_set_preserved",
-                                                      "missing", "added", "lost_kills")}, sort_keys=True))
+            print(json.dumps({k: report[k] for k in ("passed", "inventories_equivalent", "coverage_preserved",
+                                                      "kill_set_preserved", "missing", "added", "lost_kills",
+                                                      "problems")}, sort_keys=True))
             return EXIT_OK if report["passed"] else EXIT_FINDINGS
         config = Config(repo=Path(args.repo), scratch=Path(args.scratch), python=args.python,
                         evidence=Path(args.evidence), allow_dirty=args.allow_dirty,
