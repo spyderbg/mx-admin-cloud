@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 
+from feature_coordinator import github_api
 from feature_coordinator.config import GitHubConfig
 from feature_coordinator.errors import (
     GitHubAuthError,
@@ -34,7 +35,7 @@ from feature_coordinator.errors import (
     TrackerError,
 )
 from feature_coordinator.github_api import ApiResponse, GhCliTransport, GitHubClient, TransportFailure, parse_include, \
-    sanitize
+    redact_secrets, sanitize
 
 FAKE_TOKEN = "ghp_" + "A" * 36
 SETTINGS = GitHubConfig(repository="octo/repo", min_write_interval_seconds=0.0, max_retries=2,
@@ -292,6 +293,68 @@ def test_sanitize_redacts_tokens_and_strips_terminal_escapes() -> None:
     assert FAKE_TOKEN not in clean and "github_pat_" not in clean and "abcdefghijklmnop" not in clean
     assert "\x1b" not in clean and "\x07" not in clean and clean.endswith("ok")
     assert len(sanitize("x" * 1000)) == 300
+
+
+def test_github_api_uses_the_shared_sanitize() -> None:
+    # F4 (Issue #110): the adapter sanitizes with the package-wide function that every importer uses; after the
+    # relocation `sanitize` is imported from feature_coordinator.redaction, so this is github_api.sanitize is
+    # redaction.sanitize (not a re-export: github_api imports it for its own use).
+    assert github_api.sanitize is sanitize
+
+
+# -- text safety: focused regression tests (F4, Issue #110, MC4) ---------------------------------------------------
+# Each test pins behaviour that a surviving mutant of the F3 redaction campaign could change unnoticed. Synthetic
+# secrets are assembled at run time (no hard-coded credential-shaped literal).
+
+@pytest.mark.parametrize("prefix", ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"])
+def test_sanitize_redacts_every_github_token_prefix(prefix: str) -> None:
+    assert sanitize(f"leak {prefix}{'A' * 36} end") == "leak [redacted] end"
+
+
+@pytest.mark.parametrize("scheme", ["token", "Bearer"])
+def test_sanitize_redacts_an_authorization_value_from_twelve_characters(scheme: str) -> None:
+    assert sanitize(f"Authorization: {scheme} {'a' * 12}") == "Authorization: [redacted]"
+
+
+def test_sanitize_removes_csi_sequences_with_several_parameters() -> None:
+    assert sanitize("\x1b[1;31mred\x1b[0m text") == "red text"
+
+
+def test_sanitize_removes_c1_control_characters() -> None:
+    assert sanitize("c1\x9bcontrol\x85end") == "c1controlend"
+
+
+def test_sanitize_keeps_text_of_exactly_the_limit() -> None:
+    assert sanitize("x" * 300) == "x" * 300
+    assert sanitize("abcde", 5) == "abcde" and sanitize("abcdef", 5) == "abcd…"
+
+
+@pytest.mark.parametrize("secret", ["sk-" + "a" * 16, "sk-ant-" + "a" * 16, "AIza" + "B" * 35],
+                         ids=["sk-16", "sk-ant-16", "google"])
+def test_redact_secrets_redacts_provider_keys(secret: str) -> None:
+    assert redact_secrets(f"key {secret} leaked") == "key [redacted] leaked"
+
+
+def test_redact_secrets_leaves_words_that_merely_contain_sk_dash() -> None:
+    text = "the risk-assessment-procedure is unchanged"
+    assert redact_secrets(text) == text
+
+
+@pytest.mark.parametrize("template", ["GITHUB_TOKEN={}", "DB_PASSWORD={}", "DB_PASSWD={}", "AWS_CREDENTIAL={}",
+                                      "AWS_CREDENTIALS={}", "password={}", '{{"api_key": "{}"}}'],
+                         ids=["TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "CREDENTIALS", "lower-case", "json"])
+def test_redact_secrets_redacts_secret_assignments(template: str) -> None:
+    assert redact_secrets(template.format("v" * 8)) == template.format("[redacted]")
+
+
+def test_redact_secrets_redacts_an_assigned_value_from_four_characters() -> None:
+    assert redact_secrets("TOKEN=" + "v" * 4) == "TOKEN=[redacted]"
+
+
+def test_redact_secrets_keeps_the_text_around_a_redacted_key() -> None:
+    text = f"request failed (api_key={'sk-' + 'c' * 24})"
+    assert redact_secrets(text) == "request failed (api_key=[redacted])"
+    assert redact_secrets(redact_secrets(text)) == redact_secrets(text)
 
 
 def test_gh_is_installed_for_the_live_adapter() -> None:
