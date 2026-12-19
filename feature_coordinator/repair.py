@@ -71,12 +71,12 @@ from .errors import (
     RemoteRejectedError,
     ScopeViolationError,
 )
-from .github_api import sanitize
 from .intake import issue_problem, known_problem, load_intake
 from .integration_slot import execution_owner
 from .issue_sync import SimulatedCrash
 from .model import Feature, FeatureState, Task, TaskState, utc_now
 from .publish import PROTECTED_BRANCHES, PullRequestPublisher
+from .redaction import sanitize
 from .repair_record import RepairRecord, agent_attempt, findings_digest, load_repair
 from .review import BINDING_KEYS, ReviewRunner, load_review, review_evidence
 from .review_process import attempt_processes

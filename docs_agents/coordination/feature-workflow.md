@@ -58,6 +58,7 @@ Phase 2 delivered the design and a skeleton with mock runners, a mock issue trac
 | `netns_channel.py`ᵂ, `sandbox_bootstrap.py`ᵂ | The handshake that puts the broker endpoint inside a runner sandbox's own network namespace and verifies the isolation (W1, D-21) |
 | `isolation_check.py`ᵂ | Network and credential isolation self-test; `feature.py worker-check` eligibility (W1) |
 | `github_api.py`⁴ | The real GitHub adapter: `gh api --include` transport, retries, rate limits, pacing, pagination, response validation, sanitized errors |
+| `redaction.py` | Package-wide text safety: `sanitize` (GitHub tokens redacted, terminal control sequences removed, whitespace collapsed, length bounded) and `redact_secrets` (provider keys, secret assignments). A standard-library-only leaf, moved verbatim from `github_api.py` (F4, Issue #110) |
 | `issue_sync.py`⁴ | Local state ⇄ Issues: create/adopt, managed block, labels, open/closed, progress comments, outbox, validated commands, reconciliation, test cleanup |
 | `escalation.py`⁴ | Human holds (`needs-human`) and releases |
 | `live_test.py`⁴, `github_commands.py`⁴ | The Phase 4 acceptance scenario; the `github`, `hold` and `release` commands |
@@ -641,7 +642,7 @@ Design, policies, operator commands, systemd instructions, limitations: [worker-
 | Retries | Exponential backoff, per-category budgets and a launch cap, persistent across restarts; validation auto-fix off by default; operator reset `worker reset-retries` | `autonomy.apply_outcome` |
 | Recovery | W3 at startup and every cycle; orphaned agents waited for, stopped only with certain identity after their deadline; per-task isolation of unreadable state | `service.py`, `claims.py`, `checkpoints.py` |
 | Health and control | `service/worker.json` (heartbeat, current agent, last checkpoint and error, counters); `worker status/health/waiting/attention` (read-only); `pause/resume/stop [--after-current]` (control flag + SIGUSR1/SIGTERM to the verified process); exit 78 = do not restart | `service_commands.py`, `supervisor.py` |
-| Redaction | `redact_secrets` (provider keys, secret assignments) in task reasons and everything the service records or prints | `github_api.py`, `workflow._finish`, `autonomy.scrub` |
+| Redaction | `redact_secrets` (provider keys, secret assignments) in task reasons and everything the service records or prints | `redaction.py`, `workflow._finish`, `autonomy.scrub` |
 | systemd | User unit template, rendered by `worker systemd-unit`; never installed or enabled automatically | `systemd/mx-admin-worker.service.in` |
 
 ## 24. W1 — Worker security: credential and network isolation (D-20, D-21), `bwrap` backend

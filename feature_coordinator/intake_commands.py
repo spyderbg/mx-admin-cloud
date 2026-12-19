@@ -25,10 +25,10 @@ from typing import Any
 from .backlog_priority import ranked_backlog
 from .config import ProjectConfig
 from .errors import CoordinatorError
-from .github_api import sanitize
 from .github_commands import _emit, _state, _tracker, tracker_kind  # pylint: disable=protected-access
 from .intake_poll import IntakePoller, intake_status
 from .model import FeatureState
+from .redaction import sanitize
 from .workflow import ACTIVE_FEATURE_STATES
 from .store import StateStore
 

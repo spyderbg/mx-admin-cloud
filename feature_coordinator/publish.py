@@ -81,11 +81,11 @@ from .errors import (
     RemoteUnavailableError,
     ScopeViolationError,
 )
-from .github_api import sanitize
 from .intake import IntakeRecord, issue_problem, known_problem, load_intake, verify_intake_issue
 from .issue_sync import OutboxEntry, SimulatedCrash
 from .issues import PullRequest, escape_markdown_comment
 from .model import Evidence, Feature, FeatureState, PullRequestCandidate, Task, TaskState, utc_now
+from .redaction import sanitize
 from .repair_record import load_repair, open_repair
 from .workspace import identity as workspace_identity
 

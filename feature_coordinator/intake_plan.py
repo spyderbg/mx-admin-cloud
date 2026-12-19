@@ -73,7 +73,6 @@ import time
 from typing import Any, Callable, Iterable
 
 from .errors import CoordinatorError, GitHubNotFoundError, GitHubUncertainWriteError
-from .github_api import sanitize
 from .component_availability import covered, gate_for, passed, precheck, reconcile
 from .intake import IntakeRecord, feature_id_for, load_intake, not_eligible, spec_problem
 from .issues import RemoteComment, RemoteIssue, normalize_body, op_marker, parse_op
@@ -99,6 +98,7 @@ from .plan_digest import (
 )
 from .planner import Planner, PlannerRequest, conventions, planner_prompt
 from .planning import PlanRecord, canonical_plan, load_plan, plan_problems, proposal_schema, render_plan
+from .redaction import sanitize
 from .subscription_limit import iso
 from .subscription_deferrals import deferral, note_deferrals
 from .planning_subscription import (

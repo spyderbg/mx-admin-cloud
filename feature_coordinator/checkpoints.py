@@ -69,11 +69,11 @@ from .errors import (
     RecoveryConflictError,
     StateDirError,
 )
-from .github_api import sanitize
 from .gitops import CommitRequest, commit_subject, file_digest
 from .claims import orphaned_agents
 from .locks import ProcessIdentity
 from .model import Feature, Task, TaskState, TaskStep, utc_now
+from .redaction import sanitize
 from .store import StateStore
 
 if TYPE_CHECKING:  # pragma: no cover

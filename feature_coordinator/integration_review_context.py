@@ -46,12 +46,12 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .config import ProjectConfig
 from .errors import CoordinatorError, GitOperationError
-from .github_api import sanitize
 from .gitsafe import SAFE_CONFIG_ARGS
 from .integration_candidate import ISOLATION_ARGS, MAX_BLOB, CandidateGit
 from .integration_intake import LOCAL_GIT_ARGS
 from .integration_paths import EXEC, FILE, LINK, TreeReader
 from .integration_schema import clean_text
+from .redaction import sanitize
 from .review_context import (
     MAX_COMMITS,
     ReviewContext,

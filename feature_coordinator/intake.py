@@ -64,9 +64,9 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Mapping
 
 from .errors import GitHubNotFoundError, OwnershipError, StateDirError
-from .github_api import sanitize
 from .issues import RemoteIssue, is_foreign, normalize_body
 from .model import utc_now
+from .redaction import sanitize
 
 INTAKE_SCHEMA = 1
 PLANNED_INTAKE_SCHEMA = 2  # W4.5: a record approved through a published plan (`plan` set)

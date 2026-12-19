@@ -58,10 +58,10 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Sequence
 
 from .errors import CoordinatorError, LockBusyError, StateDirError
-from .github_api import sanitize
 from .intake import known_problem, load_intake
 from .locks import ProcessIdentity
 from .model import FeatureState, utc_now
+from .redaction import sanitize
 from .review import ReviewReport, ReviewRecord, ReviewRunner, load_review, run_dir_of
 from .review_context import ReviewContext
 from .review_process import attempt_processes, process_environment, stop_attempt, write_request

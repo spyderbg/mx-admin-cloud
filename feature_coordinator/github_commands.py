@@ -41,12 +41,13 @@ from typing import Any
 
 from .config import ProjectConfig
 from .errors import GitHubError, ProjectBoardError
-from .github_api import GitHubClient, sanitize
+from .github_api import GitHubClient
 from .gitops import branch_contains
 from .issue_sync import IssueSync
 from .issues import LABEL_SPECS, MockIssueTracker, TrackerClient
 from .operations import make_board
 from .project_sync import ProjectSync
+from .redaction import sanitize
 from .statedir import ensure_state_dir, resolve_state_dir
 from .store import StateStore
 

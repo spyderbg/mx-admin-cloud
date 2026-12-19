@@ -92,7 +92,7 @@ systemd --user (optional, operator-installed)        operator: python -m feature
   - `worker.py`: the launch tag;
   - `worker_commands.py`: `work` defaults to 1;
   - `checkpoints.py`: one fix, §8;
-  - `github_api.py` and `workflow.py`: secret redaction, §12.
+  - `github_api.py` and `workflow.py`: secret redaction, §12. Since F4 (Issue #110), `sanitize` and `redact_secrets` live in `redaction.py`.
 
 **Reused, not duplicated:**
 - the W2 `cli_spawner` and launch path;
@@ -631,7 +631,7 @@ journalctl --user -u mx-admin-worker --since yesterday
 grep '"kind": "worker-' state/events.jsonl
 ```
 
-**Sanitization.** Everything W4 records, emits or prints passes `scrub`. That is the existing `sanitize` (GitHub tokens, terminal control sequences, length) plus `redact_secrets`. `redact_secrets` covers:
+**Sanitization.** Everything W4 records, emits or prints passes `scrub`. That is the existing `sanitize` (GitHub tokens, terminal control sequences, length) plus `redact_secrets`, both in `redaction.py`. `redact_secrets` covers:
 - provider keys (`sk-…`, `sk-ant-…`, `AIza…`);
 - `NAME=value` / `"name": value` assignments of keys, tokens, secrets, passwords and authorization, including `Bearer …`.
 

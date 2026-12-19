@@ -59,11 +59,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Protocol
 
 from .config import ProjectConfig
-from .github_api import sanitize
 from .launchers import RunnerProbe, probe_runner
 from .native_backend import SubscriptionCheck, check_subscription, claude_session_problems, native_environment
 from .planner import MAX_RAW, parse_stream, planner_argv
 from .providers import CliRunnerProfile, ProviderKind
+from .redaction import sanitize
 from .subscription_limit import claude_stream_limit
 from .supervisor import supervise
 

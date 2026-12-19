@@ -36,10 +36,10 @@ from typing import Any
 
 from .config import ProjectConfig
 from .errors import CoordinatorError, ProjectBoardError
-from .github_api import sanitize
 from .github_commands import _emit, _print, board_lines, project_sync, tracker_kind  # pylint: disable=protected-access
 from .model import TaskState
 from .project_sync import active_filter
+from .redaction import sanitize
 from .statedir import resolve_state_dir
 
 ACTIVE_STATES = (TaskState.READY, TaskState.IN_PROGRESS, TaskState.BLOCKED, TaskState.NEEDS_HUMAN, TaskState.FAILED)

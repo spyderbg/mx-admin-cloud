@@ -25,7 +25,6 @@ from .errors import (
     ProjectBoardError,
 )
 from .escalation import HOLDABLE
-from .github_api import sanitize
 from .intake import (
     IntakeRecord,
     feature_id_for,
@@ -40,6 +39,7 @@ from .issue_sync import IssueSync, SimulatedCrash, enqueue_comment
 from .issues import RemoteComment, RemoteIssue, normalize_body, parse_op
 from .model import FeatureState, utc_now
 from .planning import load_plan, task_instructions
+from .redaction import sanitize
 from .workflow import ACTIVE_FEATURE_STATES, CANCEL_FLAG, FeatureSpec, TaskSpec
 
 CURSOR_FLAG = "intake-poll"
