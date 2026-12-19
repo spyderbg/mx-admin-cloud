@@ -68,11 +68,11 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Iterable, Mapping
 
 from .config import STATUS_KEYS, GitHubProjectConfig, ProjectConfig
-from .errors import GitHubError, GitHubUncertainWriteError, OwnershipError, ProjectBoardError, StateDirError, \
-    SyncScopeError
+from .errors import GitHubError, GitHubUncertainWriteError, OwnershipError, ProjectBoardError, SimulatedCrash, \
+    StateDirError, SyncScopeError
 from .github_projects import BoardClient, FieldOption, ProjectField, ProjectItem, ProjectView, RemoteProject
 from .intake import load_intake
-from .issue_sync import IssueSync, SimulatedCrash
+from .issue_sync import IssueSync
 from .issues import OwnershipMarker, RemoteIssue
 from .locks import ProcessIdentity
 from .model import Feature, FeatureState, Task, TaskState, utc_now

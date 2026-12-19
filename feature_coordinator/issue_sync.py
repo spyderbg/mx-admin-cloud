@@ -56,6 +56,7 @@ from .errors import (
     GitHubNotFoundError,
     IllegalTransitionError,
     OwnershipError,
+    SimulatedCrash,
     StateDirError,
     SyncScopeError,
 )
@@ -97,11 +98,6 @@ _CMD_RE = re.compile(r"/feature[ \t]+(hold|release)[ \t]+([a-z0-9][a-z0-9._-]{0,
 _PLACEHOLDER_RE = re.compile(r"\{\{issue:([a-z0-9][a-z0-9._-]{0,79})\}\}")
 MAX_COMMAND_COMMENT = 2000
 MAX_INGESTED = 500
-
-
-class SimulatedCrash(BaseException):
-    """Raised by a fault-injection point (tests and the live recovery check): a process dying
-    right after a remote write succeeded and before the local state recorded it."""
 
 
 @dataclass

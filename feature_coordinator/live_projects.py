@@ -47,11 +47,11 @@ from typing import Any, Callable
 from . import CLI, CODE_ROOT
 from .config import ProjectConfig
 from .demo import DEMO_AUTHOR, init_demo_repo
-from .errors import ClaimError, CoordinatorError, IllegalTransitionError, PullRequestPolicyError
+from .errors import ClaimError, CoordinatorError, IllegalTransitionError, PullRequestPolicyError, SimulatedCrash
 from .gates import SandboxedGateRunner
 from .github_api import GitHubClient
 from .github_projects import BoardClient
-from .issue_sync import IssueSync, SimulatedCrash
+from .issue_sync import IssueSync
 from .issues import MockIssueTracker, TEST_LABEL, TrackerClient
 from .live_test import INTEGRATION_GATES, REPO_ROOT, SEED_FILES, Checks, backend_edits, snapshot, test_config
 from .model import FeatureState, TaskState

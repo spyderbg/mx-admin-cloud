@@ -82,7 +82,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, NoReturn
 
 from .config import ProjectConfig
-from .errors import CoordinatorError, GitHubError, GitHubNotFoundError, LockBusyError
+from .errors import CoordinatorError, GitHubError, GitHubNotFoundError, LockBusyError, SimulatedCrash
 from .integration import (
     JOB_TRANSITIONS,
     IntegrationError,
@@ -115,7 +115,6 @@ from .integration_review_process import POLL_SECONDS, REVIEW_SLACK_SECONDS, Atte
     running_of, run_entry
 from .integration_schema import BLOCKING, UNCOUNTED_RUN_STATUSES
 from .integration_validate import IntegrationValidator, current_plan_sha256, validated_for
-from .issue_sync import SimulatedCrash
 from .locks import FileLock
 from .model import utc_now
 from .review_config import reviewer_problem

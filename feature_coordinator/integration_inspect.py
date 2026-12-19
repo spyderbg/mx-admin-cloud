@@ -67,7 +67,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Mapping
 
 from .config import ProjectConfig
-from .errors import CoordinatorError, GitHubError, GitHubNotFoundError, LockBusyError
+from .errors import CoordinatorError, GitHubError, GitHubNotFoundError, LockBusyError, SimulatedCrash
 from .integration import (
     IntegrationError,
     IntegrationJob,
@@ -95,7 +95,6 @@ from .integration_github import (
 )
 from .integration_intake import MAX_LISTED, HistoryRefused, HistoryUnverifiable, ReadOnlyGit, VerifiedRange
 from .integration_paths import ClassifiedPaths, PathChange, changed_paths, classify_paths
-from .issue_sync import SimulatedCrash
 from .issues import PullRequest
 from .locks import FileLock
 from .model import utc_now

@@ -79,10 +79,10 @@ from .errors import (
     GitConfigExecutionError,
     GitOperationError,
     LockBusyError,
+    SimulatedCrash,
     StateDirError,
 )
 from .intake import IntakeRecord, issue_problem, known_problem, load_intake
-from .issue_sync import SimulatedCrash
 from .issues import RemoteComment, op_marker, parse_op
 from .model import Feature, FeatureState, utc_now
 from .plan_digest import canonical_json, plan_sha256
