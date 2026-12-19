@@ -65,9 +65,8 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Sequence
 
 from .autonomy import eligible_tasks, load_scheduling
-from .errors import CoordinatorError, LockBusyError
+from .errors import CoordinatorError, LockBusyError, SimulatedCrash
 from .integration import IntegrationJob, IntegrationJobs, JobState
-from .issue_sync import SimulatedCrash
 from .integration_schedule import (
     WORKER,
     assigned,

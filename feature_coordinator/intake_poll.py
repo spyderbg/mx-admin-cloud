@@ -23,6 +23,7 @@ from .errors import (
     IllegalTransitionError,
     LockBusyError,
     ProjectBoardError,
+    SimulatedCrash,
 )
 from .escalation import HOLDABLE
 from .intake import (
@@ -35,7 +36,7 @@ from .intake import (
     spec_digest,
     spec_problem,
 )
-from .issue_sync import IssueSync, SimulatedCrash, enqueue_comment
+from .issue_sync import IssueSync, enqueue_comment
 from .issues import RemoteComment, RemoteIssue, normalize_body, parse_op
 from .model import FeatureState, utc_now
 from .planning import load_plan, task_instructions

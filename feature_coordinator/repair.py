@@ -70,10 +70,10 @@ from .errors import (
     LockBusyError,
     RemoteRejectedError,
     ScopeViolationError,
+    SimulatedCrash,
 )
 from .intake import issue_problem, known_problem, load_intake
 from .integration_slot import execution_owner
-from .issue_sync import SimulatedCrash
 from .model import Feature, FeatureState, Task, TaskState, utc_now
 from .publish import PROTECTED_BRANCHES, PullRequestPublisher
 from .redaction import sanitize

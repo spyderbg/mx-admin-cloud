@@ -76,7 +76,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from .config import ProjectConfig
-from .errors import CoordinatorError, GitHubError, GitHubNotFoundError, LockBusyError
+from .errors import CoordinatorError, GitHubError, GitHubNotFoundError, LockBusyError, SimulatedCrash
 from .gates import GateContext
 from .integration import (
     IntegrationError,
@@ -106,7 +106,6 @@ from .integration_inspect import IntegrationInspector
 from .integration_intake import MAX_LISTED, ReadOnlyGit
 from .integration_objects import HistoryRefused
 from .integration_paths import ClassifiedPaths, classify_paths, path_class
-from .issue_sync import SimulatedCrash
 from .locks import FileLock
 from .model import GateResult, utc_now
 from .paths import PathPolicy

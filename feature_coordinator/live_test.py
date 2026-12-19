@@ -29,10 +29,10 @@ from typing import Any, Callable
 from . import CLI, CODE_ROOT
 from .config import ProjectConfig, default_config
 from .demo import DEMO_AUTHOR, init_demo_repo
-from .errors import ClaimError, CoordinatorError, EvidenceError, PullRequestPolicyError, RoleBusyError
+from .errors import ClaimError, CoordinatorError, EvidenceError, PullRequestPolicyError, RoleBusyError, SimulatedCrash
 from .gates import SandboxedGateRunner
 from .gitsafe import run_git
-from .issue_sync import IssueSync, SimulatedCrash, enqueue_comment
+from .issue_sync import IssueSync, enqueue_comment
 from .issues import BLOCKED_LABEL, TEST_LABEL, VERIFIED_LABEL, TrackerClient, extract_block
 from .model import Evidence, FeatureState, GateResult, TaskState
 from .redaction import sanitize

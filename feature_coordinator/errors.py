@@ -220,3 +220,8 @@ class BrokerUnavailableError(BrokerError):
 
 class BrokerChannelError(BrokerError):
     """The runner sandbox did not hand over a valid, network-isolated broker endpoint."""
+
+
+class SimulatedCrash(BaseException):
+    """Raised by a fault-injection point (tests and the live recovery check): a process dying
+    right after a remote write succeeded and before the local state recorded it."""

@@ -17,8 +17,7 @@ import importlib
 import pytest
 
 from feature_coordinator import issue_sync
-from feature_coordinator.errors import CoordinatorError
-from feature_coordinator.issue_sync import SimulatedCrash
+from feature_coordinator.errors import CoordinatorError, SimulatedCrash
 
 # The production modules that import SimulatedCrash: they raise it at a fault-injection point, or catch it by name
 # (live_projects, live_test). issue_sync, which defines it before the move and imports it after, is checked separately.

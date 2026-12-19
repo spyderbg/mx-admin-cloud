@@ -26,7 +26,7 @@ Phase 2 delivered the design and a skeleton with mock runners, a mock issue trac
 
 | Module | Responsibility |
 | --- | --- |
-| `errors.py` | One exception hierarchy rooted at `CoordinatorError` (busy locks, scope violations, Git refusals, provider errors…) |
+| `errors.py` | One exception hierarchy rooted at `CoordinatorError` (busy locks, scope violations, Git refusals, provider errors…). Separately, outside that hierarchy: `SimulatedCrash`, the fault-injection exception (tests and the live recovery checks), a direct `BaseException` subclass so that no `except Exception` handler absorbs a simulated process death |
 | `config.py` | `ProjectConfig`: roles → owned/excluded paths and provider, protected and approval-required paths, gates, branch and PR policy, state-dir policy. Enforces the v5 ceilings (§3.1) |
 | `providers.py` | Provider profiles: Claude Code, Codex, and the exact remote-Qwen profile; URL joining, endpoint resolution from the environment, transport/disclosure gates, context budget, redaction |
 | `paths.py` | Deny-by-default write policy and `ScopedWorkspace` (the only way runners write) |

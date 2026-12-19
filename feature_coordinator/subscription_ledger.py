@@ -59,8 +59,7 @@ import os
 import secrets
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from .errors import StateDirError
-from .issue_sync import SimulatedCrash
+from .errors import SimulatedCrash, StateDirError
 from .locks import ProcessIdentity
 from .model import utc_now
 from .store import atomic_write_json
