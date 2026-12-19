@@ -23,7 +23,8 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Protocol
 
 from .errors import GitHubNotFoundError, GitHubResponseError, ProjectBoardError
-from .github_api import GitHubClient, sanitize
+from .github_api import GitHubClient
+from .redaction import sanitize
 
 _NODE_RE = re.compile(r"^[A-Za-z0-9_=-]{2,120}$")
 _OPTION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")

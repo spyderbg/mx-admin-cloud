@@ -38,7 +38,8 @@ TrackerClient protocol (issues.py)
 
 | Module | Responsibility |
 | --- | --- |
-| `github_api.py` | `GhCliTransport` (argv, JSON on stdin, deadline with process-group kill, `--include` parsing), `GitHubClient` (the `TrackerClient` for one repository), `parse_issue`/`parse_comment` (strict validation), `sanitize` |
+| `github_api.py` | `GhCliTransport` (argv, JSON on stdin, deadline with process-group kill, `--include` parsing), `GitHubClient` (the `TrackerClient` for one repository), `parse_issue`/`parse_comment` (strict validation); its messages pass `sanitize` |
+| `redaction.py` | `sanitize` and `redact_secrets`: the package-wide text safety (tokens, provider keys and secret assignments redacted, terminal control sequences removed, length bounded). A standard-library-only leaf, moved verbatim from `github_api.py` (F4, Issue #110) |
 | `issues.py` | Labels and their specs, `OwnershipMarker`, `verify_ownership`, the managed body block (`replace_block`, `extract_block`), comment operation markers, `TrackerClient`, `MockIssueTracker` |
 | `issue_sync.py` | `IssueSync` (sync, reconcile, cleanup, inspect, find_owned), `IssueLink` and `OutboxEntry` records, command ingestion |
 | `escalation.py` | `hold_task` / `release_task` (needs-human), shared by the CLI and validated commands |

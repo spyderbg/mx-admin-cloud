@@ -60,7 +60,6 @@ from .errors import (
     SyncScopeError,
 )
 from .escalation import hold_task, release_task
-from .github_api import sanitize
 from .intake import load_intake, verify_intake_issue
 from .issues import (
     BLOCKED_LABEL,
@@ -89,6 +88,7 @@ from .issues import (
     verify_ownership,
 )
 from .model import Feature, FeatureState, HistoryEntry, Task, TaskState, last_entered, utc_now
+from .redaction import sanitize
 from .store import StateStore
 
 LINK_SCHEMA = 1

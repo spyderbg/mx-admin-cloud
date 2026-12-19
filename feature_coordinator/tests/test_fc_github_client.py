@@ -34,8 +34,8 @@ from feature_coordinator.errors import (
     PullRequestPolicyError,
     TrackerError,
 )
-from feature_coordinator.github_api import ApiResponse, GhCliTransport, GitHubClient, TransportFailure, parse_include, \
-    redact_secrets, sanitize
+from feature_coordinator.github_api import ApiResponse, GhCliTransport, GitHubClient, TransportFailure, parse_include
+from feature_coordinator.redaction import redact_secrets, sanitize
 
 FAKE_TOKEN = "ghp_" + "A" * 36
 SETTINGS = GitHubConfig(repository="octo/repo", min_write_interval_seconds=0.0, max_retries=2,

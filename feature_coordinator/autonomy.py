@@ -66,9 +66,9 @@ from typing import Any, Mapping, Sequence
 from .claims import heartbeat_age, orphaned_agents
 from .config import ProjectConfig, WorkerConfig
 from .errors import CoordinatorError, StateDirError
-from .github_api import redact_secrets, sanitize
 from .locks import ProcessIdentity
 from .model import Task, TaskState, utc_now, validate_dag
+from .redaction import redact_secrets, sanitize
 from .store import StateStore
 from .subscription_limit import LIMIT_DETAIL, TASK_EVIDENCE_EVENT, SubscriptionLimit
 from .task_availability import launch_deferral

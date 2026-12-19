@@ -81,13 +81,13 @@ from .errors import (
     LockBusyError,
     StateDirError,
 )
-from .github_api import sanitize
 from .intake import IntakeRecord, issue_problem, known_problem, load_intake
 from .issue_sync import SimulatedCrash
 from .issues import RemoteComment, op_marker, parse_op
 from .model import Feature, FeatureState, utc_now
 from .plan_digest import canonical_json, plan_sha256
 from .publish import PullRequestPublisher
+from .redaction import sanitize
 from .review_context import ReviewContext, build_context, independence, merge_base, provider_kind
 from .review_process import REVIEW_TAG_ENV, attempt_processes, load_context, load_result
 from .review_result import Review, decide, render_comment, render_invalidation, validate_output

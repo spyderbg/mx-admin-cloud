@@ -48,7 +48,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Iterable, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .github_api import redact_secrets, sanitize
+from .redaction import redact_secrets, sanitize
 
 LIMIT_API_ERRORS = frozenset({"usage_limit_reached"})   # the CLI's code for an exhausted subscription
 LIMIT_DETAIL = "subscription_limit"  # a run result's details key: SubscriptionLimit.to_dict()

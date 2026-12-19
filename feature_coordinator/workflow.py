@@ -89,7 +89,6 @@ from .errors import (
 )
 from .escalation import hold_task as _hold_task
 from .escalation import release_task as _release_task
-from .github_api import redact_secrets, sanitize
 from .gitops import CommitRequest, GitCoordinator, commit_subject, file_digest
 from .intake import issue_problem, known_problem, load_intake
 from .integration_slot import execution_owner
@@ -116,6 +115,7 @@ from .model import (
     validate_dag,
 )
 from .paths import PathPolicy, ScopedWorkspace
+from .redaction import redact_secrets, sanitize
 from .repair_record import repair_brief
 from .gates import GateContext, SandboxedGateRunner
 from .launchers import run_context

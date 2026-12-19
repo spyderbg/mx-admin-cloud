@@ -50,11 +50,11 @@ from typing import Any, Callable, Mapping, Sequence, Union
 from .config import ProjectConfig
 from .errors import GitOperationError
 from .gitsafe import assert_no_execution_config, run_git
-from .github_api import sanitize
 from .intake import IntakeRecord
 from .model import Feature, Task
 from .paths import matching_prefix, protected_prefix, secret_prefix
 from .providers import ProviderKind
+from .redaction import sanitize
 from .review_guard import WITHHELD, SecretGuard
 from .review_result import FileFacts, review_schema
 

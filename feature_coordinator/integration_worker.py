@@ -66,7 +66,6 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .autonomy import eligible_tasks, load_scheduling
 from .errors import CoordinatorError, LockBusyError
-from .github_api import sanitize
 from .integration import IntegrationJob, IntegrationJobs, JobState
 from .issue_sync import SimulatedCrash
 from .integration_schedule import (
@@ -103,6 +102,7 @@ from .integration_slot import (
 )
 from .locks import FileLock, ProcessIdentity
 from .model import FeatureState, utc_now
+from .redaction import sanitize
 from .review_process import stop_attempt
 from .supervisor import tagged_processes
 

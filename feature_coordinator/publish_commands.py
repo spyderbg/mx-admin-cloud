@@ -28,11 +28,11 @@ from pathlib import Path
 from typing import Any
 
 from .config import ProjectConfig
-from .github_api import sanitize
 from .github_commands import _emit, _state, _tracker, tracker_kind  # pylint: disable=protected-access
 from .intake import load_intake
 from .model import utc_now
 from .publish import PullRequestPublisher
+from .redaction import sanitize
 from .revalidate import PullRequestRevalidator
 from .store import StateStore
 

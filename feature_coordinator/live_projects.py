@@ -49,7 +49,7 @@ from .config import ProjectConfig
 from .demo import DEMO_AUTHOR, init_demo_repo
 from .errors import ClaimError, CoordinatorError, IllegalTransitionError, PullRequestPolicyError
 from .gates import SandboxedGateRunner
-from .github_api import GitHubClient, sanitize
+from .github_api import GitHubClient
 from .github_projects import BoardClient
 from .issue_sync import IssueSync, SimulatedCrash
 from .issues import MockIssueTracker, TEST_LABEL, TrackerClient
@@ -57,6 +57,7 @@ from .live_test import INTEGRATION_GATES, REPO_ROOT, SEED_FILES, Checks, backend
 from .model import FeatureState, TaskState
 from .operations import DetachedPublisher, make_board
 from .project_sync import ProjectSync
+from .redaction import sanitize
 from .runners import MockClaudeCodeRunner, RunRequest, RunResult
 from .statedir import ensure_state_dir
 from .store import StateStore

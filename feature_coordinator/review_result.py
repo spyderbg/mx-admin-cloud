@@ -22,8 +22,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
-from .github_api import sanitize
 from .issues import escape_markdown_comment
+from .redaction import sanitize
 
 SEVERITIES = ("blocker", "major", "minor", "info")
 BLOCKING = ("blocker", "major")
