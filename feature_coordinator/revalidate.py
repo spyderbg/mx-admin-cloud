@@ -56,9 +56,8 @@ import secrets
 from dataclasses import asdict, dataclass, field
 from typing import Any, Iterable, Mapping, NoReturn
 
-from .errors import CoordinatorError, GitHubNotFoundError, StateDirError, WritersActiveError
+from .errors import CoordinatorError, GitHubNotFoundError, SimulatedCrash, StateDirError, WritersActiveError
 from .intake import IntakeRecord, issue_problem, known_problem, load_intake
-from .issue_sync import SimulatedCrash
 from .issues import PullRequest
 from .model import Evidence, Feature, FeatureState, PullRequestCandidate, Task, TaskState, utc_now
 from .publish import PullRequestPublisher

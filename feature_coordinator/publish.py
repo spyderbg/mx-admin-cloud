@@ -80,9 +80,10 @@ from .errors import (
     RemoteRejectedError,
     RemoteUnavailableError,
     ScopeViolationError,
+    SimulatedCrash,
 )
 from .intake import IntakeRecord, issue_problem, known_problem, load_intake, verify_intake_issue
-from .issue_sync import OutboxEntry, SimulatedCrash
+from .issue_sync import OutboxEntry
 from .issues import PullRequest, escape_markdown_comment
 from .model import Evidence, Feature, FeatureState, PullRequestCandidate, Task, TaskState, utc_now
 from .redaction import sanitize

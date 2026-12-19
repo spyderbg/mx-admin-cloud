@@ -52,7 +52,14 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from .config import ProjectConfig
-from .errors import CoordinatorError, GitHubError, GitHubNotFoundError, GitOperationError, RemoteUnavailableError
+from .errors import (
+    CoordinatorError,
+    GitHubError,
+    GitHubNotFoundError,
+    GitOperationError,
+    RemoteUnavailableError,
+    SimulatedCrash,
+)
 from .gitsafe import git_argv, hardened_env
 from .integration import (
     IntakeRequest,
@@ -77,7 +84,6 @@ from .integration_objects import (  # re-exported: M1's names stay available her
     object_sha,
     parse_commit,
 )
-from .issue_sync import SimulatedCrash
 from .locks import LockSet
 from .model import utc_now
 from .publish import github_repository_of
