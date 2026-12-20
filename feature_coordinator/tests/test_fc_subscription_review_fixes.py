@@ -21,7 +21,7 @@ from typing import Any, Iterator
 import pytest
 
 from feature_coordinator import subscription_commands, subscription_ledger
-from feature_coordinator.autonomy import health_report
+from feature_coordinator.service_commands import health_report
 from feature_coordinator.cli import main as cli_main
 from feature_coordinator.errors import StateDirError
 from feature_coordinator.issue_sync import SimulatedCrash

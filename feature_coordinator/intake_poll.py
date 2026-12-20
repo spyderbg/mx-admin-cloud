@@ -11,7 +11,6 @@ runs: a withdrawn approval holds the task, or stops its run through the existing
 
 from __future__ import annotations
 
-import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Iterable
 
@@ -567,22 +566,6 @@ class IntakePoller:
             "tasks": [f"{t['id']} ({t['role']})" for t in plan.latest["plan"]["tasks"]] if plan.latest else [],
             "attention": plan.attention, "planning_enabled": self.config.github.planning.enabled}
         return data
-
-
-def planning_hooks(store: Any, heartbeat: Any) -> dict[str, Any]:
-    """W4.5: the Worker service's hooks for a planner run inside its intake poll (minutes): the service record
-    keeps its *heartbeat*, and a stop signal, `worker stop` or `worker pause` ends the run (retried later)."""
-    from .autonomy import read_control  # pylint: disable=import-outside-toplevel
-    from .supervisor import stop_requested  # pylint: disable=import-outside-toplevel
-    last = {"at": float("-inf"), "stop": False}
-
-    def cancelled() -> bool:
-        now = time.monotonic()
-        if now - float(last["at"]) >= 1.0:  # the control file is read at most once a second
-            control = read_control(store)
-            last.update(at=now, stop=bool(control.get("stop") or control.get("pause")))
-        return stop_requested() or bool(last["stop"])
-    return {"heartbeat": heartbeat, "cancelled": cancelled}
 
 
 def intake_status(store: Any) -> list[dict[str, Any]]:

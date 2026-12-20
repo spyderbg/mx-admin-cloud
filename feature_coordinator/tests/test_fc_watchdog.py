@@ -34,8 +34,10 @@ from typing import Any
 
 import pytest
 
-from feature_coordinator.autonomy import (ServiceRecord, claim_view, diagnose, epoch, health_report, iso,
-                                          process_start_epoch)
+from feature_coordinator.autonomy import (
+    ServiceRecord, claim_view, diagnose, epoch, iso, process_start_epoch,
+)
+from feature_coordinator.service_commands import health_report
 from feature_coordinator.checkpoints import inspect
 from feature_coordinator.cli import main as cli_main
 from feature_coordinator.config import load_config

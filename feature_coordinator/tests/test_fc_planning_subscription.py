@@ -20,13 +20,14 @@ import yaml
 
 from feature_coordinator import plan_digest as pd
 from feature_coordinator import service_commands
-from feature_coordinator.autonomy import health_report, iso, new_service_record, write_control
+from feature_coordinator.autonomy import iso, new_service_record, planning_hooks, write_control
+from feature_coordinator.service_commands import health_report
 from feature_coordinator.cli import EXAMPLE_CONFIG
 from feature_coordinator.cli import main as cli_main
 from feature_coordinator.config import config_from_mapping, default_config
 from feature_coordinator.errors import ConfigError
 from feature_coordinator.intake import feature_id_for, load_intake
-from feature_coordinator.intake_poll import IntakePoller, planning_hooks
+from feature_coordinator.intake_poll import IntakePoller
 from feature_coordinator.issue_sync import SimulatedCrash
 from feature_coordinator.launchers import RunnerProbe
 from feature_coordinator.locks import ProcessIdentity
@@ -573,7 +574,7 @@ def test_a_cancelled_resumed_run_gives_its_attempt_back_and_plans_later(repo: Pa
 
 
 def test_pause_and_stop_cancel_a_resumed_run_and_keep_the_request(lrig: PlanRig) -> None:
-    """The Worker service's own hooks (intake_poll.planning_hooks): a pause or stop cancels the planner; the attempt
+    """The Worker service's own hooks (autonomy.planning_hooks): a pause or stop cancels the planner; the attempt
     is given back, the request and its label stay, and it is planned once the Worker runs again."""
     number = lrig.issue()
     event = lrig.request_plan(number)

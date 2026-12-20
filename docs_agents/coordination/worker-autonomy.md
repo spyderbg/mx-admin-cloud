@@ -82,8 +82,8 @@ systemd --user (optional, operator-installed)        operator: python -m feature
   - The scheduling and service records, with strict schema-versioned serialization.
   - Outcome classification, backoff and the retry policy.
   - Task eligibility and status.
-  - The health report and the control flag.
-- `service_commands.py`: `python -m feature_coordinator worker …`.
+  - The control flag and the planning hooks: the stop and pause cancellation of a planner or reviewer run.
+- `service_commands.py`: `python -m feature_coordinator worker …`, and the read-only health report (`health_report`).
 - `systemd/mx-admin-worker.service.in`: the unit template.
 - Changes to existing modules:
   - `config.py`: the `worker:` block;

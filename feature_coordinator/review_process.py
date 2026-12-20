@@ -201,7 +201,7 @@ def run_exec(config: Any, state_dir: Path, run_dir: Path, *, reviewer: Reviewer 
     if result_path(run_dir).exists():
         raise CoordinatorError("refused: this attempt already has a result (an attempt runs once)")
     if cancelled is None:
-        from .intake_poll import planning_hooks  # pylint: disable=import-outside-toplevel
+        from .autonomy import planning_hooks  # pylint: disable=import-outside-toplevel
         from .store import StateStore  # pylint: disable=import-outside-toplevel
         cancelled = planning_hooks(StateStore(Path(state_dir)), lambda: None)["cancelled"]
     given = refusal  # Issue #104: only the Worker's Draft PR review (no caller's rule) is admitted by a Gate

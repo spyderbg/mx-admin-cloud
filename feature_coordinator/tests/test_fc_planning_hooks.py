@@ -17,9 +17,8 @@ from typing import Any, Callable
 
 import pytest
 
-from feature_coordinator import intake_poll, supervisor
-from feature_coordinator.autonomy import write_control
-from feature_coordinator.intake_poll import planning_hooks
+from feature_coordinator import autonomy, supervisor
+from feature_coordinator.autonomy import planning_hooks, write_control
 from feature_coordinator.store import StateStore
 
 T0 = 1000.0
@@ -46,7 +45,7 @@ def rig_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamesp
     """A fake clock, a supervisor stop flag and an empty state directory, with both seams patched."""
     clock = FakeClock()
     supervised = {"stop": False}
-    monkeypatch.setattr(intake_poll, "time", SimpleNamespace(monotonic=clock.monotonic))
+    monkeypatch.setattr(autonomy, "time", SimpleNamespace(monotonic=clock.monotonic))
     monkeypatch.setattr(supervisor, "stop_requested", lambda: supervised["stop"])
     state = tmp_path / "state"
     state.mkdir()

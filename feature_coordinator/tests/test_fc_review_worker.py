@@ -26,7 +26,8 @@ import pytest
 import yaml
 
 from feature_coordinator import review_worker
-from feature_coordinator.autonomy import health_report, iso, new_service_record, write_control
+from feature_coordinator.autonomy import iso, new_service_record, write_control
+from feature_coordinator.service_commands import health_report
 from feature_coordinator.cli import EXAMPLE_CONFIG
 from feature_coordinator.cli import main as cli_main
 from feature_coordinator.config import default_config
