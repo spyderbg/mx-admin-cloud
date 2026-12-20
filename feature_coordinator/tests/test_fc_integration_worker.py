@@ -42,7 +42,7 @@ from feature_coordinator.integration_worker import IntegrationStep, IntegrationS
     integration_steps, schedule_view, stop_stages
 from feature_coordinator.workflow import FeatureSpec, TaskSpec
 from feature_coordinator.issue_sync import SimulatedCrash
-from feature_coordinator.review_worker import github_steps
+from feature_coordinator.service import github_steps
 
 from fc_integration_merge_rig import approve_merge, github_for
 from fc_integration_rig import (

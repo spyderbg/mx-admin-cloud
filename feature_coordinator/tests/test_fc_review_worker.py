@@ -52,14 +52,13 @@ from feature_coordinator.review_result import FileFacts, review_schema
 from feature_coordinator.review_worker import (
     REVIEW_SLACK_SECONDS,
     ReviewStep,
-    github_steps,
     idle_state,
     review_state,
     review_view,
     stop_reviews,
 )
 from feature_coordinator.reviewer import ReviewRequest, ReviewResult
-from feature_coordinator.service import WorkerService
+from feature_coordinator.service import WorkerService, github_steps
 from feature_coordinator.supervisor import tagged_processes
 
 from test_fc_autonomy import Clock

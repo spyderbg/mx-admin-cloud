@@ -49,7 +49,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from .autonomy import (
     AVAILABLE, BUSY, CANCELLED, CRITICAL, EXIT_ALREADY_RUNNING, EXIT_DO_NOT_RESTART, INTERRUPTED, NEEDS_ATTENTION,
@@ -75,6 +75,9 @@ from .supervisor import RUN_TAG_ENV, stop_requested, tagged_processes, terminate
 from .workspace import workspace_problems
 from .workspace_hold import hold_problems
 
+if TYPE_CHECKING:  # the type of github_steps' `start`; annotations are not evaluated at run time
+    from .review_worker import Starter
+
 LAUNCH_TAG_ENV = "FC_WORKER_LAUNCH"  # set on each launch process: found again after a service crash
 _OUTCOME_EVENTS = {SUCCESS: "worker-task-verified", TRANSIENT: "worker-retry-scheduled",
                    SUBSCRIPTION: "worker-subscription-unavailable"}
@@ -82,6 +85,26 @@ _OUTCOME_EVENTS = {SUCCESS: "worker-task-verified", TRANSIENT: "worker-retry-sch
 
 class StartupRefused(CoordinatorError):
     """The service must not run with this configuration (restarting cannot help)."""
+
+
+def github_steps(config: Any, coord: Any, hooks: Mapping[str, Any],
+                 start: Starter | None) -> list[tuple[str, Any, Callable[[], Any]]]:
+    """The service's GitHub steps in order: W4.3.3 publication first (a merge is seen before a closed Issue could
+    look like a withdrawn approval; a Draft PR opened now is reviewable at once), then W4.6.1 R2 the AI review
+    (it only starts, watches and collects reviewer processes), then the W4.3.1 intake poll (W4.5: a planner run
+    inside it keeps the service's heartbeat through *hooks*). W4.8.1: the repair step follows the review (a
+    REQUEST_CHANGES review collected now is answered at once; repair.py), before the intake poll. W4.7 M6: the service
+    appends the integration step (integration_worker.integration_steps) after these, only when
+    `github.integration.worker.enabled`."""
+    from .intake_poll import IntakePoller  # pylint: disable=import-outside-toplevel
+    from .publish import PullRequestPublisher  # pylint: disable=import-outside-toplevel
+    from .repair import RepairStep  # pylint: disable=import-outside-toplevel
+    from .review_worker import ReviewStep  # pylint: disable=import-outside-toplevel
+    github = config.github
+    return [("publish", github.publish, lambda: PullRequestPublisher(coord)),
+            ("review", github.review, lambda: ReviewStep(coord, start=start)),
+            ("repair", github.repair, lambda: RepairStep(coord)),
+            ("intake", github.intake, lambda: IntakePoller(coord, **hooks))]
 
 
 class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-public-methods
@@ -301,7 +324,7 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
         self._idle(min(self.cfg.idle_poll_seconds, max(wake - now, 0.01)) if wake else self.cfg.idle_poll_seconds)
 
     def _poll_github(self, now: float) -> bool:
-        """Each step at most every its poll_interval_seconds, in `review_worker.github_steps` order: publication, the AI
+        """Each step at most every its poll_interval_seconds, in `github_steps` order: publication, the AI
         review, the W4.8.1 repair, intake (why: see there), W4.7 M6 integration. A failure is recorded once per distinct
         error; the service goes on. True while an integration stage holds the checkout's execution slot — or it cannot
         be known whether one does (integration_slot.execution_owner): this cycle starts no agent, and until the slot is
@@ -309,7 +332,7 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
         reviewer."""
         from .integration_slot import execution_owner  # pylint: disable=import-outside-toplevel
         from .integration_worker import integration_steps  # pylint: disable=import-outside-toplevel
-        from .review_worker import github_steps, idle_state  # pylint: disable=import-outside-toplevel
+        from .review_worker import idle_state  # pylint: disable=import-outside-toplevel
         hooks = planning_hooks(self.store, lambda: self._beat(self.clock()))  # W4.5: while a planner runs
         start = getattr(self.spawn, "start", None)
         held = bool(execution_owner(self.store)[0])  # M6: read from the records and /proc, so a restart sees it too
