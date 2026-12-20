@@ -55,8 +55,8 @@ from .autonomy import (
     AVAILABLE, BUSY, CANCELLED, CRITICAL, EXIT_ALREADY_RUNNING, EXIT_DO_NOT_RESTART, INTERRUPTED, NEEDS_ATTENTION,
     NOT_FAILURES, OFFLINE, PAUSED, RECOVERING, STOPPING, SUBSCRIPTION, SUCCESS, TRANSIENT, UNKNOWN, WAITING, Outcome,
     Scheduling, ServiceRecord, apply_outcome, blocking_survivors, claim_view, classify, eligible_tasks, epoch,
-    hung_after_seconds, iso, load_scheduling, load_service, new_service_record, process_start_epoch, read_control,
-    reports_limits, safe_identity, scrub, task_status,
+    hung_after_seconds, iso, load_scheduling, load_service, new_service_record, planning_hooks, process_start_epoch,
+    read_control, reports_limits, safe_identity, scrub, task_status,
 )
 from .checkpoints import classify_uncommitted, load_record, recover_task
 from .claims import drop_exclusive, heartbeat_age, hold_exclusive, orphaned_agents
@@ -307,7 +307,6 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
         be known whether one does (integration_slot.execution_owner): this cycle starts no agent, and until the slot is
         free no other step runs either — no publication pass (its integration gates), no intake (a planner), no
         reviewer."""
-        from .intake_poll import planning_hooks  # pylint: disable=import-outside-toplevel
         from .integration_slot import execution_owner  # pylint: disable=import-outside-toplevel
         from .integration_worker import integration_steps  # pylint: disable=import-outside-toplevel
         from .review_worker import github_steps, idle_state  # pylint: disable=import-outside-toplevel

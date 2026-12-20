@@ -24,8 +24,9 @@ from typing import Any
 import pytest
 
 from feature_coordinator.autonomy import (
-    OPERATOR_ACTIONS, SUBSCRIPTION, TRANSIENT, Outcome, Scheduling, apply_outcome, health_report, write_control,
+    OPERATOR_ACTIONS, SUBSCRIPTION, TRANSIENT, Outcome, Scheduling, apply_outcome, write_control,
 )
+from feature_coordinator.service_commands import health_report
 from feature_coordinator.cli import main as cli_main
 from feature_coordinator.model import TaskState
 from feature_coordinator.store import atomic_write_json

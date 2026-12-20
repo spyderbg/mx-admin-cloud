@@ -29,7 +29,8 @@ from feature_coordinator import (
     task_availability,
 )
 from feature_coordinator.cli import main as cli_main
-from feature_coordinator.autonomy import health_report, iso, new_service_record
+from feature_coordinator.autonomy import iso, new_service_record
+from feature_coordinator.service_commands import health_report
 from feature_coordinator.config import default_config
 from feature_coordinator.intake_poll import IntakePoller
 from feature_coordinator.locks import ProcessIdentity

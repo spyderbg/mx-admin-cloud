@@ -22,22 +22,10 @@ import pytest
 import yaml
 
 from feature_coordinator.autonomy import (
-    CRITICAL,
-    EXIT_DO_NOT_RESTART,
-    SUBSCRIPTION,
-    TRANSIENT,
-    UNKNOWN,
-    VALIDATION,
-    Outcome,
-    Scheduling,
-    apply_outcome,
-    backoff_seconds,
-    classify,
-    health_report,
-    load_scheduling,
-    scrub,
-    write_control,
+    CRITICAL, EXIT_DO_NOT_RESTART, SUBSCRIPTION, TRANSIENT, UNKNOWN, VALIDATION, Outcome, Scheduling, apply_outcome,
+    backoff_seconds, classify, load_scheduling, scrub, write_control,
 )
+from feature_coordinator.service_commands import health_report
 from feature_coordinator.checkpoints import load_record
 from feature_coordinator.claims import ClaimManager, drop_exclusive, hold_exclusive
 from feature_coordinator.cli import EXAMPLE_CONFIG, main as cli_main

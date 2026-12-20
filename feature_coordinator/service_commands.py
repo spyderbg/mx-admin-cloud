@@ -32,9 +32,27 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .autonomy import health_report, iso, load_scheduling, load_service, write_control
+from .autonomy import (
+    NEEDS_ATTENTION,
+    OFFLINE,
+    OPERATOR_ACTIONS,
+    SUBSCRIPTION,
+    Scheduling,
+    UNRESPONSIVE,
+    blocking_survivors,
+    claim_view,
+    diagnose,
+    epoch,
+    iso,
+    load_scheduling,
+    load_service,
+    read_control,
+    safe_identity,
+    task_status,
+    write_control,
+)
 from .config import ProjectConfig
-from .errors import ConfigError
+from .errors import ConfigError, CoordinatorError
 from .locks import ProcessIdentity
 from .model import TaskState, transition_task
 from .statedir import ensure_state_dir, resolve_state_dir
@@ -90,6 +108,87 @@ def cmd_worker_start(args: argparse.Namespace, config: ProjectConfig) -> int:
                             project_config=getattr(args, "project_config", None),
                             tracker=getattr(args, "tracker", None) or "local")
     return service.run()
+
+
+def health_report(store: StateStore, config: ProjectConfig, now: float) -> dict[str, Any]:  # pylint: disable=too-many-locals
+    """Read-only, structured health: the service (alive? responsive? state), the current agent,
+    every task's scheduling status, what waits and what needs an operator; W4.6.1 R2: the AI reviews (an ERROR
+    review of a feature in review needs an operator); Issue #96: plan requests and the subscription (`plans`);
+    Issue #104 (B5): the shared subscription availability (`subscription`: a cooldown or a probe is a healthy wait, a
+    ready task it holds back is `waiting-shared`; an unreadable record or an unattributable probe needs an operator)."""
+    from .subscription_report import shared_view  # pylint: disable=import-outside-toplevel
+    shared = shared_view(store, config, now)
+    held = {str(e.get("task")): e for e in shared["deferred"] if e.get("component") == "task"}
+    record = load_service(store)
+    claims = store.list_claims()
+    identity = safe_identity(record.identity) if record and record.identity else None
+    alive = bool(identity and identity.is_alive())
+    beat = epoch(record.heartbeat_at) if record else None
+    stale_after = 3 * config.worker.heartbeat_seconds
+    if record is None:
+        state = "NEVER-STARTED"
+    elif not alive or record.state == OFFLINE:  # gone, or stopped cleanly (its process may still be exiting)
+        state = OFFLINE
+    elif beat is None or now - beat > stale_after:
+        state = UNRESPONSIVE
+    else:
+        state = record.state
+    tasks: list[dict[str, Any]] = []
+    for feature in store.list_features():
+        if feature.state.value not in ("active", "integration", "review"):
+            continue
+        for task in store.load_tasks(feature).values():
+            try:
+                rec: Scheduling | None = load_scheduling(store, task)
+            except CoordinatorError as exc:
+                rec = None
+                tasks.append({"task": task.id, "status": "needs-attention", "reason": str(exc)})
+                continue
+            claim = claims.get(task.id)
+            budget = budget_view(rec, config.worker, now)  # Issue #102: launches, ordinary and subscription budgets
+            entry = {"task": task.id, "role": task.role, "state": task.state.value,
+                     "status": task_status(task, rec, claim, now), "launches": rec.launches,
+                     "attempts": dict(rec.attempts), "next_attempt_at": iso(rec.next_attempt_at),
+                     "waiting": rec.waiting, "attention": rec.attention, "budget": budget}
+            if entry["status"] == "ready" and task.id in held:  # Issue #104: no launch, charge or notice used
+                entry.update(status="waiting-shared", shared=held[task.id])
+            refused = (budget["subscription"] or {}).get("refused")  # the policy in force: the service refuses it
+            if refused and entry["status"] in ("ready", "waiting-retry", "waiting-subscription", "waiting-shared"):
+                entry.update(status="needs-attention", action=OPERATOR_ACTIONS[SUBSCRIPTION],
+                             reason=f"its pending subscription retry may not start: {refused} — the service holds it "
+                                    "for an operator before any retry")
+            if claim is not None:
+                view = claim_view(claim, config.runtime)
+                entry["claim"] = {"pid": view["holder_pid"], "progress": claim.get("checkpoint", {}),
+                                  "heartbeat_age_seconds": view["heartbeat_age_seconds"], "watchdog": view}
+            blocking = blocking_survivors(rec)
+            if blocking:
+                entry["blocking_processes"] = blocking
+            tasks.append(entry)
+    attention = [t for t in tasks if t["status"] == "needs-attention"]
+    waiting = [t for t in tasks if t["status"] in ("waiting-retry", "waiting-subscription", "waiting-shared")]
+    from .planning_subscription import SUBSCRIPTION_ATTENTION, cooldown, planning_view  # pylint: disable=import-outside-toplevel
+    from .review_worker import review_view  # pylint: disable=import-outside-toplevel
+    reviews = review_view(store)
+    plans = planning_view(store)  # Issue #96: plan requests waiting for the subscription (healthy) or stopped waiting
+    healthy = alive and state not in (UNRESPONSIVE, NEEDS_ATTENTION) and not attention and not any(
+        r.get("feature_state") == "review" and r["category"] in ("error", "unreadable") for r in reviews) \
+        and not any(p["category"] == SUBSCRIPTION_ATTENTION for p in plans) and shared["healthy"]
+    return {"worker_id": record.worker_id if record else None, "state": state,
+            "diagnosis": diagnose(state, record if alive else None, tasks, waiting),
+            "recorded_state": record.state if record else None, "reason": record.reason if record else "",
+            "alive": alive, "pid": (record.identity or {}).get("pid") if record else None,
+            "host": record.host if record else None, "started_at": record.started_at if record else None,
+            "heartbeat_at": record.heartbeat_at if record else None,
+            "heartbeat_age_seconds": round(now - beat, 1) if beat is not None else None,
+            "current": record.current if record else None, "last_error": record.last_error if record else None,
+            "last_checkpoint": record.last_checkpoint if record else None,
+            "counters": record.counters if record else {}, "tasks": tasks, "waiting": waiting,
+            "attention": attention, "pending": sum(t["status"] in ("ready", "waiting-retry", "waiting-subscription",
+                                                                    "waiting-shared", "interrupted", "orphaned",
+                                                                    "running") for t in tasks),
+            "control": read_control(store), "reviews": reviews, "plans": plans,
+            "planning_cooldown": cooldown(store, now), "subscription": shared, "healthy": healthy}
 
 
 def cmd_worker_status(args: argparse.Namespace, config: ProjectConfig) -> int:

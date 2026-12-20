@@ -31,9 +31,10 @@ import pytest
 import yaml
 
 from feature_coordinator.autonomy import (
-    CANCELLED, CRITICAL, SUBSCRIPTION, TRANSIENT, Outcome, Scheduling, apply_outcome, health_report, limit_outcome,
-    load_scheduling, write_control,
+    CANCELLED, CRITICAL, SUBSCRIPTION, TRANSIENT, Outcome, Scheduling, apply_outcome, limit_outcome, load_scheduling,
+    write_control,
 )
+from feature_coordinator.service_commands import health_report
 from feature_coordinator.checkpoints import classify_uncommitted, record_intent, step_by_key
 from feature_coordinator.cli import EXAMPLE_CONFIG
 from feature_coordinator.cli import main as cli_main

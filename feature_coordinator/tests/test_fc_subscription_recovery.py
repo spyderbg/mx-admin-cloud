@@ -26,8 +26,10 @@ import pytest
 import yaml
 
 from feature_coordinator import review_subscription, review_worker
-from feature_coordinator.autonomy import SUBSCRIPTION, Outcome, apply_outcome, epoch, health_report, iso, \
-    new_service_record, write_control
+from feature_coordinator.autonomy import (
+    SUBSCRIPTION, Outcome, apply_outcome, epoch, iso, new_service_record, write_control,
+)
+from feature_coordinator.service_commands import health_report
 from feature_coordinator.cli import EXAMPLE_CONFIG
 from feature_coordinator.cli import main as cli_main
 from feature_coordinator.config import config_from_mapping, default_config
