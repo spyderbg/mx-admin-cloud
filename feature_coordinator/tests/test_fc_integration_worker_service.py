@@ -115,7 +115,7 @@ def test_while_a_stage_runs_the_service_is_busy_and_starts_no_agent(rrig: Rig, s
 def test_while_a_stage_runs_no_other_service_step_runs(rrig: Rig, stages: Any, monkeypatch: pytest.MonkeyPatch):
     """The one slot covers the service's other steps too: a publication pass (it runs a feature's integration gates),
     intake (a planner) and the Draft PR review wait until the stage has ended."""
-    from feature_coordinator import review_worker  # pylint: disable=import-outside-toplevel
+    from feature_coordinator import service as service_module  # pylint: disable=import-outside-toplevel
     scheduling(rrig, stages=("inspect",), poll_interval_seconds=1)
     job = approved_job(rrig)
     agents = agents_for(rrig)
@@ -132,7 +132,7 @@ def test_while_a_stage_runs_no_other_service_step_runs(rrig: Rig, stages: Any, m
         def poll(self, *, apply: bool = True) -> Any:
             polls.append((self.name, bool(runner.alive())))
             return type("Report", (), {"lines": lambda self: [], "deferred": []})()
-    monkeypatch.setattr(review_worker, "github_steps", lambda *_a, **_k: [
+    monkeypatch.setattr(service_module, "github_steps", lambda *_a, **_k: [
         (name, Other, lambda name=name: Other(name)) for name in ("publish", "review", "intake")])
     phase: dict[str, Any] = {"since": None}
 
@@ -211,9 +211,9 @@ class Counting:  # pylint: disable=too-few-public-methods
 
 
 def counted_steps(monkeypatch: pytest.MonkeyPatch, runner: Any) -> list[tuple[str, bool]]:
-    from feature_coordinator import review_worker  # pylint: disable=import-outside-toplevel
+    from feature_coordinator import service as service_module  # pylint: disable=import-outside-toplevel
     polls: list[tuple[str, bool]] = []
-    monkeypatch.setattr(review_worker, "github_steps", lambda *_a, **_k: [
+    monkeypatch.setattr(service_module, "github_steps", lambda *_a, **_k: [
         (name, Counting, lambda name=name: Counting(name, polls, runner)) for name in ("publish", "review", "intake")])
     return polls
 

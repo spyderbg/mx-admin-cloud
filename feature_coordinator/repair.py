@@ -1,8 +1,8 @@
 """W4.8.1: autonomous repair of an approved GitHub Issue's Draft PR whose independent AI review requested changes.
 
 When `github.repair.enabled` (off by default), the Worker service runs this step after its AI review step, at most
-every `github.repair.poll_interval_seconds`, never while paused (service.py `_poll_github`, review_worker.py
-`github_steps`). It adds no state machine of its own to the feature or the task: it re-uses, in order,
+every `github.repair.poll_interval_seconds`, never while paused (service.py `_poll_github`, `github_steps`).
+It adds no state machine of its own to the feature or the task: it re-uses, in order,
 
   1. the review's evidence. Only the CURRENT review entry of the publisher's verified head, complete, REQUEST_CHANGES,
      its binding digest intact and its comment posted (`review_evidence`), re-checked against fresh reads before

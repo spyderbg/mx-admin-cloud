@@ -1,7 +1,7 @@
 """W4.7 (M6): the Desktop Worker schedules integration jobs — by starting the EXISTING commands, one at a time.
 
 When `github.integration.worker.enabled` (and `github.integration.enabled`), the Worker service runs this step with
-its other GitHub steps (service.py `_poll_github`; `review_worker.github_steps` adds it last), at most every
+its other GitHub steps (service.py `_poll_github`; `github_steps` adds it last), at most every
 `poll_interval_seconds`. A step holds `locks/integration-worker.lock` for moments and never waits for a gate, a
 reviewer or GitHub:
 
@@ -682,7 +682,7 @@ def _stop_reviewers(store: Any, jobs: IntegrationJobs, job_id: str, grace: float
 
 def integration_steps(coord: Any, start: Starter | None, instance: str = "",
                       clock: Callable[[], float] = time.time) -> list[tuple[str, Any, Callable[[], Any]]]:
-    """The service's integration step, as one more `review_worker.github_steps` entry — LAST, so a stage starts only
+    """The service's integration step, as one more `github_steps` entry — LAST, so a stage starts only
     when the other steps left the checkout idle. Empty while scheduling is off AND nothing was ever scheduled: the
     service then never constructs the step, reads no integration record and starts nothing. With scheduling off
     but schedule records present the step is still there, to WATCH and settle (it starts nothing): switching
