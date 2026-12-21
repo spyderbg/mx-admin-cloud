@@ -1,8 +1,9 @@
 """W4.7 (M1-M3): the integration job record's schema — pure checks of its values, classified paths and evidence.
 
-Split out of integration.py (which re-exports every public name here, so `from .integration import …` keeps
-working) when M3 added the candidate and the gate and validation evidence. No Git, no network, no state store: every
-function checks values it is given (a job is read by attribute: approvals, evidence, candidate, source, base, issue).
+Split out of integration.py when M3 added the candidate and the gate and validation evidence. Import these names from
+this module directly: integration.py has not re-exported them since F8 (Issue #114). No Git, no network, no state
+store: every function checks values it is given (a job is read by attribute: approvals, evidence, candidate, source,
+base, issue).
 
 Evidence (append-only; every entry refers only to EARLIER entries, ids are `<prefix>-<position>`):
   * inspection (M2) — one inspection decision under an approval, bound to the pinned SHAs;
@@ -225,7 +226,8 @@ MAX_REVIEW_NOTES = 20
 
 
 # -- the primitive validators of an intake request, a job ID and an authorization record's times (moved here from
-# integration.py, which re-exports them; integration_merge_record.py needs them without importing integration.py) --
+# integration.py, which re-exported them until F8; integration_merge_record.py needs them without importing
+# integration.py) --
 
 APPROVAL_KIND = "w47-integration-approval"
 _JOB_ID_RE = re.compile(r"int-(\d{8})-(\d{4,6})")
@@ -845,7 +847,7 @@ def pending_answer(job: "IntegrationJob") -> dict[str, Any] | None:
     return run
 
 
-# -- M3 evidence accessors (moved here from integration.py, which re-exports them) --------------------------------
+# -- M3 evidence accessors (moved here from integration.py, which re-exported them until F8) ----------------------
 
 def latest_evidence(job: "IntegrationJob", kind: str) -> dict[str, Any] | None:
     """The newest evidence entry of *kind*, or None."""

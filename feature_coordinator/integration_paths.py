@@ -64,7 +64,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 from .config import ProjectConfig
-from .integration import MAX_PATH_TEXT, IntegrationError
+from .integration_schema import MAX_PATH_TEXT, IntegrationError
 from .integration_objects import CommitObject, HistoryRefused, HistoryUnverifiable, _CommitReader
 from .paths import HFS_IGNORABLE, PathPolicy, is_git_dir_name, matching_prefix, protected_prefix
 

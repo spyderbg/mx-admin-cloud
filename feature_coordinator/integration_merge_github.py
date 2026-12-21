@@ -31,7 +31,8 @@ from urllib.parse import quote, urlencode
 
 from .errors import GitHubError, GitHubResponseError
 from .github_api import PER_PAGE
-from .integration import IntegrationJob, clean_text
+from .integration import IntegrationJob
+from .integration_schema import clean_text
 from .integration_github import strict_pages
 
 _SHA_RE = re.compile(r"[0-9a-f]{40}")

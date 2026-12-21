@@ -55,7 +55,8 @@ from typing import Any
 
 from .errors import GitOperationError
 from .gitsafe import SAFE_CONFIG_ARGS, hardened_env
-from .integration import SHA_RE, IntegrationJob, check_job_id, clean_text, parse_record_time
+from .integration import IntegrationJob
+from .integration_schema import SHA_RE, check_job_id, clean_text, parse_record_time
 from .integration_intake import LOCAL_GIT_ARGS, LOCAL_GIT_ENV
 from .integration_isolation import PRIVATE_CONFIG
 from .integration_objects import HistoryRefused, HistoryUnverifiable, _CommitReader, object_sha

@@ -42,9 +42,9 @@ from typing import Any, Callable, Mapping
 
 from .config import ProjectConfig
 from .errors import CoordinatorError
-from .integration import IntegrationJobs, JobState, clean_text, open_review_attempt, parse_record_time
+from .integration import IntegrationJobs, JobState
 from .integration_review_context import independence_problem, reviewer_identity
-from .integration_schema import UNCOUNTED_RUN_STATUSES
+from .integration_schema import UNCOUNTED_RUN_STATUSES, clean_text, open_review_attempt, parse_record_time
 from .model import utc_now
 from .native_backend import model_substitution
 from .review_config import reviewer_problem

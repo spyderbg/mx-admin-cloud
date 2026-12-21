@@ -32,7 +32,8 @@ from feature_coordinator.config import config_from_mapping, default_config, load
 from feature_coordinator.demo import DEMO_AUTHOR
 from feature_coordinator.errors import (ConfigError, GitConfigExecutionError, GitHubUnavailableError,
                                         RemoteUnavailableError)
-from feature_coordinator.integration import IntakeRequest, IntegrationError, IntegrationJobs, JobState, abort_job
+from feature_coordinator.integration import IntakeRequest, IntegrationJobs, JobState, abort_job
+from feature_coordinator.integration_schema import IntegrationError
 from feature_coordinator.integration_config import GitHubIntegrationConfig
 from feature_coordinator.integration_intake import IntegrationIntake, ReadOnlyGit
 from feature_coordinator.issue_sync import SimulatedCrash

@@ -24,8 +24,16 @@ from feature_coordinator import integration_intake
 from feature_coordinator.config import GitHubConfig, ProjectConfig, default_config
 from feature_coordinator.demo import DEMO_AUTHOR
 from feature_coordinator.github_api import ApiResponse, GitHubClient
-from feature_coordinator.integration import APPROVAL_KIND, APPROVAL_NAMESPACE, IntakeRequest, IntegrationJob, \
-    IntegrationJobs, JobState
+from feature_coordinator.integration import (
+    APPROVAL_NAMESPACE,
+    IntakeRequest,
+    IntegrationJob,
+    IntegrationJobs,
+    JobState,
+)
+from feature_coordinator.integration_schema import (
+    APPROVAL_KIND,
+)
 from feature_coordinator.integration_approval import SshSignatureVerifier, approve
 from feature_coordinator.integration_config import GitHubIntegrationConfig
 from feature_coordinator.integration_inspect import IntegrationInspector

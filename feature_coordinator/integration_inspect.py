@@ -69,15 +69,17 @@ from typing import Any, Callable, Iterable, Mapping
 from .config import ProjectConfig
 from .errors import CoordinatorError, GitHubError, GitHubNotFoundError, LockBusyError, SimulatedCrash
 from .integration import (
-    IntegrationError,
     IntegrationJob,
     IntegrationJobs,
     JobState,
-    clean_text,
     effective_approval,
-    inspection_digest,
     job_summary,
     latest_inspection,
+)
+from .integration_schema import (
+    IntegrationError,
+    clean_text,
+    inspection_digest,
     paths_digest,
 )
 from .integration_approval import ApprovalRefused, SshSignatureVerifier, effective_approval_problems, now_utc, \

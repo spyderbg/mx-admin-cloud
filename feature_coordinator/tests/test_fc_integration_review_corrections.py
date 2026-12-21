@@ -42,8 +42,16 @@ from feature_coordinator import worker
 from feature_coordinator.cli import main as cli_main
 from feature_coordinator.config import load_config
 from feature_coordinator.errors import ConfigError, StateDirError
-from feature_coordinator.integration import IntegrationJob, JobState, current_review, \
-    evidence_digest, job_summary, validated
+from feature_coordinator.integration import (
+    IntegrationJob,
+    JobState,
+    current_review,
+    job_summary,
+    validated,
+)
+from feature_coordinator.integration_schema import (
+    evidence_digest,
+)
 from feature_coordinator.integration_inspect import InspectionResult
 from feature_coordinator.integration_commands import cmd_status
 from feature_coordinator.integration_review import reviewed_for

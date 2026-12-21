@@ -156,7 +156,7 @@ def interruption(job: IntegrationJob, now: datetime | None = None) -> dict[str, 
 
 
 def _time(text: str) -> datetime:
-    from .integration import parse_record_time  # pylint: disable=import-outside-toplevel
+    from .integration_schema import parse_record_time  # pylint: disable=import-outside-toplevel
     return parse_record_time(text, "at")
 
 

@@ -19,7 +19,8 @@ from urllib.parse import parse_qs, urlparse
 
 from feature_coordinator.errors import ConfigError
 from feature_coordinator.github_api import ApiResponse, TransportFailure
-from feature_coordinator.integration import APPROVAL_KIND, IntegrationJob, latest_evidence
+from feature_coordinator.integration import IntegrationJob
+from feature_coordinator.integration_schema import APPROVAL_KIND, latest_evidence
 from feature_coordinator.integration_approval import approve
 from feature_coordinator.integration_authority import IntegrationAnchors
 from feature_coordinator.integration_merge import IntegrationMerger

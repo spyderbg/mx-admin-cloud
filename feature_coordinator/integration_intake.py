@@ -63,13 +63,15 @@ from .errors import (
 from .gitsafe import git_argv, hardened_env
 from .integration import (
     IntakeRequest,
-    IntegrationError,
     IntegrationJob,
     IntegrationJobs,
     JobState,
-    SHA_RE,
-    clean_text,
     job_summary,
+)
+from .integration_schema import (
+    SHA_RE,
+    IntegrationError,
+    clean_text,
 )
 from .integration_isolation import IsolatedRepository, assert_no_execution_config_strict, isolated_remote_head
 from .integration_objects import (  # re-exported: M1's names stay available here

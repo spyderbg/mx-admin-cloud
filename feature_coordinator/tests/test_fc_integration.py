@@ -19,7 +19,6 @@ from feature_coordinator.integration import (
     JOB_TRANSITIONS,
     TERMINAL_STATES,
     IntakeRequest,
-    IntegrationError,
     IntegrationJob,
     IntegrationJobs,
     JobState,
@@ -27,6 +26,9 @@ from feature_coordinator.integration import (
     check_transition,
     job_summary,
     transition_job,
+)
+from feature_coordinator.integration_schema import (
+    IntegrationError,
 )
 from feature_coordinator.store import StateStore
 

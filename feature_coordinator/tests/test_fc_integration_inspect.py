@@ -26,8 +26,19 @@ from feature_coordinator.cli import EXAMPLE_CONFIG
 from feature_coordinator.cli import main as cli_main
 from feature_coordinator.errors import GitHubUnavailableError, StateDirError
 from feature_coordinator.github_api import ApiResponse
-from feature_coordinator.integration import IntegrationError, IntegrationJob, IntegrationJobs, JobState, abort_job, \
-    current_inspection_passed, effective_approval, parse_record_time, transition_job
+from feature_coordinator.integration import (
+    IntegrationJob,
+    IntegrationJobs,
+    JobState,
+    abort_job,
+    current_inspection_passed,
+    effective_approval,
+    transition_job,
+)
+from feature_coordinator.integration_schema import (
+    IntegrationError,
+    parse_record_time,
+)
 from feature_coordinator.integration_approval import SshSignatureVerifier
 from feature_coordinator.integration_inspect import IntegrationInspector
 from feature_coordinator.integration_paths import matching_prefix, path_class
@@ -649,7 +660,7 @@ def test_a_passed_evidence_entry_cannot_hide_unauthorized_paths(rig: Rig):
     rig.inspect(job.job_id)
     path = rig.store.root / "integration" / f"{job.job_id}.json"
     data = json.loads(path.read_text(encoding="utf-8"))
-    from feature_coordinator.integration import inspection_digest  # pylint: disable=import-outside-toplevel
+    from feature_coordinator.integration_schema import inspection_digest  # pylint: disable=import-outside-toplevel
     data["evidence"][0]["result"] = "passed"
     data["evidence"][0]["sha256"] = inspection_digest(data["evidence"][0])  # even with a recomputed digest
     path.write_text(json.dumps(data), encoding="utf-8")

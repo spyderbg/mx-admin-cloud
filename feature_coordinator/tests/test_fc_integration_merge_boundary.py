@@ -38,8 +38,16 @@ from feature_coordinator.cli import main as cli_main
 from feature_coordinator.config import load_config
 from feature_coordinator.errors import IntegrationWriteRefused
 from feature_coordinator.github_api import ApiResponse, TransportFailure
-from feature_coordinator.integration import IntakeRequest, IntegrationError, IntegrationJobs, JobState, abort_job, \
-    effective_approval
+from feature_coordinator.integration import (
+    IntakeRequest,
+    IntegrationJobs,
+    JobState,
+    abort_job,
+    effective_approval,
+)
+from feature_coordinator.integration_schema import (
+    IntegrationError,
+)
 from feature_coordinator.integration_approval import SshSignatureVerifier
 from feature_coordinator.integration_authority import IntegrationAnchors, IntegrationWriteAuthority, \
     configuration_fingerprint

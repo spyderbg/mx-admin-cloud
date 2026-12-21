@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import IO, Any, Callable, NoReturn
 
 from .errors import GitOperationError
-from .integration import clean_text
+from .integration_schema import clean_text
 
 MAX_COMMIT_OBJECT = 16 << 20   # a larger commit object is refused (range) or not verifiable (base)
 

@@ -22,7 +22,8 @@ from feature_coordinator import integration_candidate
 from feature_coordinator.config import GitHubConfig, GitHubPublishConfig, default_config
 from feature_coordinator.errors import IntegrationWriteRefused, PullRequestPolicyError
 from feature_coordinator.github_api import ApiResponse, GitHubClient, TransportFailure
-from feature_coordinator.integration import IntegrationError, JobState, abort_job
+from feature_coordinator.integration import JobState, abort_job
+from feature_coordinator.integration_schema import IntegrationError
 from feature_coordinator.integration_authority import IntegrationAnchors, IntegrationWriteAuthority
 from feature_coordinator.integration_config import GitHubIntegrationConfig
 from feature_coordinator.locks import FileLock

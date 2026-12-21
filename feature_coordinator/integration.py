@@ -62,10 +62,8 @@ from enum import Enum
 from typing import Any, Iterable, Mapping
 
 from .errors import CoordinatorError, IllegalTransitionError, StateConflictError, StateDirError
-from .integration_schema import (  # re-exported: the record schema lives in integration_schema.py since M3
+from .integration_schema import (  # the record's schema checks (M3), imported here only for this module's own use (F8)
     APPROVAL_KIND,
-    GATE_STATUS_RESULT,
-    MAX_PATH_TEXT,
     MAX_REASON,
     POSITIVE_OUTCOMES,
     SHA_RE,
@@ -89,13 +87,10 @@ from .integration_schema import (  # re-exported: the record schema lives in int
     check_sha,
     clean_text,
     current_gate_evidence,
-    evidence_digest,
-    inspection_digest,
     latest_evidence,
     open_attempt,
     open_review_attempt,
     parse_record_time,
-    paths_digest,
     pending_answer,
     recorded_failures,
     review_attempts,
@@ -114,18 +109,14 @@ from .model import utc_now
 
 JOB_SCHEMA = 1
 RECORD_KIND = "integration"
-__all__ = [  # this module's public names and the schema names it re-exports (integration_schema.py)
-    "abort_job", "ABORTABLE_STATES", "allowed_next", "approval_binding_problems", "APPROVAL_KIND",
-    "APPROVAL_NAMESPACE", "APPROVAL_STAGES", "APPROVAL_VERSION", "check_job_id", "check_number", "check_path_text",
-    "check_reason", "check_ref", "check_repo", "check_sha", "check_transition", "clean_text", "current_gate_evidence",
-    "open_attempt", "recorded_failures",
-    "current_inspection_passed", "DEFERRABLE_STATES", "effective_approval", "evidence_digest", "GATE_STATUS_RESULT",
-    "inspection_digest", "IntakeRequest", "IntegrationError", "IntegrationJob", "IntegrationJobs", "JOB_SCHEMA",
-    "job_summary", "JOB_TRANSITIONS", "JobState", "latest_evidence", "latest_inspection", "MAX_ACTOR",
-    "MAX_APPROVALS", "MAX_APPROVED_PATHS", "MAX_PATH_TEXT", "MAX_REASON", "MAX_RECORD_BYTES", "MAX_SIGNATURE_BYTES",
-    "parse_approval_record", "parse_record_time", "paths_digest", "RECORD_KIND", "SHA_RE", "SIGNATURE_HEADER",
-    "TERMINAL_STATES", "transition_job", "validate_job", "validated", "VALIDATED_STATES", "current_review",
-    "open_review_attempt", "pending_answer", "review_attempts", "review_decision", "review_run", "POSITIVE_OUTCOMES",
+__all__ = [  # this module's public names (schema names: integration_schema.py, F8)
+    "abort_job", "ABORTABLE_STATES", "allowed_next", "approval_binding_problems", "APPROVAL_NAMESPACE",
+    "APPROVAL_STAGES", "APPROVAL_VERSION", "check_reason", "check_transition", "current_inspection_passed",
+    "DEFERRABLE_STATES", "effective_approval", "IntakeRequest", "IntegrationJob", "IntegrationJobs", "JOB_SCHEMA",
+    "job_summary", "JOB_TRANSITIONS", "JobState", "latest_inspection", "MAX_ACTOR", "MAX_APPROVALS",
+    "MAX_APPROVED_PATHS", "MAX_RECORD_BYTES", "MAX_SIGNATURE_BYTES", "parse_approval_record", "RECORD_KIND",
+    "SIGNATURE_HEADER", "TERMINAL_STATES", "transition_job", "validate_job", "validated", "VALIDATED_STATES",
+    "current_review",
 ]
 
 
