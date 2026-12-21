@@ -57,7 +57,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from .config import ProjectConfig
 from .errors import CoordinatorError, GitOperationError
 from .gates import GateContext, SandboxedGateRunner, gate_cwd
-from .integration import GATE_STATUS_RESULT, clean_text, evidence_digest
+from .integration_schema import GATE_STATUS_RESULT, clean_text, evidence_digest
 from .lint_baseline import PYLINT_ARGS, changed_python_files
 from .model import EXIT_BLOCKED, GateResult, utc_now
 from .sandbox import Bind, SandboxUnavailableError

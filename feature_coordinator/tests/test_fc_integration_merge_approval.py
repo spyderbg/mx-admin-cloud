@@ -28,15 +28,22 @@ import yaml
 from feature_coordinator.cli import EXAMPLE_CONFIG
 from feature_coordinator.cli import main as cli_main
 from feature_coordinator.errors import StateDirError
-from feature_coordinator.integration import IntegrationError, IntegrationJob, IntegrationJobs, JobState, abort_job, \
-    effective_approval, evidence_digest, job_summary, parse_approval_record
+from feature_coordinator.integration import (
+    IntegrationJob,
+    IntegrationJobs,
+    JobState,
+    abort_job,
+    effective_approval,
+    job_summary,
+    parse_approval_record,
+)
 from feature_coordinator.integration_approval import approve, effective_approval_problems
 from feature_coordinator.integration_commands import cmd_status
 from feature_coordinator.integration_merge_record import binding_of, known_pr_number
 from feature_coordinator.integration_merge_schema import merge_in_flight_problem, merge_result_change_problem, \
     open_merge_attempt
 from feature_coordinator.integration_merge_status import merge_approval_blockers
-from feature_coordinator.integration_schema import EVIDENCE_PREFIXES
+from feature_coordinator.integration_schema import EVIDENCE_PREFIXES, IntegrationError, evidence_digest
 from feature_coordinator.issue_sync import SimulatedCrash
 from feature_coordinator.model import utc_now
 from feature_coordinator.paths import PathPolicy

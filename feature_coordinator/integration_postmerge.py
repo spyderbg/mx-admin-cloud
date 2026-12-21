@@ -34,7 +34,8 @@ from typing import Any, Mapping
 
 from .config import ProjectConfig
 from .errors import CoordinatorError, GitHubError, GitHubNotFoundError
-from .integration import IntegrationJob, clean_text
+from .integration import IntegrationJob
+from .integration_schema import clean_text
 from .integration_github import fetch_pull
 from .integration_intake import ReadOnlyGit
 from .integration_isolation import isolated_fetch

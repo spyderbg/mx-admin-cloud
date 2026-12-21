@@ -32,8 +32,18 @@ import yaml
 from feature_coordinator import integration_review
 from feature_coordinator.cli import main as cli_main
 from feature_coordinator.errors import StateDirError
-from feature_coordinator.integration import IntegrationError, IntegrationJob, JobState, abort_job, current_review, \
-    evidence_digest, job_summary, validated
+from feature_coordinator.integration import (
+    IntegrationJob,
+    JobState,
+    abort_job,
+    current_review,
+    job_summary,
+    validated,
+)
+from feature_coordinator.integration_schema import (
+    IntegrationError,
+    evidence_digest,
+)
 from feature_coordinator.integration_candidate import CandidateArea
 from feature_coordinator.integration_review import IntegrationReviewer, reviewed_for
 from feature_coordinator.integration_review_context import ReviewGit, changed_path_problem, reviewer_identity

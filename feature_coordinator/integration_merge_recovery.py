@@ -37,7 +37,8 @@ from __future__ import annotations
 from typing import Any, Mapping, NoReturn
 
 from .errors import CoordinatorError, GitHubError
-from .integration import IntegrationJob, JobState, clean_text, evidence_digest, parse_record_time
+from .integration import IntegrationJob, JobState
+from .integration_schema import clean_text, evidence_digest, parse_record_time
 from .integration_github import fetch_pull
 from .integration_merge_schema import (
     SETTLE_SECONDS,

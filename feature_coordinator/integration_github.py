@@ -61,7 +61,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from .errors import GitHubError, GitHubResponseError
 from .github_api import PER_PAGE, parse_pull
-from .integration import clean_text
+from .integration_schema import clean_text
 from .integration_objects import CommitObject
 from .issues import PullRequest
 

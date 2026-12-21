@@ -19,7 +19,8 @@ import pytest
 
 from feature_coordinator.errors import GitHubResponseError
 from feature_coordinator.github_api import ApiResponse, TransportFailure
-from feature_coordinator.integration import IntegrationError, JobState, abort_job
+from feature_coordinator.integration import JobState, abort_job
+from feature_coordinator.integration_schema import IntegrationError
 from feature_coordinator.issue_sync import SimulatedCrash
 from feature_coordinator.locks import FileLock
 

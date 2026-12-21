@@ -79,22 +79,24 @@ from .config import ProjectConfig
 from .errors import CoordinatorError, GitHubError, GitHubNotFoundError, LockBusyError, SimulatedCrash
 from .gates import GateContext
 from .integration import (
-    IntegrationError,
     IntegrationJob,
     IntegrationJobs,
     JobState,
-    clean_text,
-    current_gate_evidence,
     current_inspection_passed,
     effective_approval,
-    evidence_digest,
     job_summary,
-    latest_evidence,
     latest_inspection,
+    validated,
+)
+from .integration_schema import (
+    IntegrationError,
+    clean_text,
+    current_gate_evidence,
+    evidence_digest,
+    latest_evidence,
     open_attempt,
     paths_digest,
     recorded_failures,
-    validated,
 )
 from .integration_approval import ApprovalRefused, SshSignatureVerifier, effective_approval_problems, now_utc, \
     time_problems

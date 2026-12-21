@@ -25,7 +25,8 @@ import pytest
 
 from feature_coordinator import integration_postmerge
 from feature_coordinator.errors import RemoteUnavailableError
-from feature_coordinator.integration import IntegrationError, JobState, abort_job
+from feature_coordinator.integration import JobState, abort_job
+from feature_coordinator.integration_schema import IntegrationError
 from feature_coordinator.integration_isolation import FETCHED_REF, isolated_fetch
 from feature_coordinator.integration_merge import IntegrationMerger
 from feature_coordinator.issue_sync import SimulatedCrash

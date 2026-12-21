@@ -26,7 +26,7 @@ from typing import Any, Callable
 
 import pytest
 
-from feature_coordinator.integration import current_gate_evidence, latest_evidence
+from feature_coordinator.integration_schema import current_gate_evidence, latest_evidence
 from feature_coordinator.integration_gates import gate_plan
 from feature_coordinator.integration_review import review_eligibility
 from feature_coordinator.integration_validate import current_paths, current_plan_sha256, validated_for

@@ -32,8 +32,18 @@ from feature_coordinator.config import ProjectConfig
 from feature_coordinator import integration_commands
 from feature_coordinator.errors import ConfigError, GitOperationError, StateDirError
 from feature_coordinator.gates import GateContext, SandboxedGateRunner
-from feature_coordinator.integration import IntegrationError, IntegrationJob, JobState, abort_job, \
-    current_gate_evidence, evidence_digest, job_summary, validated
+from feature_coordinator.integration import (
+    IntegrationJob,
+    JobState,
+    abort_job,
+    job_summary,
+    validated,
+)
+from feature_coordinator.integration_schema import (
+    IntegrationError,
+    current_gate_evidence,
+    evidence_digest,
+)
 from feature_coordinator.integration_candidate import EMPTY_TREE, CandidateArea, CandidateGit, commit_body, \
     ensure_repository, parse_merge_tree, repository_problem
 from feature_coordinator.integration_config import integration_from_mapping

@@ -90,6 +90,8 @@ from .integration import (
     IntegrationJobs,
     JobState,
     effective_approval,
+)
+from .integration_schema import (
     evidence_digest,
     latest_evidence,
     parse_record_time,

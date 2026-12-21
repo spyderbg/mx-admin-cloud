@@ -26,7 +26,8 @@ import pytest
 
 from feature_coordinator.errors import IntegrationWriteRefused, RemoteUnavailableError
 from feature_coordinator.github_api import ApiResponse, TransportFailure
-from feature_coordinator.integration import IntegrationError, JobState, abort_job, approval_binding_problems
+from feature_coordinator.integration import JobState, abort_job, approval_binding_problems
+from feature_coordinator.integration_schema import IntegrationError
 from feature_coordinator.integration_recovery import diagnose, diagnosis_lines, interruption, repair_routing
 from feature_coordinator.integration_schedule import ACTOR, OPERATOR as BY_OPERATOR, WORKER, assigned, next_step
 from feature_coordinator.issue_sync import SimulatedCrash

@@ -23,8 +23,17 @@ from feature_coordinator import integration_approval
 from feature_coordinator.cli import EXAMPLE_CONFIG
 from feature_coordinator.cli import main as cli_main
 from feature_coordinator.errors import StateDirError
-from feature_coordinator.integration import IntegrationError, IntegrationJob, JobState, abort_job, \
-    effective_approval, job_summary, parse_record_time
+from feature_coordinator.integration import (
+    IntegrationJob,
+    JobState,
+    abort_job,
+    effective_approval,
+    job_summary,
+)
+from feature_coordinator.integration_schema import (
+    IntegrationError,
+    parse_record_time,
+)
 from feature_coordinator.integration_intake import IntegrationIntake
 
 from fc_helpers import run_py

@@ -73,15 +73,17 @@ from .integration import (
     MAX_RECORD_BYTES,
     MAX_SIGNATURE_BYTES,
     SIGNATURE_HEADER,
-    IntegrationError,
     IntegrationJob,
     IntegrationJobs,
     JobState,
     approval_binding_problems,
-    clean_text,
     effective_approval,
     job_summary,
     parse_approval_record,
+)
+from .integration_schema import (
+    IntegrationError,
+    clean_text,
     parse_record_time,
 )
 from .integration_merge_record import INSPECT_STAGE, MERGE_STAGE, binding_of, merge_binding_problems

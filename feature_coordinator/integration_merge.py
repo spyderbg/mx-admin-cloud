@@ -86,15 +86,17 @@ from .errors import (
 )
 from .github_api import TransportFailure
 from .integration import (
-    IntegrationError,
     IntegrationJob,
     JobState,
-    clean_text,
     effective_approval,
-    evidence_digest,
     job_summary,
-    latest_evidence,
     validated,
+)
+from .integration_schema import (
+    IntegrationError,
+    clean_text,
+    evidence_digest,
+    latest_evidence,
 )
 from .integration_approval import SshSignatureVerifier, effective_approval_problems, now_utc, time_problems
 from .integration_authority import inspect_still_verifies
