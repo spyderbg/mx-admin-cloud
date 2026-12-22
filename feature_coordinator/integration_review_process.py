@@ -18,15 +18,18 @@ tools, no MCP server, an empty working directory, the supervisor's timeout and c
   * what cancels: a stop signal, or the job leaving IN_REVIEW (an operator abort) — read from the job record at most
     once a second. Never the Worker's `pause`: the production Worker may stay paused while an operator reviews.
 
-The waiting side (AttemptProcess.wait) decides "ours" by the TAG alone (a recorded PID could be reused): it waits until
-no process carries the tag, and stops the tagged processes (SIGTERM, grace, SIGKILL, the tag re-checked before every
-signal) at the attempt's DEADLINE (timeout + termination grace + slack, recorded in the attempt), on a stop signal of
-the waiting command, or when the job left IN_REVIEW. AttemptProcess.collect turns the result file into a `review-run`
-entry, judged with the context the request recorded (review_result.validate_output / decide) once its run facts are
-found to be the attempt's reviewer (execution_problem; else `refused`, the answer unused): a late non-answer is a
-timeout; no result file is `not-started` when the CLI never launched (its output file does not exist — no model
-request was made) and `interrupted` otherwise. The reviewer process receives the native environment allowlist plus
-its tag: no GitHub token, no API key.
+The waiting side (AttemptProcess.wait) decides "ours" by the TAG (a recorded PID could be reused) and, for a reviewer
+this very command started, also by its process handle: a process just started cannot be found by its tag for a moment
+(its environment is not readable while it execs), so a scan without a tagged process ends the attempt only once our own
+process has ended (Issue #134). It stops the attempt's processes at the attempt's DEADLINE (timeout + termination grace
++ slack, recorded in the attempt), on a stop signal of the waiting command, or when the job left IN_REVIEW: our own
+process first, through its handle, then every process that carries the tag (SIGTERM, grace, SIGKILL; the handle or the
+tag re-checked before every signal). AttemptProcess.collect turns the result file into a `review-run` entry, judged with
+the context the request recorded (review_result.validate_output / decide) once its run facts are found to be the
+attempt's reviewer (execution_problem; else `refused`, the answer unused): a late non-answer is a timeout; no result
+file is `not-started` when the CLI never launched (its output file does not exist — no model request was made) and
+`interrupted` otherwise. The reviewer process receives the native environment allowlist plus its tag: no GitHub token,
+no API key.
 """
 
 from __future__ import annotations
@@ -53,13 +56,15 @@ from .review_process import REVIEW_TAG_ENV, attempt_processes, load_context, loa
 from .review_context import ReviewContext
 from .review_result import decide, validate_output
 from .reviewer import ReviewResult
-from .supervisor import stop_requested
+from .supervisor import stop_requested, terminate_pids
 
 REVIEW_SLACK_SECONDS = 120.0     # the reviewer process's start-up and bookkeeping beyond its timeout and grace (R2)
 POLL_SECONDS = 0.2
 LAUNCHED_MARKER = "stdout.jsonl"  # ClaudeCodeReviewer's CLI output: it exists once the CLI was started
 _DETAIL_KEYS = ("auth", "cli_version", "model", "reported_model", "api_key_source", "exit_code", "duration_seconds")
-# start(argv tail, log file name, environment) -> a started process with .pid, .poll() and .wait() (worker.cli_spawner)
+# start(argv tail, log file name, environment) -> a started CHILD process of this command (worker.cli_spawner) with
+# .pid, .poll() (None until it has ended and was reaped: until then its PID cannot be another process's) and
+# .wait(timeout=), which raises when the time is over
 Starter = Callable[[list[str], str, Mapping[str, str]], Any]
 
 
@@ -109,7 +114,8 @@ class AttemptProcess:  # pylint: disable=too-many-instance-attributes
                  poll_seconds: float = POLL_SECONDS) -> None:
         self.config, self.jobs, self.start = config, jobs, start
         self.wall, self.stop, self.fault, self.poll_seconds = wall, stop, fault, poll_seconds
-        self.handles: dict[str, Any] = {}
+        self.handles: dict[str, Any] = {}           # tag -> our own reviewer process, until its end is confirmed
+        self.unstopped: dict[str, list[int]] = {}   # tag -> processes whose end a stop could not confirm
 
     def launch(self, job_id: str, attempt: Mapping[str, Any], context: ReviewContext) -> tuple[Any, str]:
         """Write the attempt's request and start its reviewer process: (handle, '') or (None, why it did not start —
@@ -130,9 +136,10 @@ class AttemptProcess:  # pylint: disable=too-many-instance-attributes
         return handle, ""
 
     def wait(self, job_id: str, attempt: Mapping[str, Any]) -> str | None:
-        """Until no process carries the attempt's tag. Its processes are stopped at the attempt's deadline
-        ("deadline"), on a stop signal ("cancelled"), or when the job left IN_REVIEW or the attempt is no longer the
-        open one ("meanwhile"); an orphaned CLI (its reviewer process ended) is stopped too. None: it ended."""
+        """Until our own reviewer process (none: a recovered attempt) has ended and no process carries the attempt's
+        tag. Its processes are stopped at the attempt's deadline ("deadline"), on a stop signal ("cancelled"), or when
+        the job left IN_REVIEW or the attempt is no longer the open one ("meanwhile"); an orphaned CLI (its reviewer
+        process ended) is stopped too. None: it ended."""
         running = running_of(attempt)
         deadline = parse_record_time(attempt["deadline"], "deadline").timestamp()
         grace = float(self.config.runtime.terminate_grace_seconds)
@@ -141,8 +148,9 @@ class AttemptProcess:  # pylint: disable=too-many-instance-attributes
             handle = self.handles.get(attempt["tag"])
             if handle is not None and handle.poll() is not None:     # reaped: never a zombie that looks alive
                 self.handles.pop(attempt["tag"], None)
+                handle = None
             state, _pids = attempt_processes(running)
-            if state == "gone":
+            if state == "gone" and handle is None:
                 return None
             why = None
             if state == "orphaned":
@@ -158,14 +166,37 @@ class AttemptProcess:  # pylint: disable=too-many-instance-attributes
                 if current.state is not JobState.IN_REVIEW or opened is None or opened["id"] != attempt["id"]:
                     why = "meanwhile"
             if why is not None:
-                stop_attempt(running, grace)
-                handle = self.handles.pop(attempt["tag"], None)
-                if handle is not None:
-                    with contextlib.suppress(Exception):
-                        handle.wait(timeout=grace + 5)
+                self._stop(running, grace)
                 return None if why == "orphaned" else why
             self.fault("while-waiting")
             time.sleep(self.poll_seconds)
+
+    def _stop(self, running: Mapping[str, Any], grace: float) -> None:
+        """Stop the attempt's processes. Our own reviewer process first: until it has ended it can start another tagged
+        process, which an earlier sweep would miss. Then every process that carries the tag, at most twice: the second
+        sweep is for what appeared during the first. What is left after that is named in `unstopped`, and a handle
+        whose end is not confirmed is kept."""
+        tag, handle = running["tag"], self.handles.get(running["tag"])
+        if handle is not None and self._stop_owned(handle, grace):
+            self.handles.pop(tag)
+        for allowed in (grace, 0.0):
+            stop_attempt(running, allowed)
+            left = attempt_processes(running)[1]
+            if not left:
+                break
+        if tag in self.handles:
+            left = sorted({handle.pid, *left})
+        if left:
+            self.unstopped[tag] = left
+
+    @staticmethod
+    def _stop_owned(handle: Any, grace: float) -> bool:
+        """Stop and reap the reviewer process started here; False: its end is not confirmed. It is signalled only while
+        its own handle reports it running: a child that was not reaped keeps its PID, so no other process is hit."""
+        terminate_pids([handle.pid], grace_seconds=min(grace, 5.0), still_ours=lambda _pid: handle.poll() is None)
+        with contextlib.suppress(Exception):
+            handle.wait(timeout=5.0)
+        return handle.poll() is not None
 
     def collect(self, job_id: str, attempt: Mapping[str, Any], why: str | None) -> dict[str, Any]:  # pylint: disable=too-many-return-statements
         """The run of a finished attempt from its result file, judged with the context its request recorded — never a

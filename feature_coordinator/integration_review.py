@@ -779,6 +779,10 @@ class IntegrationReviewer:  # pylint: disable=too-many-instance-attributes,too-m
 
     def _finish(self, job_id: str, attempt: dict[str, Any], report: ReviewJobReport) -> dict[str, Any] | None:
         why = self.process.wait(job_id, attempt)
+        left = self.process.unstopped.get(attempt["tag"])
+        if left:
+            report.messages.append(f"review attempt {attempt['id']}: processes {left} of its reviewer could not be "
+                                   "stopped (or their end not confirmed): an operator must check them")
         if why == "meanwhile":
             return None
         self._fault("before-collect")
