@@ -46,7 +46,7 @@ from fc_integration_worker_rig import Clock, ForkedStages, events_of, poll, sche
 from test_fc_integration_review import FakeGates, X_PY, inspected_on, launchers, of_kind, review, reviewer, rrig, \
     validated_job
 from test_fc_integration_review_process import DEADLINE_AT, ENDS_ITSELF, IGNORES_SIGTERM, NOBODY, SLEEPS, Handle, \
-    alive, attempt_of, children, tag, waiter, within
+    alive, attempt_of, bounded_stop, children, tag, waiter, within
 from test_fc_integration_validate import key, rig, seeded, tracker
 
 UNRESOLVED = "termination-unresolved"

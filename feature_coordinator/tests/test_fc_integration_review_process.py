@@ -42,6 +42,7 @@ from test_fc_integration_review import launchers, of_kind, review, reviewer, rri
 from test_fc_integration_validate import key, rig, seeded, tracker
 
 LIMIT, SECONDS = 100, 30.0
+STOP_LIMIT = 200                 # passes of one stop (bounded_stop)
 DEADLINE = "2030-01-01T00:00:00Z"
 DEADLINE_AT = parse_record_time(DEADLINE, "deadline").timestamp()
 CANDIDATE = {"evidence": "cand-0001"}
@@ -139,6 +140,26 @@ def attempt_of(tag: str, number: int = 1) -> dict[str, Any]:
 def job_of(*attempts: dict[str, Any], state: JobState = JobState.IN_REVIEW) -> Any:
     """What `wait` reads of a job: its state and its review attempts."""
     return SimpleNamespace(state=state, candidate=CANDIDATE, evidence=list(attempts))
+
+
+@pytest.fixture(autouse=True)
+def bounded_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stop that never ends fails by the number of its passes (no clock), as the waiting does.
+
+    A correct stop makes at most 163 passes. After each one it pauses for STOP_POLL_SECONDS (0.05 s), and its budget is
+    at most 8 s (stop_budget), so at most 160 pauses fit in. The next pass finds the budget over and gives up if
+    something is left; if nothing is, EMPTY_SCANS (3) passes confirm the end. A pass that takes long only makes them
+    fewer. (164 with FakeTime, where 160 times 0.05 adds up to just below 8.)"""
+    record = getattr(integration_review_process, "Termination", None)
+    if record is None:                                # (the code before the fix has no such record)
+        return
+    real, passes = record.living, []
+
+    def living(self: Any) -> Any:
+        passes.append(self)
+        assert sum(stop is self for stop in passes) <= STOP_LIMIT, "the attempt's end is waited for without an end"
+        return real(self)
+    monkeypatch.setattr(record, "living", living)
 
 
 def waiter(tag: str, handle: Any = None, *, wall: float = DEADLINE_AT - 60, stop: bool = False,
