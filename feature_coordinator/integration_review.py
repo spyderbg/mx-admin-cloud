@@ -49,7 +49,9 @@ Order of one run:
      Then request.json, then the reviewer process (`integration review-exec RUN_DIR`, its own session; it runs only
      when its own configuration yields the attempt's reviewer identity and its independence policy accepts the
      attempt's) is started and waited for (deadline, operator abort, a stop signal: its processes are stopped; the
-     attempt's deadline makes a late non-answer a timeout).
+     attempt's deadline makes a late non-answer a timeout). A stop whose success is not confirmed ends the run as
+     `termination-unresolved`: nothing is collected, the attempt stays open (so there is no decision, and step 2
+     finishes the stop first), and no reviewer of any job starts while one of its processes lives (_settled).
   8. the result becomes a `review-run` entry FIRST (status, counted, the validated answer and outcome, digests of the
      answer and of the result file; an answer whose run facts name another model than the attempt's is `refused`,
      unused): from here a crash never loses the answer. Then the checks of step 3 run AGAIN; a
@@ -101,7 +103,7 @@ from .integration_objects import HistoryRefused, HistoryUnverifiable
 from .integration_review_context import IssueSpec, ReviewGit, build_candidate_context, independence_problem, \
     integration_independence, policy_problem, reviewer_identity, verify_changed_blobs
 from .integration_review_process import POLL_SECONDS, REVIEW_SLACK_SECONDS, AttemptProcess, Starter, deadline_text, \
-    running_of, run_entry
+    UnconfirmedTermination, running_of, run_entry, unresolved_stop
 from .integration_schema import (
     BLOCKING,
     UNCOUNTED_RUN_STATUSES,
@@ -537,6 +539,7 @@ class IntegrationReviewer:  # pylint: disable=too-many-instance-attributes,too-m
             refused = independence_problem(self.config)
             if refused:
                 self._refuse(job, "independence-refused", [refused], report, False)
+            self._settled(job, report, apply=False)
             context = self._context(job, checked, approval, report, apply=False)
             problem = self.preflight()
             if problem:
@@ -612,6 +615,9 @@ class IntegrationReviewer:  # pylint: disable=too-many-instance-attributes,too-m
                 self._recover(job, opened, report)
                 continue
             pending = pending_answer(job)
+            if pending is None and self.process.stop():
+                self._refuse(job, "cancelled", ["this command was asked to stop before it started a reviewer"], report,
+                             True, "no attempt was used; run again")
             checked = self._verify(job, approval, report, actor, apply=True,
                                    when="after the review" if pending is not None else "")
             if pending is not None:
@@ -633,6 +639,7 @@ class IntegrationReviewer:  # pylint: disable=too-many-instance-attributes,too-m
             if problem:
                 self._refuse(job, "reviewer-unavailable", [f"the reviewer cannot run now: {problem}"], report, True,
                              "no attempt was used; run again once the reviewer is available")
+            self._settled(job, report, apply=True)
             attempt = self._begin(job, checked, approval, context, report, actor,
                                   retry if new_round else None)
             new_round = False
@@ -643,6 +650,13 @@ class IntegrationReviewer:  # pylint: disable=too-many-instance-attributes,too-m
                                                               f"{run['error'] or 'no answer'}"], report, True,
                              "the attempt was given back (no budget used); run again")
         raise IntegrationError(f"{job_id}: the review did not settle within its attempts; nothing more was done")
+
+    def _settled(self, job: IntegrationJob, report: ReviewJobReport, *, apply: bool) -> None:
+        """No reviewer starts while a stopped one, of any job (an aborted one too), may still run."""
+        unresolved = unresolved_stop(self.store.root)
+        if unresolved:
+            self._refuse(job, "termination-unresolved", [unresolved], report, apply,
+                         "no attempt was used; run again once those processes have ended")
 
     def _round_ended(self, job: IntegrationJob) -> bool:
         """True when the newest attempt's decision is ERROR: the round is over until an operator's retry."""
@@ -778,11 +792,16 @@ class IntegrationReviewer:  # pylint: disable=too-many-instance-attributes,too-m
             self._meanwhile(report, self.jobs.load(job.job_id))
 
     def _finish(self, job_id: str, attempt: dict[str, Any], report: ReviewJobReport) -> dict[str, Any] | None:
-        why = self.process.wait(job_id, attempt)
-        left = self.process.unstopped.get(attempt["tag"])
-        if left:
-            report.messages.append(f"review attempt {attempt['id']}: processes {left} of its reviewer could not be "
-                                   "stopped (or their end not confirmed): an operator must check them")
+        """Wait for the attempt's end, then collect and record its run (None: the job left IN_REVIEW). While its end is
+        not confirmed after a stop nothing is collected: the attempt stays open, so there is no decision and no new
+        attempt either (module docstring, step 7)."""
+        try:
+            why = self.process.wait(job_id, attempt)
+        except UnconfirmedTermination as exc:
+            job = self.jobs.load(job_id)
+            self._refuse(job, "termination-unresolved", [f"review attempt {attempt['id']}: {exc}"], report, True,
+                         f"{job_id} is {job.state.value}; nothing of the attempt was collected, and no integration "
+                         "review starts a reviewer until its processes have ended: an operator should look at them")
         if why == "meanwhile":
             return None
         self._fault("before-collect")
