@@ -30,6 +30,7 @@ import pytest
 
 from feature_coordinator import integration_review_process
 from feature_coordinator.config import default_config
+from feature_coordinator.errors import CoordinatorError
 from feature_coordinator.integration import JobState, abort_job
 from feature_coordinator.integration_review_process import AttemptProcess
 from feature_coordinator.integration_schema import parse_record_time
@@ -96,21 +97,14 @@ def children() -> Iterator[Callable[..., subprocess.Popen]]:
             child.stdout.close()
 
 
-class Handle:
+class Handle:  # pylint: disable=too-few-public-methods
     """A scripted process handle: what its successive polls answer (the last answer repeats)."""
 
     def __init__(self, *polls: int | None, pid: int = NOBODY) -> None:
-        self.polls, self.pid, self.timeouts = list(polls), pid, []
+        self.polls, self.pid = list(polls), pid
 
     def poll(self) -> int | None:
         return self.polls.pop(0) if len(self.polls) > 1 else self.polls[0]
-
-    def wait(self, timeout: float | None = None) -> int:
-        self.timeouts.append(timeout)
-        code = self.poll()
-        if code is None:
-            raise subprocess.TimeoutExpired("reviewer", timeout or 0.0)
-        return code
 
 
 class Scans:  # pylint: disable=too-few-public-methods
@@ -290,27 +284,18 @@ def test_a_pid_that_is_no_longer_our_process_is_never_signalled(tag: str, childr
     assert alive(other) and not process.handles
 
 
-# -- a stop that is not confirmed: bounded, kept and said -----------------------------------------------------------
+# -- a stop that is not confirmed: the handle is kept and the processes are named (the rest of the contract is in
+#    test_fc_integration_review_termination.py) ---------------------------------------------------------------------
 
-def test_a_handle_whose_end_is_not_confirmed_is_kept_and_named(tag: str, scans: Any):
-    scans("gone")
-    handle = Handle(None)
+@pytest.mark.parametrize("scan, owned", [("gone", True), ("running", False)], ids=["own-process", "tagged-process"])
+def test_a_process_whose_end_is_not_confirmed_is_named_and_its_handle_kept(tag: str, scans: Any, scan: str,
+                                                                           owned: bool):
+    scans(scan)
+    handle = Handle(None) if owned else None
     process, _polls = waiter(tag, handle, stop=True)
-    assert process.wait("int-1", attempt_of(tag)) == "cancelled"
-    assert process.handles == {tag: handle}                    # never dropped without its end being known
-    assert process.unstopped == {tag: [NOBODY]}
-    assert handle.timeouts and all(limit is not None and limit <= 10 for limit in handle.timeouts)
-
-
-def test_tagged_processes_that_survive_the_stop_are_named_after_a_bounded_number_of_sweeps(
-        tag: str, scans: Any, monkeypatch: pytest.MonkeyPatch):
-    scans("running")
-    sweeps: list[str] = []
-    monkeypatch.setattr(integration_review_process, "stop_attempt",
-                        lambda running, _grace: sweeps.append(running["tag"]) or [NOBODY])
-    process, _polls = waiter(tag, stop=True)
-    assert process.wait("int-1", attempt_of(tag)) == "cancelled"
-    assert sweeps == [tag, tag] and process.unstopped == {tag: [NOBODY]}
+    with pytest.raises(CoordinatorError, match=str(NOBODY)):
+        process.wait("int-1", attempt_of(tag))
+    assert process.handles == ({tag: handle} if owned else {})     # never dropped without its end being known
 
 
 # -- the whole review, with real reviewer processes -----------------------------------------------------------------
@@ -396,13 +381,10 @@ class Unconfirmed:  # pylint: disable=too-few-public-methods
     def poll(self) -> None:
         return None
 
-    def wait(self, timeout: float | None = None) -> int:
-        raise subprocess.TimeoutExpired("reviewer", timeout or 0.0)
 
-
-@pytest.mark.parametrize("why", ["cancelled", "changed-meanwhile"])
+@pytest.mark.parametrize("aborted_job", [False, True], ids=["cancelled", "aborted"])
 def test_the_report_names_a_reviewer_process_whose_end_is_not_confirmed(rrig: Rig, launchers: Any, scans: Any,
-                                                                        why: str):
+                                                                        aborted_job: bool):
     job = validated_job(rrig)
     launcher = launchers("hang")
     limit, stop = within(), {"on": False}
@@ -410,15 +392,15 @@ def test_the_report_names_a_reviewer_process_whose_end_is_not_confirmed(rrig: Ri
     def scan(running: Any) -> tuple[str, list[int]]:
         if (Path(running["run_dir"]) / "stdout.jsonl").exists() and not stop["on"]:      # the reviewer runs now
             stop["on"] = True
-            if why == "changed-meanwhile":
+            if aborted_job:
                 abort_job(rrig.jobs, job.job_id, "operator stops the review", actor=OPERATOR, apply=True)
         return attempt_processes(running)
     scans(then=scan)
     report = review(rrig, job.job_id, lambda *args: Unconfirmed(launcher(*args)),
-                    stop=lambda: limit() or (stop["on"] and why == "cancelled"))
-    assert report.outcome == why, (report.outcome, report.reasons)
-    said = [m for m in report.messages if "could not be stopped" in m]
-    assert len(said) == 1 and str(launcher.handles[0].pid) in said[0] and "rva-" in said[0]
+                    stop=lambda: limit() or (stop["on"] and not aborted_job))
+    assert report.outcome == "termination-unresolved" and not report.ok, (report.outcome, report.reasons)
+    assert len(report.reasons) == 1 and "rva-" in report.reasons[0]
+    assert str(launcher.handles[0].pid) in report.reasons[0] and of_kind(rrig, job.job_id, "review-run") == []
 
 
 def test_the_report_names_nothing_when_the_reviewer_was_stopped(rrig: Rig, launchers: Any, scans: Any):
@@ -432,5 +414,5 @@ def test_the_report_names_nothing_when_the_reviewer_was_stopped(rrig: Rig, launc
     scans(then=scan)
     report = review(rrig, job.job_id, launcher, stop=lambda: limit() or stop["on"])
     assert report.outcome == "cancelled", (report.outcome, report.reasons)
-    assert not [m for m in report.messages if "could not be stopped" in m]
+    assert not [r for r in report.reasons if "not confirmed" in r]
     assert launcher.handles[0].returncode is not None and not tagged_processes(REVIEW_TAG_ENV, launcher.tags[0])
