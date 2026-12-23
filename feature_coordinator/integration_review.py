@@ -653,7 +653,7 @@ class IntegrationReviewer:  # pylint: disable=too-many-instance-attributes,too-m
 
     def _settled(self, job: IntegrationJob, report: ReviewJobReport, *, apply: bool) -> None:
         """No reviewer starts while a stopped one, of any job (an aborted one too), may still run."""
-        unresolved = unresolved_stop(self.store.root)
+        unresolved = unresolved_stop(self.jobs)
         if unresolved:
             self._refuse(job, "termination-unresolved", [unresolved], report, apply,
                          "no attempt was used; run again once those processes have ended")
@@ -774,7 +774,12 @@ class IntegrationReviewer:  # pylint: disable=too-many-instance-attributes,too-m
                 report: ReviewJobReport) -> dict[str, Any] | None:
         """Write the request, start the reviewer process, wait for it and record its run (None: the job left
         IN_REVIEW meanwhile — nothing more is recorded)."""
-        handle, failure = self.process.launch(job_id, attempt, context)
+        try:
+            handle, failure = self.process.launch(job_id, attempt, context)
+        except UnconfirmedTermination as exc:     # it was established after _settled
+            self._record_run(job_id, attempt, run_entry(attempt, "not-started", str(exc)), report)
+            self._refuse(self.jobs.load(job_id), "termination-unresolved", [str(exc)], report, True,
+                         "the attempt was given back (no budget used); run again once those processes have ended")
         if handle is None:
             return self._record_run(job_id, attempt, run_entry(attempt, "not-started", failure), report)
         report.reviewer_runs += 1

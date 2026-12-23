@@ -1,5 +1,5 @@
-"""Issue #134, review of PR #135 (R5): a look at a process that fails says nothing about its end, and what waiting for an
-attempt saw is known to the stop.
+"""Issue #134, review of PR #135 (R5): a look at a process that fails says nothing about its end, and what waiting for
+an attempt saw is known to the stop.
 
 The processes are real and live all the time. Only looks fail, and only for a while or for one file: the tag scan finds
 nothing (`tagged_processes`), or reading /proc/<pid>/stat or the boot ID raises an OSError (as with no free
@@ -13,6 +13,8 @@ from __future__ import annotations
 import errno
 import json
 import os
+import signal
+import time
 from pathlib import Path
 
 import pytest
@@ -34,7 +36,7 @@ from test_fc_integration_validate import key, rig, seeded, tracker
 BOOT_ID = "/proc/sys/kernel/random/boot_id"
 
 
-class Looks:
+class Looks:  # pylint: disable=too-few-public-methods
     """`blind`: the tag scans find nothing; `failing`: the /proc files whose reading fails, with this error."""
 
     def __init__(self, monkeypatch, tag):
@@ -70,8 +72,8 @@ def unconfirmed(process, attempt, child):
         assert str(child.pid) in str(exc) and alive(child)
         return
     record = Path(attempt["run_dir"]) / RECORD
-    pytest.fail(f"wait() returned {why!r} (record: {json.loads(record.read_text())['state'] if record.exists() else None}) "
-                f"while process {child.pid} is alive: {alive(child)}")
+    state = json.loads(record.read_text(encoding="utf-8"))["state"] if record.exists() else None
+    pytest.fail(f"wait() returned {why!r} (record: {state}) while process {child.pid} is alive: {alive(child)}")
 
 
 @pytest.mark.parametrize("failing", [None, "stat", "boot-id"], ids=["control", "stat-unreadable", "boot-id-unreadable"])
@@ -81,16 +83,17 @@ def test_a_known_process_whose_identity_cannot_be_read_has_not_ended(tag, childr
 
     def after_it_was_found():
         looks.blind = True
-        looks.failing = {None: {}, "stat": {f"/proc/{child.pid}/stat": errno.EMFILE}, "boot-id": {BOOT_ID: errno.EMFILE}}[failing]
+        looks.failing = {None: {}, "stat": {f"/proc/{child.pid}/stat": errno.EMFILE},
+                         "boot-id": {BOOT_ID: errno.EMFILE}}[failing]
     signals.before = after_it_was_found
     process, _polls = waiter(tag, stop=True, grace=2)
     unconfirmed(process, attempt_in(tmp_path, tag), child)
 
 
 @pytest.mark.parametrize("failing", ["stat", "boot-id"])
-def test_a_process_whose_identity_cannot_be_read_when_it_is_found_is_not_forgotten(tag, children, tmp_path, looks, failing,
-                                                                                    monkeypatch):
-    """The scan finds it once, while its identity is unreadable; then the identity is readable and the scans are blind."""
+def test_a_process_whose_identity_cannot_be_read_when_it_is_found_is_not_forgotten(tag, children, tmp_path, looks,
+                                                                                    failing, monkeypatch):
+    """The scan finds it once, while its identity is unreadable; then that is readable and the scans are blind."""
     child = children(IGNORES_SIGTERM, tag=tag)
     looks.failing = {f"/proc/{child.pid}/stat" if failing == "stat" else BOOT_ID: errno.EMFILE}
     process, _polls = waiter(tag, stop=True, grace=2)
@@ -104,7 +107,8 @@ def test_a_process_whose_identity_cannot_be_read_when_it_is_found_is_not_forgott
 
 
 @pytest.mark.parametrize("blind", [False, True], ids=["control", "one-scan-misses-it"])
-def test_a_recovered_attempt_whose_process_was_seen_goes_on_when_a_scan_misses_it(tag, children, tmp_path, looks, blind):
+def test_a_recovered_attempt_whose_process_was_seen_goes_on_when_a_scan_misses_it(tag, children, tmp_path, looks,
+                                                                                   blind):
     """No handle, nobody asked it to stop, the deadline is far: the attempt lasts as long as its process."""
     child = children(SLEEPS, tag=tag)
     process, polls = waiter(tag)
@@ -120,7 +124,8 @@ def test_a_recovered_attempt_whose_process_was_seen_goes_on_when_a_scan_misses_i
         why = process.wait("int-1", attempt_in(tmp_path, tag))
     except SimulatedCrash:
         return
-    pytest.fail(f"wait() returned {why!r} after {len(polls)} poll(s) while process {child.pid} is alive: {alive(child)}")
+    pytest.fail(f"wait() returned {why!r} after {len(polls)} poll(s) while process {child.pid} is alive: "
+                f"{alive(child)}")
 
 
 @pytest.mark.parametrize("kind", ["recovered", "descendant-of-ours"])
@@ -161,8 +166,8 @@ def test_a_stop_goes_on_when_the_processes_cannot_be_listed_once(tag, children, 
 
 
 @pytest.mark.parametrize("failing", [False, True], ids=["control", "stat-unreadable"])
-def test_no_reviewer_starts_while_the_identity_of_a_recorded_process_cannot_be_read(rrig, launchers, tag, children, looks,
-                                                                                     failing):
+def test_no_reviewer_starts_while_the_identity_of_a_recorded_process_cannot_be_read(rrig, launchers, tag, children,
+                                                                                     looks, failing):
     child = children(SLEEPS)                      # its tag cannot be read any more: only the record knows it
     run_dir = rrig.state / "runs" / "review" / "int-20260101-0001" / tag.replace("review-", "attempt-")
     run_dir.mkdir(parents=True)
@@ -195,3 +200,67 @@ def test_a_recovered_attempt_is_not_closed_and_no_second_reviewer_starts_while_t
     review(rrig, job_id, launcher, stop=within(4))
     assert [lives for lives, _runs in seen] in ([], [False]), \
         f"a second reviewer was started while the first one was alive; its attempt was recorded as {seen[0][1]}"
+
+
+# -- UNKNOWN blocks, and is no authority for a signal ----------------------------------------------------------------
+
+def test_a_process_that_cannot_be_identified_is_not_signalled_until_it_can(tag, children, signals, tmp_path, looks):
+    child, sent = children(SLEEPS, tag=tag), []
+    looks.failing = {f"/proc/{child.pid}/stat": errno.EMFILE}
+    process, _polls = waiter(tag, stop=True, grace=10)
+    begin = time.monotonic()
+    living = integration_review_process.Termination.living
+
+    def later(record):
+        if looks.failing and time.monotonic() - begin > 0.5:
+            sent.extend(signals.sent)
+            looks.failing = {}
+        return living(record)
+    integration_review_process.Termination.living = later
+    try:
+        assert process.wait("int-1", attempt_in(tmp_path, tag)) == "cancelled"
+    finally:
+        integration_review_process.Termination.living = living
+    assert not sent and [pid for pid, _number, _at in signals.sent] == [child.pid]
+    assert child.wait(timeout=10) == -signal.SIGTERM
+
+
+def test_our_own_process_is_stopped_through_its_handle_when_it_cannot_be_identified(tag, children, tmp_path, looks):
+    """The handle says that it lives: a child that was not reaped keeps its PID. That it has ended is confirmed only by
+    a look that succeeds."""
+    child, attempt = children(SLEEPS), attempt_in(tmp_path, tag)                   # (no scan finds it either)
+    looks.failing = {f"/proc/{child.pid}/stat": errno.EMFILE}
+    process, _polls = waiter(tag, child, stop=True, grace=2)
+    with pytest.raises(integration_review_process.UnconfirmedTermination, match=str(child.pid)):
+        process.wait("int-1", attempt)
+    assert child.returncode == -signal.SIGTERM
+    looks.failing = {}
+    assert process.wait("int-1", attempt) == "cancelled" and not process.handles
+
+
+def test_a_stop_is_given_up_in_time_while_the_processes_cannot_be_listed(tag, tmp_path, monkeypatch):
+    begun = time.monotonic()
+    process, _polls = waiter(tag, stop=True, grace=2)
+    with monkeypatch.context() as patch, pytest.raises(integration_review_process.UnconfirmedTermination):
+        patch.setattr(os, "listdir", unlisted(os.listdir))
+        process.wait("int-1", attempt_in(tmp_path, tag))
+    assert time.monotonic() - begun < 20
+
+
+@pytest.mark.parametrize("state", ["stopping", "running"])
+def test_no_reviewer_starts_while_the_processes_cannot_be_listed(rrig, tag, monkeypatch, state):
+    run_dir = rrig.state / "runs" / "review" / "int-20260101-0001" / tag.replace("review-", "attempt-")
+    run_dir.mkdir(parents=True)
+    assert Termination(run_dir, "rva-0001", tag, "cancelled" if state == "stopping" else "").save(state) == ""
+    assert integration_review_process.unresolved_stop(rrig.jobs) == ""
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "listdir", unlisted(os.listdir))
+        assert "cannot be listed" in integration_review_process.unresolved_stop(rrig.jobs)
+
+
+def unlisted(real):
+    def listdir(path="."):
+        if str(path) == "/proc":
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), path)
+        return real(path)
+    return listdir

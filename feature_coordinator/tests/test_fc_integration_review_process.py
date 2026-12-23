@@ -34,6 +34,7 @@ from feature_coordinator.errors import CoordinatorError
 from feature_coordinator.integration import JobState, abort_job
 from feature_coordinator.integration_review_process import AttemptProcess
 from feature_coordinator.integration_schema import parse_record_time
+from feature_coordinator.locks import LockSet
 from feature_coordinator.review_process import REVIEW_TAG_ENV, attempt_processes
 from feature_coordinator.supervisor import kill_tagged, tagged_processes
 
@@ -46,6 +47,7 @@ STOP_LIMIT = 200                 # passes of one stop (bounded_stop)
 DEADLINE = "2030-01-01T00:00:00Z"
 DEADLINE_AT = parse_record_time(DEADLINE, "deadline").timestamp()
 CANDIDATE = {"evidence": "cand-0001"}
+STATE = Path("/nonexistent")     # the state directory of `waiter`'s commands (bounded_stop)
 NOBODY = 2 ** 22 + 1     # above the kernel's largest possible PID (PID_MAX_LIMIT): never a process
 
 # -- real processes: each prints `ready` once its signal handling is in place ---------------------------------------
@@ -143,20 +145,21 @@ def job_of(*attempts: dict[str, Any], state: JobState = JobState.IN_REVIEW) -> A
 
 
 @pytest.fixture(autouse=True)
-def bounded_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+def bounded_stop(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A stop that never ends fails by the number of its passes (no clock), as the waiting does.
 
     A correct stop makes at most 163 passes. After each one it pauses for STOP_POLL_SECONDS (0.05 s), and its budget is
     at most 8 s (stop_budget), so at most 160 pauses fit in. The next pass finds the budget over and gives up if
     something is left; if nothing is, EMPTY_SCANS (3) passes confirm the end. A pass that takes long only makes them
     fewer. (164 with FakeTime, where 160 times 0.05 adds up to just below 8.)"""
+    monkeypatch.setattr(sys.modules[__name__], "STATE", tmp_path / "review-state")
     record = getattr(integration_review_process, "Termination", None)
     if record is None:                                # (the code before the fix has no such record)
         return
     real, passes = record.living, []
 
     def living(self: Any) -> Any:
-        passes.append(self)
+        passes.extend([self] if self.state in ("stopping", "unconfirmed") else [])     # (`waiter` limits the waiting)
         assert sum(stop is self for stop in passes) <= STOP_LIMIT, "the attempt's end is waited for without an end"
         return real(self)
     monkeypatch.setattr(record, "living", living)
@@ -173,7 +176,8 @@ def waiter(tag: str, handle: Any = None, *, wall: float = DEADLINE_AT - 60, stop
     config = default_config()
     config = dataclasses.replace(config, runtime=dataclasses.replace(config.runtime, terminate_grace_seconds=grace))
     current = job or job_of(attempt_of(tag))
-    jobs: Any = SimpleNamespace(load=lambda _job_id: current)
+    jobs: Any = SimpleNamespace(load=lambda _job_id: current,
+                                store=SimpleNamespace(root=STATE, locks=LockSet(STATE / "locks")))
     process = AttemptProcess(config, jobs, start=None, wall=lambda: wall, stop=lambda: stop, fault=fault,
                              poll_seconds=0)
     if handle is not None:

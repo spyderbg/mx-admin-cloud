@@ -36,6 +36,7 @@ from feature_coordinator import integration_review_process, review_process
 from feature_coordinator.errors import CoordinatorError, SimulatedCrash
 from feature_coordinator.integration import JobState, abort_job
 from feature_coordinator.integration_config import DEFAULT_STAGE_TIMEOUTS
+from feature_coordinator.integration_schema import evidence_digest
 from feature_coordinator.integration_slot import execution_owner
 from feature_coordinator.locks import ProcessIdentity
 from feature_coordinator.review_process import REVIEW_TAG_ENV, result_path
@@ -303,21 +304,30 @@ def test_an_abort_whose_reviewer_was_stopped_leaves_a_confirmed_record(rrig: Rig
 def test_a_reviewer_that_ends_by_itself_leaves_no_record_of_a_stop(rrig: Rig, launchers: Any):
     job_id = validated_job(rrig).job_id
     assert review(rrig, job_id, launchers("pass"), stop=within()).outcome == "reviewed"
-    assert runs_of(rrig, job_id) == [("ok", True)] and not (run_dir_of(rrig, job_id) / RECORD).exists()
+    record = record_of(run_dir_of(rrig, job_id))
+    assert runs_of(rrig, job_id) == [("ok", True)] and (record["state"], record["cause"]) == ("ended", "")
 
 
 GOOD = {"schema": 1, "attempt": "rva-0001", "cause": "cancelled", "state": "unconfirmed", "processes": [],
         "requested_at": "2030-01-01T00:00:00Z", "updated_at": "2030-01-01T00:00:00Z"}
 
 
+def sealed(**change: Any) -> str:
+    """The record GOOD with *change*, complete: with its digest."""
+    data = {**GOOD, **change}
+    return json.dumps({"sha256": evidence_digest(data), **data})
+
+
 @pytest.mark.parametrize("change", [None, {"tag": "review-0123456789abcdef"}, {"state": "ended"}, {"cause": "bored"},
-                                    {"schema": 2}, {"processes": [{"pid": 1}]}, {"more": 1}],
-                         ids=["not-json", "another-tag", "state", "cause", "schema", "processes", "keys"])
+                                    {"schema": 2}, {"processes": [{"pid": 1}]}, {"more": 1}, {"cause": "unknown"},
+                                    {"state": "running"}, {"sha256": "0" * 64}],
+                         ids=["not-json", "another-tag", "state", "cause", "schema", "processes", "keys", "lost-cause",
+                              "no-stop", "digest"])
 def test_a_record_that_cannot_be_read_counts_as_unconfirmed(rrig: Rig, launchers: Any, tag: str, tmp_path: Path,
                                                             change: dict[str, Any] | None):
     run_dir = rrig.state / "runs" / "review" / "int-20260101-0001" / tag.replace("review-", "attempt-")
     run_dir.mkdir(parents=True)
-    text = "{ not json" if change is None else json.dumps({**GOOD, "tag": tag, **change})
+    text = "{ not json" if change is None else sealed(**{"tag": tag, **change})
     (run_dir / RECORD).write_text(text, encoding="utf-8")
     process, _polls = waiter(tag)
     with pytest.raises(CoordinatorError, match="cannot be read"):                    # its own attempt is not collected
@@ -325,7 +335,7 @@ def test_a_record_that_cannot_be_read_counts_as_unconfirmed(rrig: Rig, launchers
     job_id, launcher = validated_job(rrig).job_id, launchers("pass")
     report = review(rrig, job_id, launcher, stop=within())                           # and nobody's reviewer starts
     assert report.outcome == UNRESOLVED and str(run_dir) in report.reasons[0] and not launcher.calls
-    (run_dir / RECORD).write_text(json.dumps({**GOOD, "tag": tag}), encoding="utf-8")
+    (run_dir / RECORD).write_text(sealed(tag=tag), encoding="utf-8")
     assert review(rrig, job_id, launcher, stop=within()).outcome == "reviewed"       # readable, and nothing of it lives
 
 
@@ -334,7 +344,7 @@ def test_a_record_that_cannot_be_read_counts_as_unconfirmed(rrig: Rig, launchers
 def test_a_stop_on_record_is_finished_with_its_own_cause(tag: str, children: Any, tmp_path: Path, cause: str,
                                                          told: str | None):
     ours, attempt = children(SLEEPS, tag=tag), attempt_in(tmp_path, tag)
-    (Path(attempt["run_dir"]) / RECORD).write_text(json.dumps({**GOOD, "tag": tag, "cause": cause}), encoding="utf-8")
+    (Path(attempt["run_dir"]) / RECORD).write_text(sealed(tag=tag, cause=cause), encoding="utf-8")
     process, _polls = waiter(tag)                  # not past the deadline, not asked to stop, the job still IN_REVIEW
     assert process.wait("int-1", attempt) == told
     assert ours.wait(timeout=10) == -signal.SIGTERM
@@ -345,18 +355,20 @@ def test_a_stop_on_record_is_finished_with_its_own_cause(tag: str, children: Any
 
 @pytest.mark.parametrize("state, blind, recorded, outcome", [
     ("confirmed", 0, True, "reviewed"), ("stopping", 0, False, UNRESOLVED), ("unconfirmed", 2, False, UNRESOLVED),
-    ("unconfirmed", 3, False, "reviewed"), ("unconfirmed", 99, True, UNRESOLVED)])
+    ("unconfirmed", 5, False, UNRESOLVED), ("unconfirmed", 6, False, "reviewed"),
+    ("unconfirmed", 99, True, UNRESOLVED)])
 def test_a_reviewer_starts_only_if_no_process_of_an_unconfirmed_stop_is_found(  # pylint: disable=too-many-locals
         rrig: Rig, launchers: Any, tag: str, children: Any, monkeypatch: pytest.MonkeyPatch, state: str, blind: int,
         recorded: bool, outcome: str):
-    """Found by its tag, which the first *blind* scans miss (three are made: the residual limit), or, if it was
-    *recorded*, by its identity, whatever the scans find."""
+    """Found by its tag, which the first *blind* scans miss (three are made before the attempt is recorded and three
+    before its reviewer starts: the residual limit), or, if it was *recorded*, by its identity, whatever the scans
+    find."""
     run_dir = rrig.state / "runs" / "review" / "int-20260101-0001" / tag.replace("review-", "attempt-")
     run_dir.mkdir(parents=True)
     left = ProcessIdentity.of_pid(children(SLEEPS, tag=tag).pid)
     assert left is not None
-    (run_dir / RECORD).write_text(json.dumps({**GOOD, "tag": tag, "state": state,
-                                              "processes": [left.to_dict()] if recorded else []}), encoding="utf-8")
+    (run_dir / RECORD).write_text(sealed(tag=tag, state=state, processes=[left.to_dict()] if recorded else []),
+                                  encoding="utf-8")
     real, looks = review_process.tagged_processes, []
 
     def scan(name: str, value: str) -> list[int]:
@@ -752,8 +764,7 @@ def test_a_recorded_pid_that_now_is_another_process_neither_counts_nor_is_signal
     other = children(SLEEPS)
     before = {**ProcessIdentity.of_pid(other.pid).to_dict(), "start_ticks": 1}
     attempt = attempt_in(tmp_path, tag)
-    (Path(attempt["run_dir"]) / RECORD).write_text(json.dumps({**GOOD, "tag": tag, "processes": [before]}),
-                                                   encoding="utf-8")
+    (Path(attempt["run_dir"]) / RECORD).write_text(sealed(tag=tag, processes=[before]), encoding="utf-8")
     process, _polls = waiter(tag)
     assert process.wait("int-1", attempt) == "cancelled"
     assert alive(other) and not signals.sent and record_of(Path(attempt["run_dir"]))["state"] == "confirmed"

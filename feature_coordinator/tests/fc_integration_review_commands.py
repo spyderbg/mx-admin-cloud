@@ -1,8 +1,8 @@
 """Issue #134, review of PR #135 (R4, R6): one `integration review` command as a process of its own.
 
-It is a fork of the test process, so it has the rig's test doubles, but its own store, its own locks and its own reviewer
-process: two of them are two independent commands, and the kernel is all they share. They are synchronized through a pipe
-(`go`) and marks (files), never by time."""
+It is a fork of the test process, so it has the rig's test doubles, but its own store, its own locks and its own
+reviewer process: two of them are two independent commands, and the kernel is all they share. They are synchronized
+through a pipe (`go`) and marks (files), never by time."""
 
 # pylint: disable=redefined-outer-name
 
@@ -94,7 +94,8 @@ class Command:
 
     def reviewers(self) -> list[int]:
         """The live reviewer processes of the job."""
-        return [pid for a in of_kind(self.rig, self.job_id, "review-attempt") for pid in tagged_processes(REVIEW_TAG_ENV, a["tag"])]
+        return [pid for attempt in of_kind(self.rig, self.job_id, "review-attempt")
+                for pid in tagged_processes(REVIEW_TAG_ENV, attempt["tag"])]
 
     def cleanup(self) -> None:
         """End it, whatever it is doing."""
