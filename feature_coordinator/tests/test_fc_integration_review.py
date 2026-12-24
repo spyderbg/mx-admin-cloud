@@ -47,7 +47,7 @@ from feature_coordinator.integration_schema import (
 from feature_coordinator.integration_candidate import CandidateArea
 from feature_coordinator.integration_review import IntegrationReviewer, reviewed_for
 from feature_coordinator.integration_review_context import ReviewGit, changed_path_problem, reviewer_identity
-from feature_coordinator.integration_review_process import attempt_problem
+from feature_coordinator.integration_review_process import LAUNCHED_MARKER, attempt_problem
 from feature_coordinator.issue_sync import SimulatedCrash
 from feature_coordinator.issues import MockIssueTracker
 from feature_coordinator.locks import FileLock
@@ -167,6 +167,44 @@ def reviewer(rig: Rig, launcher: Any = None, *, preflight: str | Callable[[], st
 def review(rig: Rig, job_id: str, launcher: Any = None, *, apply: bool = True, retry: dict[str, str] | None = None,
            **options: Any) -> Any:
     return reviewer(rig, launcher, **options).run(job_id, apply=apply, retry=retry)
+
+
+class Moment:  # pylint: disable=too-few-public-methods
+    """When a test's trigger (a deadline, a stop signal) begins: once *reached* holds while the reviewer process runs.
+    The waiting command itself asks, in each of its polls: neither a clock nor a second thread decides, so it does not
+    matter how long the process takes to start. A command that waits on after that fails after POLLS more polls, and one
+    that ends its waiting before that fails too."""
+
+    POLLS = 40
+
+    def __init__(self, launcher: Launcher, reached: Callable[[], bool]) -> None:
+        self.launcher, self.reached, self.begun, self.polls = launcher, reached, False, 0
+
+    def __call__(self) -> bool:
+        if not self.begun and self.launcher.handles and self.reached():
+            assert self.launcher.handles[-1].poll() is None, "the reviewer process ended by itself"
+            self.begun = True
+        return self.begun
+
+    def wall(self) -> float:
+        """A clock that stands still, but for the moment itself: then every deadline is over."""
+        return 3e9 if self() else 2e9
+
+    def review(self, rig: Rig, job_id: str, **options: Any) -> Any:
+        command = reviewer(rig, self.launcher, **options)
+
+        def fault(_name: str) -> None:
+            self.polls += self()
+            assert self.polls <= self.POLLS, "the attempt is waited for without an end"
+        command.process.fault = fault
+        report = command.run(job_id, apply=True)
+        assert self.begun, "the attempt was ended before its time"
+        return report
+
+
+def cli_started(launcher: Launcher) -> bool:
+    """The reviewer of the last attempt has started its CLI: its output file exists."""
+    return (Path(launcher.calls[-1]["tail"][2]) / LAUNCHED_MARKER).exists()
 
 
 def inspected_on(rig: Rig, branch: str, edits: dict[str, str | None]) -> IntegrationJob:
@@ -662,31 +700,41 @@ def test_an_operator_abort_while_the_reviewer_runs_stops_it_and_records_nothing_
 
 
 def test_the_attempts_deadline_stops_the_reviewer_and_counts_a_timeout(rrig: Rig, launchers: Any):
-    job = validated_job(rrig)
-    offset = {"seconds": 0.0}
-
-    def overdue_soon(_run: Path) -> None:        # once the CLI has started (its output file exists)
-        threading.Timer(0.8, lambda: offset.update(seconds=100_000.0)).start()
-    launcher = launchers("hang", before=overdue_soon)
-    report = review(rrig, job.job_id, launcher, wall=lambda: time.time() + offset["seconds"])
+    job, launcher = validated_job(rrig), launchers("hang")
+    due = Moment(launcher, lambda: cli_started(launcher))
+    report = due.review(rrig, job.job_id, wall=due.wall)
     assert report.outcome == "error", (report.outcome, report.reasons)
     run = of_kind(rrig, job.job_id, "review-run")[-1]
     assert run["status"] == "timeout" and run["counted"] and not tagged_processes(REVIEW_TAG_ENV, launcher.tags[0])
 
 
 def test_a_stop_signal_cancels_the_reviewer_and_gives_the_attempt_back(rrig: Rig, launchers: Any):
-    job = validated_job(rrig)
-    stop = {"on": False}
-
-    def stop_soon(_run: Path) -> None:
-        threading.Timer(0.8, lambda: stop.update(on=True)).start()
-    launcher = launchers("hang", before=stop_soon)
-    report = review(rrig, job.job_id, launcher, stop=lambda: stop["on"])
+    job, launcher = validated_job(rrig), launchers("hang")
+    stop = Moment(launcher, lambda: cli_started(launcher))
+    report = stop.review(rrig, job.job_id, stop=stop)
     assert report.outcome == "cancelled", (report.outcome, report.reasons)
     run = of_kind(rrig, job.job_id, "review-run")[-1]
     assert run["status"] == "cancelled" and not run["counted"]
     assert rrig.state_of(job.job_id) is JobState.IN_REVIEW
     assert review(rrig, job.job_id, launchers("pass")).outcome == "reviewed"
+
+
+@pytest.mark.parametrize("cause", ["deadline", "cancelled"])
+def test_a_reviewer_that_is_stopped_while_it_still_starts_is_recorded_as_not_started(
+        rrig: Rig, launchers: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cause: str):
+    """The same deadline and the same stop signal, but the process has not started its CLI yet (this one never gets that
+    far): no model request was made, so it is neither a timeout nor counted."""
+    script = tmp_path / "starting.py"
+    script.write_text("import time\nprint('starting', flush=True)\ntime.sleep(120)\n", encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "FAKE_PROCESS", script)
+    job, launcher = validated_job(rrig), launchers("starting")
+    now = Moment(launcher, lambda: (rrig.state / "logs" / launcher.calls[-1]["log"]).read_text("utf-8") == "starting\n")
+    report = now.review(rrig, job.job_id, **({"stop": now} if cause == "cancelled" else {"wall": now.wall}))
+    assert report.outcome == "reviewer-unavailable" and not cli_started(launcher), (report.outcome, report.reasons)
+    run, attempt = (of_kind(rrig, job.job_id, kind)[-1] for kind in ("review-run", "review-attempt"))
+    assert run["status"] == "not-started" and not run["counted"]
+    record = json.loads((Path(attempt["run_dir"]) / "termination.json").read_text(encoding="utf-8"))
+    assert (record["cause"], record["state"]) == (cause, "confirmed") and launcher.handles[-1].poll() is not None
 
 
 def test_the_reviewer_process_runs_only_for_the_open_attempt_with_its_tag(rrig: Rig, launchers: Any):
