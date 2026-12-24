@@ -299,11 +299,13 @@ def test_an_attempt_nobody_waits_for_keeps_other_jobs_out_until_its_own_next_com
     assert one.reviewers() and record_of(run_dir)["state"] == "running"
     report = review(rrig, second, launcher, stop=within())
     assert report.outcome == UNRESOLVED and first in report.reasons[0] and not launcher.calls, report.reasons
-    two = commands(first, launchers("pass"))
-    wait_for(lambda: unresolved_stop(rrig.jobs) == "", 20)
+    two = commands(first, launchers("pass"), hold="while-waiting")
+    two.until("held")
+    assert unresolved_stop(rrig.jobs) == ""
     assert one.reviewers() and record_of(run_dir)["state"] == "running"
     assert review(rrig, second, launcher, stop=within()).outcome == "reviewed"
     (run_dir / "gate").touch()
+    two.go()
     assert two.report()["outcome"] == "reviewed" and runs_of(rrig, first) == [("ok", True)]
     assert record_of(run_dir)["state"] == "ended"
 
