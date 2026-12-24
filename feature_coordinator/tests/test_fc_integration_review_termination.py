@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
 import pytest
@@ -46,12 +47,20 @@ from fc_integration_rig import OPERATOR, Rig, github_origin, origin
 from fc_integration_worker_rig import Clock, ForkedStages, events_of, poll, schedule, scheduling, settle, wait_for
 from test_fc_integration_review import FakeGates, X_PY, inspected_on, launchers, of_kind, review, reviewer, rrig, \
     validated_job
-from test_fc_integration_review_process import DEADLINE_AT, ENDS_ITSELF, IGNORES_SIGTERM, NOBODY, SLEEPS, Handle, \
-    alive, attempt_of, bounded_stop, children, tag, waiter, within
+from test_fc_integration_review_process import DEADLINE_AT, IGNORES_SIGTERM, NOBODY, SLEEPS, Handle, alive, \
+    attempt_of, bounded_stop, children, tag, waiter, within
 from test_fc_integration_validate import key, rig, seeded, tracker
 
 UNRESOLVED = "termination-unresolved"
 RECORD = "termination.json"
+# Told to end (SIGTERM), it does so once the file argv[1] exists.
+ENDS_WHEN_RELEASED = f"""import os, signal, sys, time
+def stopped(*_args):
+    while not os.path.exists(sys.argv[1]):
+        time.sleep(0.01)
+    sys.exit(7)
+signal.signal(signal.SIGTERM, stopped)
+{SLEEPS}"""
 
 
 class Signals:  # pylint: disable=too-few-public-methods
@@ -684,15 +693,26 @@ def test_a_descendant_that_becomes_visible_after_an_empty_scan_is_stopped_too(
     assert record["state"] == "confirmed" and {entry["pid"] for entry in record["processes"]} == {own.pid, left.pid}
 
 
-def test_our_reviewer_is_told_first_and_each_process_once(tag: str, children: Any, signals: Signals):
-    """It has a moment to stop its CLI itself and to write its result; only then the CLI is told."""
-    own, cli = children(ENDS_ITSELF, tag=tag), children(SLEEPS, tag=tag)
+def test_our_reviewer_is_told_first_and_each_process_once(tag: str, children: Any, signals: Signals,
+                                                          monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """It has time to stop its CLI itself and to write its result; only once it has ended the CLI is told. It ends when
+    the test lets it, some passes after it was told, and the stop's clock stands still: no time decides anything."""
+    release, real, looks, at_signal = tmp_path / "release", integration_review_process.attempt_processes, [], []
+    own, cli = children(ENDS_WHEN_RELEASED, str(release), tag=tag), children(SLEEPS, tag=tag)
+    signals.before = lambda: at_signal.append("runs" if own.returncode is None and alive(own) else "has ended")
+
+    def scan(running: Any) -> Any:
+        looks.extend([1] if signals.sent else [])
+        if len(looks) == 5:
+            release.touch()
+        return real(running)
+    monkeypatch.setattr(integration_review_process, "attempt_processes", scan)
+    monkeypatch.setattr(integration_review_process, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: 0.0}))
     process, _polls = waiter(tag, own, stop=True, grace=10)
     assert process.wait("int-1", attempt_of(tag)) == "cancelled"
     assert (own.returncode, cli.wait(timeout=10)) == (7, -signal.SIGTERM)
-    (first, term, told), (second, term_too, later) = signals.sent
-    assert (first, term, second, term_too) == (own.pid, signal.SIGTERM, cli.pid, signal.SIGTERM)
-    assert later - told >= 0.25                    # ENDS_ITSELF takes 0.3 s
+    assert [sent[:2] for sent in signals.sent] == [(own.pid, signal.SIGTERM), (cli.pid, signal.SIGTERM)]
+    assert at_signal == ["runs", "has ended"]                    # our reviewer, at the signal to it and to the CLI
 
 
 def test_a_process_that_could_not_be_verified_once_is_told_as_soon_as_it_can(
