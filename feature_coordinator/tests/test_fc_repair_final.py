@@ -21,11 +21,11 @@ from feature_coordinator import service as service_module
 from feature_coordinator import supervisor
 from feature_coordinator.autonomy import CRITICAL, Outcome, load_scheduling
 from feature_coordinator.cli import main as cli_main
+from feature_coordinator.config import GitHubRepairConfig
 from feature_coordinator.errors import RemoteUnavailableError
 from feature_coordinator.issue_sync import SimulatedCrash
 from feature_coordinator.model import FeatureState, TaskState
 from feature_coordinator.repair import abandon
-from feature_coordinator.repair_config import GitHubRepairConfig
 from feature_coordinator.repair_record import load_repair
 from feature_coordinator.revalidate import PullRequestRevalidator, load_revalidation
 from feature_coordinator.runners import FileEdit

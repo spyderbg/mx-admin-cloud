@@ -1,5 +1,5 @@
 """W4.6.1 (R1): the reviewer itself — Claude Code without tools (reviewer.py), the deterministic validation and
-outcome rules (review_result.py), the `github.review` configuration (review_config.py) and the context helpers
+outcome rules (review_result.py), the `github.review` configuration (config.py) and the context helpers
 (review_context.py). A fake supervisor stands in for the CLI: no model, no network."""
 
 # pylint: disable=missing-function-docstring,redefined-outer-name
@@ -17,14 +17,13 @@ import pytest
 import yaml
 
 from feature_coordinator.cli import EXAMPLE_CONFIG
-from feature_coordinator.config import config_from_mapping, default_config
+from feature_coordinator.config import GitHubReviewConfig, config_from_mapping, default_config
 from feature_coordinator.errors import ConfigError
 from feature_coordinator.intake import IntakeRecord
 from feature_coordinator.launchers import RunnerProbe
 from feature_coordinator.model import Feature, Task
 from feature_coordinator.native_backend import SubscriptionCheck
 from feature_coordinator.providers import ProviderKind
-from feature_coordinator.review_config import GitHubReviewConfig
 from feature_coordinator.review_context import (
     build_context,
     changed_files,

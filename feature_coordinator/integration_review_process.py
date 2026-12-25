@@ -81,7 +81,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .config import ProjectConfig
+from .config import ProjectConfig, reviewer_problem
 from .errors import CoordinatorError, LockBusyError
 from .integration import IntegrationJobs, JobState
 from .integration_review_context import independence_problem, reviewer_identity
@@ -90,7 +90,6 @@ from .integration_schema import UNCOUNTED_RUN_STATUSES, clean_text, evidence_dig
 from .locks import FileLock, ProcessIdentity
 from .model import utc_now
 from .native_backend import model_substitution
-from .review_config import reviewer_problem
 from .review_process import REVIEW_TAG_ENV, attempt_processes, load_context, load_result, process_environment, \
     result_path, run_exec, write_request
 from .review_context import ReviewContext

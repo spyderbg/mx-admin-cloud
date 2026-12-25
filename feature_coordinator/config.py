@@ -22,17 +22,17 @@ Issues (owner, number and GraphQL node ID, the projects that must never be writt
 the Agent / Feature ID / Blocked Reason fields); off by default, `default_config()` uses the mx-admin-cloud board.
 
 W4.3.1 adds `github.intake` (intake.py): an Issue a command author approves with `/worker approve <role> <spec-sha256>`
-becomes one feature with one task of that role, verified by its `role_gates`. W4.5 adds `github.planning`
-(planning_config.py): label-approved, multi-task execution plans (intake_plan.py). W4.3.3 adds `github.publish`
+becomes one feature with one task of that role, verified by its `role_gates`. W4.5 adds `github.planning`:
+label-approved, multi-task execution plans (intake_plan.py). W4.3.3 adds `github.publish`
 (publish.py): such a feature is integrated, its own branch pushed, ONE Draft PR opened to its base branch, and — after
 a person merged it — completed, its Issue closed and its Project #2 card moved to Done; the Worker never merges. W4.6.1
-adds `github.review` (review_config.py), the advisory AI review of that Draft PR; W4.8.1 `github.repair`
-(repair_config.py), its autonomous repair after REQUEST_CHANGES. Each is off by default.
+adds `github.review`, the advisory AI review of that Draft PR; W4.8.1 `github.repair`, its autonomous repair after
+REQUEST_CHANGES. Each is off by default.
 
 W2 (functional Worker): a role names its agent (`provider`), may override its model (`model`, validated per agent
 kind; "default" = the CLI's own default) and can be disabled (`enabled: false`). `runtime.execution_backend`:
 `native-cli` (the installed CLIs with their subscription logins, no OS sandbox; opt-in `runtime.native_hardening`
-confines their agent tools, native_hardening.py) or `bwrap` (Phase 3 containment; W1 `broker`, broker_config.py).
+confines their agent tools, native_hardening.py) or `bwrap` (Phase 3 containment; W1 `broker`).
 Role commands use `{python}` (python_env.py). Legacy `agent_network`/`credential_files`: no effect.
 """
 
@@ -44,19 +44,17 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from .broker_config import BrokerConfig, broker_from_mapping, validate_broker
 from .errors import ConfigError, ProviderError
 from .integration_config import GitHubIntegrationConfig, integration_from_mapping
 from .native_hardening import NativeHardening, hardening_from_mapping, validate_hardening
-from .planning_config import GitHubPlanningConfig, planning_from_mapping, validate_planning
-from .repair_config import GitHubRepairConfig, repair_from_mapping, validate_repair
-from .review_config import GitHubReviewConfig, review_from_mapping, validate_review
 from .providers import (
     CLAUDE_CODE,
     CODEX,
+    IGNORED_PROFILE_KEYS,
     MODEL_DEFAULT,
     REMOTE_QWEN,
     OpenAICompatibleProfile,
+    ProviderKind,
     ProviderProfile,
     check_effective_input,
     check_model,
@@ -106,7 +104,7 @@ class RuntimeConfig:  # pylint: disable=too-many-instance-attributes
     containment: str = "bwrap"
     execution_backend: str = "native-cli"   # W2: native-cli | bwrap (never a silent fallback between them)
     python_interpreter: str = "auto"        # W2: auto (workspace .venv, then python3) or an absolute path
-    agent_network: bool = False  # W1: no effect (accepted for W2-W4 configs; broker_config.ignored_settings)
+    agent_network: bool = False  # W1: no effect (accepted for W2-W4 configs; ignored_settings)
     gate_network: bool = False
     task_timeout_seconds: int = 3600
     heartbeat_interval_seconds: int = 10
@@ -266,6 +264,94 @@ class GitHubPublishConfig:
     git_timeout_seconds: int = 120        # one `git push`, `ls-remote` or `fetch` of the feature or base branch
 
 
+# `github.planning` (W4.5: label-driven Issue planning, intake_plan.py). Off by default; needs `github.intake.enabled`
+# (an approved plan becomes an intake feature). Who may request or approve: the `/feature` command rules
+# (`command_authors`, `command_min_permission`). Issue #96 `subscription_recovery` (off by default): an exhausted
+# Claude Code subscription makes the SAME plan request wait for its reset instead of needing an operator
+# (planning_subscription.py; budget: `subscription_max_rechecks`, `subscription_max_wait_seconds`; interval:
+# `worker.retry.subscription.recheck_interval_seconds`).
+_BOT_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\[bot\]$")
+_WORKFLOW_PATH_RE = re.compile(r"^\.github/workflows/[A-Za-z0-9._-]{1,80}\.ya?ml$")
+_FILE_RE = re.compile(r"^(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+$")
+
+
+@dataclass(frozen=True)
+class GitHubPlanningConfig:  # pylint: disable=too-many-instance-attributes
+    """W4.5: label-driven planning and approval of GitHub Issues (intake_plan.py). Off until an operator enables it."""
+
+    enabled: bool = False
+    provider: str = "claude"              # a Claude Code provider profile: its subscription login, never an API key
+    model: str = "opus"                   # validated like a role model ("default": the CLI's own default)
+    timeout_seconds: int = 900            # one planner invocation (no tools; outside the checkout)
+    max_attempts: int = 2                 # planner invocations per request; a rejected plan is fed back once
+    max_tasks: int = 4                    # at most one task per role, and at most this many tasks
+    max_instructions_characters: int = 6000
+    receipt_author: str = "github-actions[bot]"   # the only author whose approval receipts are read (evidence only)
+    receipt_workflow: str = ".github/workflows/worker-issue-labels.yml"  # the run behind a receipt must be this
+    receipt_wait_seconds: int = 900       # a `worker:approve` label without a receipt for this long is refused
+    conventions_files: tuple[str, ...] = ("AGENTS.md", "CLAUDE.md")  # read from the checkout into the prompt
+    max_conventions_characters: int = 6000
+    subscription_recovery: bool = False   # Issue #96: a planner run that reports an exhausted Claude Code subscription
+                                          # gives its attempt back and the SAME request waits for the reset
+    subscription_max_rechecks: int = 36   # Issue #96: still exhausted at this many rechecks: operator attention
+                                          # (planning's own budget: 36 x the 900 s recheck = 9 h without a reset time)
+    subscription_max_wait_seconds: int = 604800  # Issue #96: one request waits at most this long from its first notice
+
+
+# `github.review` (W4.6.1: the advisory, independent AI review of an approved GitHub Issue's Draft PR, review.py). Off
+# by default. A Claude Code reviewer (no tools, the operator's subscription): an operator starts one with `python -m
+# feature_coordinator github review run FEATURE --apply` (R1, in the foreground), and — R2 — once enabled, the Worker
+# service starts one by itself for each verified Draft PR, as a separate process it watches at most every
+# `poll_interval_seconds` (review_worker.py). There is no fallback provider and no Codex reviewer yet, and nothing
+# here can merge. W4.8.2 `subscription_recovery` (off by default): an exhausted subscription makes the review wait for
+# its reset instead of using an attempt — never another provider, model or billing method.
+INDEPENDENCE_MODES = ("prefer", "require")
+
+
+@dataclass(frozen=True)
+class GitHubReviewConfig:  # pylint: disable=too-many-instance-attributes
+    """W4.6.1: the independent AI review of a published Draft PR (review.py). Off until an operator enables it."""
+
+    enabled: bool = False
+    provider: str = "claude"              # a Claude Code provider profile: its subscription login, never an API key
+    model: str = "opus"                   # validated like a role model ("default": the CLI's own default)
+    independence: str = "prefer"          # prefer | require: require refuses a reviewer no more independent than
+                                          # the implementing agents (same provider kind and model)
+    timeout_seconds: int = 600            # one reviewer invocation (no tools; outside the checkout)
+    max_attempts: int = 1                 # reviewer invocations per review entry (each one subscription request)
+    unavailable_wait_seconds: int = 3600  # a reviewer unavailable for this long makes the review ERROR
+    max_diff_characters: int = 150000     # a larger diff is not reviewed (ERROR), never truncated
+    max_findings: int = 30                # more findings than this is invalid reviewer output
+    poll_interval_seconds: int = 60       # R2: the Worker service's review step (start, watch, collect) at most
+                                          # this often; it never waits for the model
+    subscription_recovery: bool = False   # W4.8.2: a reviewer that reports an exhausted Claude Code subscription
+                                          # gives its attempt back and the SAME review waits for the reset (timing:
+                                          # worker.retry.subscription; review.py); off: such a run uses its attempt
+    subscription_max_wait_seconds: int = 604800  # W4.8.2: one review waits at most this long for the subscription,
+                                          # from its first limit notice; beyond it the review is ERROR
+    subscription_max_rechecks: int = 36   # W4.8.2: still exhausted at this many rechecks: the review is ERROR;
+
+
+# `github.repair` (W4.8.1: autonomous repair of an approved GitHub Issue's Draft PR after its independent AI review
+# requested changes, repair.py). Off by default: an operator enables it explicitly. It needs the AI review
+# (`github.review.enabled`, which itself needs intake and publication): a repair only ever answers a REQUEST_CHANGES
+# review of the publisher's verified head. At most two attempts per feature and two agent launches per attempt (fixed
+# ceilings, like the other v5 bounds); nothing here can merge.
+MAX_REPAIR_ATTEMPTS = 2  # the ceiling: a configuration can lower it, never raise it
+MAX_LAUNCHES_PER_ATTEMPT = 2  # the ceiling of an attempt's own launch budget (never `worker.max_launches_per_task`)
+
+
+@dataclass(frozen=True)
+class GitHubRepairConfig:
+    """W4.8.1: the autonomous repair of a published Draft PR (repair.py). Off until an operator enables it."""
+
+    enabled: bool = False
+    max_attempts: int = 2              # repair attempts per feature, each counted BEFORE its agent starts (1..2)
+    max_launches_per_attempt: int = 2  # agent launches of one attempt, each counted BEFORE it starts, never refunded
+    #                                    (1..2); a second one only after a retryable outcome (autonomy.apply_outcome)
+    poll_interval_seconds: int = 60    # the Worker service's repair step at most this often (10..3600)
+
+
 @dataclass(frozen=True)
 class GitHubConfig:  # pylint: disable=too-many-instance-attributes
     """The GitHub Issues adapter (Phase 4). No credentials: `gh` uses its existing login."""
@@ -293,13 +379,36 @@ class GitHubConfig:  # pylint: disable=too-many-instance-attributes
     publish: GitHubPublishConfig = field(default_factory=GitHubPublishConfig)
     planning: GitHubPlanningConfig = field(default_factory=GitHubPlanningConfig)
     review: GitHubReviewConfig = field(default_factory=GitHubReviewConfig)
-    repair: GitHubRepairConfig = field(default_factory=GitHubRepairConfig)  # W4.8.1, repair_config.py
+    repair: GitHubRepairConfig = field(default_factory=GitHubRepairConfig)  # W4.8.1
     integration: GitHubIntegrationConfig = field(default_factory=GitHubIntegrationConfig)  # W4.7, integration_config.py
 
     @property
     def owner(self) -> str:
         """The repository owner (user or organization)."""
         return self.repository.split("/", 1)[0]
+
+
+# W1 (D-20): where the host-side broker reads the upstream credential. `none` (the default)
+# leaves real runners unavailable; `api-key-file` is a per-token-billed provider API key that
+# the operator provisions on the host. A subscription login cannot be brokered.
+BROKER_CREDENTIAL_SOURCES = ("none", "api-key-file")
+
+
+@dataclass(frozen=True)
+class BrokerConfig:  # pylint: disable=too-many-instance-attributes
+    """The host-side authentication broker (W1: D-20, D-21). It holds no secret itself: only
+    where the broker reads its upstream credential (an absolute host path per provider) and
+    the limits it applies to every run."""
+
+    credential_source: str = "none"
+    api_key_files: Mapping[str, str] = field(default_factory=dict)
+    max_request_bytes: int = 32 * 1024 * 1024
+    max_response_bytes: int = 64 * 1024 * 1024
+    upstream_idle_timeout_seconds: float = 300.0
+    max_request_seconds: float = 1800.0
+    max_requests_per_run: int = 1000
+    max_concurrent_requests: int = 8
+    handshake_timeout_seconds: float = 30.0
 
 
 @dataclass(frozen=True)
@@ -539,6 +648,26 @@ def _validate_runtime(config: ProjectConfig) -> None:
             _check_role_command(role, command)
 
 
+def validate_broker(broker: BrokerConfig, providers: Mapping[str, Any]) -> None:
+    """Raise ConfigError unless *broker* is valid for the configured *providers*."""
+    cli_providers = {name for name, p in providers.items() if not isinstance(p, OpenAICompatibleProfile)}
+    if broker.credential_source not in BROKER_CREDENTIAL_SOURCES:
+        raise ConfigError(f"broker.credential_source must be one of {BROKER_CREDENTIAL_SOURCES}")
+    for name, path in broker.api_key_files.items():
+        if name not in cli_providers:
+            raise ConfigError(f"broker.api_key_files: {name!r} is not a Claude Code or Codex provider")
+        if not str(path).startswith("/") or "\x00" in str(path) or ".." in str(path).split("/"):
+            raise ConfigError(f"broker.api_key_files[{name!r}] must be an absolute host path without '..'")
+    if broker.api_key_files and broker.credential_source != "api-key-file":
+        raise ConfigError("broker.api_key_files is only used with credential_source: api-key-file")
+    for name in ("max_request_bytes", "max_response_bytes", "upstream_idle_timeout_seconds", "max_request_seconds",
+                 "max_requests_per_run", "max_concurrent_requests", "handshake_timeout_seconds"):
+        if getattr(broker, name) <= 0:
+            raise ConfigError(f"broker.{name} must be positive")
+    if broker.max_request_bytes > 256 * 1024 * 1024 or broker.max_concurrent_requests > 64:
+        raise ConfigError("broker.max_request_bytes is capped at 256 MiB and max_concurrent_requests at 64")
+
+
 def _validate_worker(worker: WorkerConfig) -> None:
     for name in ("max_parallel", "idle_poll_seconds", "heartbeat_seconds", "max_launches_per_task",
                  "transient_initial_delay_seconds", "transient_max_delay_seconds",
@@ -617,6 +746,100 @@ def _validate_intake(config: ProjectConfig) -> None:
         raise ConfigError("github.publish.poll_interval_seconds must be at least 10 (GitHub is polled, never hammered)")
     if not 10 <= publish.git_timeout_seconds <= 1800:
         raise ConfigError("github.publish.git_timeout_seconds must be 10..1800")
+
+
+def validate_planning(config: Any) -> None:  # pylint: disable=too-many-branches
+    """ConfigError unless `config.github.planning` is valid for this ProjectConfig."""
+    planning, where = config.github.planning, "github.planning"
+    if planning.enabled and not config.github.intake.enabled:
+        raise ConfigError(f"{where}.enabled needs github.intake.enabled (an approved plan becomes an intake feature)")
+    if planning.enabled:  # an existing configuration without this section keeps loading whatever it names
+        profile = config.providers.get(planning.provider)
+        if profile is None:
+            raise ConfigError(f"{where}.provider: unknown provider {planning.provider!r}")
+        if getattr(profile, "kind", None) is not ProviderKind.CLAUDE_CODE:
+            raise ConfigError(f"{where}.provider must be a Claude Code provider (the subscription-authenticated CLI)")
+        try:
+            check_model(profile.kind, planning.model, where=where)
+        except ProviderError as exc:
+            raise ConfigError(str(exc)) from exc
+    if not 60 <= planning.timeout_seconds <= 3600:
+        raise ConfigError(f"{where}.timeout_seconds must be 60..3600")
+    if not 1 <= planning.max_attempts <= 3:
+        raise ConfigError(f"{where}.max_attempts must be 1..3 (each attempt is one subscription request)")
+    if not 1 <= planning.max_tasks <= len(config.roles):
+        raise ConfigError(f"{where}.max_tasks must be 1..{len(config.roles)} (at most one task per role)")
+    if not 500 <= planning.max_instructions_characters <= 20000:
+        raise ConfigError(f"{where}.max_instructions_characters must be 500..20000")
+    if not _BOT_LOGIN_RE.fullmatch(planning.receipt_author):
+        raise ConfigError(f"{where}.receipt_author must be a GitHub App bot login (`name[bot]`); an ordinary "
+                          "account is never accepted as receipt author")
+    if not _WORKFLOW_PATH_RE.fullmatch(planning.receipt_workflow):
+        raise ConfigError(f"{where}.receipt_workflow must be a file under .github/workflows/")
+    if not 60 <= planning.receipt_wait_seconds <= 86400:
+        raise ConfigError(f"{where}.receipt_wait_seconds must be 60..86400")
+    bad = [name for name in planning.conventions_files
+           if not _FILE_RE.fullmatch(name) or any(seg in (".", "..") for seg in name.split("/"))]
+    if bad:
+        raise ConfigError(f"{where}.conventions_files must name repository files, got {bad}")
+    if not 0 <= planning.max_conventions_characters <= 20000:
+        raise ConfigError(f"{where}.max_conventions_characters must be 0..20000")
+    if not 1 <= planning.subscription_max_rechecks <= 200:
+        raise ConfigError(f"{where}.subscription_max_rechecks must be 1..200")
+    if not 3600 <= planning.subscription_max_wait_seconds <= 8 * 86400:
+        raise ConfigError(f"{where}.subscription_max_wait_seconds must be 3600..691200")
+
+
+def reviewer_problem(config: Any) -> str:
+    """Why `github.review`'s provider and model cannot be the reviewer ('' : they can): an unknown provider, one that
+    is not Claude Code (no other reviewer is implemented), or a model the provider does not accept. Checked at load
+    time when the Draft PR review is enabled (validate_review), and at use time by the W4.7 M4 integration review,
+    which uses the same reviewer without requiring `github.review.enabled`. Never a fallback to another provider."""
+    review, where = config.github.review, "github.review"
+    profile = config.providers.get(review.provider)
+    if profile is None:
+        return f"{where}.provider: unknown provider {review.provider!r}"
+    if getattr(profile, "kind", None) is not ProviderKind.CLAUDE_CODE:
+        return (f"{where}.provider must be a Claude Code provider (R1: the subscription-authenticated Claude Code "
+                "CLI without tools; a Codex reviewer is not implemented)")
+    try:
+        check_model(profile.kind, review.model, where=where)
+    except ProviderError as exc:
+        return str(exc)
+    return ""
+
+
+def validate_review(config: Any) -> None:
+    """ConfigError unless `config.github.review` is valid for this ProjectConfig."""
+    review, where = config.github.review, "github.review"
+    if review.enabled and not (config.github.intake.enabled and config.github.publish.enabled):
+        raise ConfigError(f"{where}.enabled needs github.intake.enabled and github.publish.enabled (only the "
+                          "published Draft PR of an approved GitHub Issue is reviewed)")
+    if review.enabled:  # an existing configuration without this section keeps loading whatever it names
+        problem = reviewer_problem(config)
+        if problem:
+            raise ConfigError(problem)
+    if review.independence not in INDEPENDENCE_MODES:
+        raise ConfigError(f"{where}.independence must be one of {list(INDEPENDENCE_MODES)}")
+    bounds = {"timeout_seconds": (60, 1800), "max_attempts": (1, 3), "unavailable_wait_seconds": (60, 86400),
+              "max_diff_characters": (1000, 400000), "max_findings": (1, 100), "poll_interval_seconds": (10, 3600),
+              "subscription_max_wait_seconds": (3600, 8 * 86400), "subscription_max_rechecks": (1, 200)}
+    for key, (low, high) in bounds.items():
+        if not low <= getattr(review, key) <= high:
+            raise ConfigError(f"{where}.{key} must be {low}..{high}")
+
+
+def validate_repair(config: Any) -> None:
+    """ConfigError unless `config.github.repair` is valid for this ProjectConfig."""
+    repair, where = config.github.repair, "github.repair"
+    if repair.enabled and not config.github.review.enabled:
+        raise ConfigError(f"{where}.enabled needs github.review.enabled (a repair answers the independent AI review of "
+                          "an approved GitHub Issue's Draft PR, which needs github.intake and github.publish)")
+    bounds = {"max_attempts": (1, MAX_REPAIR_ATTEMPTS), "max_launches_per_attempt": (1, MAX_LAUNCHES_PER_ATTEMPT),
+              "poll_interval_seconds": (10, 3600)}
+    for key, (low, high) in bounds.items():
+        if not low <= getattr(repair, key) <= high:
+            raise ConfigError(f"{where}.{key} must be {low}..{high}")
 
 
 def _validate_project(project: GitHubProjectConfig) -> None:  # pylint: disable=too-many-branches
@@ -908,6 +1131,35 @@ def _worker_from_mapping(data: Mapping[str, Any]) -> WorkerConfig:
     return WorkerConfig(**values)
 
 
+def broker_from_mapping(data: Mapping[str, Any]) -> BrokerConfig:
+    """`broker:` from the project-config YAML. Unknown keys are refused: credentials never belong here."""
+    defaults = BrokerConfig()
+    known = set(BrokerConfig.__dataclass_fields__)  # pylint: disable=no-member
+    unknown = set(data) - known
+    if unknown:
+        raise ConfigError(f"unknown broker keys: {sorted(unknown)} (credentials never belong here, only file paths)")
+    values: dict[str, Any] = {}
+    for key in known & set(data):
+        default, raw = getattr(defaults, key), data[key]
+        if key == "api_key_files":
+            values[key] = {str(k): str(v) for k, v in dict(raw or {}).items()}
+        else:
+            values[key] = type(default)(raw)
+    return BrokerConfig(**values)
+
+
+def ignored_settings(config: "ProjectConfig") -> list[str]:
+    """W1: values accepted so that existing (W2-W4) configurations keep loading, but without effect."""
+    notes = []
+    if config.runtime.agent_network:
+        notes.append("runtime.agent_network: true has no effect: bwrap runner sandboxes never share the host "
+                     "network (D-21); the native-cli backend is unsandboxed either way")
+    for name, profile in sorted(config.providers.items()):
+        for key in getattr(profile, "ignored_keys", ()):
+            notes.append(f"providers.{name}.{key} has no effect: {IGNORED_PROFILE_KEYS[key]}")
+    return notes
+
+
 def _github_from_mapping(data: Mapping[str, Any]) -> GitHubConfig:
     defaults = GitHubConfig()
     known = set(GitHubConfig.__dataclass_fields__)  # pylint: disable=no-member
@@ -964,6 +1216,76 @@ def _publish_from_mapping(data: Mapping[str, Any]) -> GitHubPublishConfig:
         else:
             values[key] = raw
     return GitHubPublishConfig(**values)
+
+
+def planning_from_mapping(data: Mapping[str, Any]) -> GitHubPlanningConfig:
+    """`github.planning` from YAML: strict, like `github.intake`; absent → off."""
+    defaults = GitHubPlanningConfig()
+    known = set(GitHubPlanningConfig.__dataclass_fields__)  # pylint: disable=no-member
+    unknown = set(data) - known
+    if unknown:
+        raise ConfigError(f"unknown github.planning keys: {sorted(unknown)} (tokens and API keys never belong here)")
+    values: dict[str, Any] = {}
+    for key in known & set(data):
+        default, raw = getattr(defaults, key), data[key]
+        if isinstance(default, bool):
+            if not isinstance(raw, bool):
+                raise ConfigError(f"github.planning.{key} must be true or false")
+            values[key] = raw
+        elif isinstance(default, tuple):
+            if not isinstance(raw, list) or not all(isinstance(v, str) for v in raw):
+                raise ConfigError(f"github.planning.{key} must be a list of strings")
+            values[key] = tuple(raw)
+        elif isinstance(default, int):
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                raise ConfigError(f"github.planning.{key} must be an integer")
+            values[key] = raw
+        else:
+            if not isinstance(raw, str):
+                raise ConfigError(f"github.planning.{key} must be a string")
+            values[key] = raw
+    return GitHubPlanningConfig(**values)
+
+
+def review_from_mapping(data: Mapping[str, Any]) -> GitHubReviewConfig:
+    """`github.review` from YAML: strict, like `github.planning`; absent → off."""
+    defaults = GitHubReviewConfig()
+    known = set(GitHubReviewConfig.__dataclass_fields__)  # pylint: disable=no-member
+    unknown = set(data) - known
+    if unknown:
+        raise ConfigError(f"unknown github.review keys: {sorted(unknown)} (tokens and API keys never belong here)")
+    values: dict[str, Any] = {}
+    for key in known & set(data):
+        default, raw = getattr(defaults, key), data[key]
+        if isinstance(default, bool):
+            if not isinstance(raw, bool):
+                raise ConfigError(f"github.review.{key} must be true or false")
+        elif isinstance(default, int):
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                raise ConfigError(f"github.review.{key} must be an integer")
+        elif not isinstance(raw, str):
+            raise ConfigError(f"github.review.{key} must be a string")
+        values[key] = raw
+    return GitHubReviewConfig(**values)
+
+
+def repair_from_mapping(data: Mapping[str, Any]) -> GitHubRepairConfig:
+    """`github.repair` from YAML: strict, like `github.review`; absent → off."""
+    defaults = GitHubRepairConfig()
+    known = set(GitHubRepairConfig.__dataclass_fields__)  # pylint: disable=no-member
+    unknown = set(data) - known
+    if unknown:
+        raise ConfigError(f"unknown github.repair keys: {sorted(unknown)} (tokens and API keys never belong here)")
+    values: dict[str, Any] = {}
+    for key in known & set(data):
+        default, raw = getattr(defaults, key), data[key]
+        if isinstance(default, bool):
+            if not isinstance(raw, bool):
+                raise ConfigError(f"github.repair.{key} must be true or false")
+        elif isinstance(raw, bool) or not isinstance(raw, int):
+            raise ConfigError(f"github.repair.{key} must be an integer")
+        values[key] = raw
+    return GitHubRepairConfig(**values)
 
 
 def _project_from_mapping(data: Mapping[str, Any]) -> GitHubProjectConfig:

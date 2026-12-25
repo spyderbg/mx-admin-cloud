@@ -111,8 +111,7 @@ def test_legacy_worker_configuration_still_loads_but_mounts_nothing(repo3: Path,
     backend: no login file is bound and the sandbox never shares the host network (D-20, D-21)."""
     import yaml  # pylint: disable=import-outside-toplevel
     from feature_coordinator.cli import EXAMPLE_CONFIG  # pylint: disable=import-outside-toplevel
-    from feature_coordinator.broker_config import ignored_settings  # pylint: disable=import-outside-toplevel
-    from feature_coordinator.config import config_from_mapping  # pylint: disable=import-outside-toplevel
+    from feature_coordinator.config import config_from_mapping, ignored_settings  # pylint: disable=import-outside-toplevel
     data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
     data["providers"]["claude"]["credential_files"] = [".claude/.credentials.json"]
     data["providers"]["codex"]["credential_files"] = [".codex/auth.json"]
