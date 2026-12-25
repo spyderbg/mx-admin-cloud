@@ -1155,3 +1155,23 @@ def test_completing_a_settlement_never_overrides_attention(repo: Path, state_dir
         store.save_record("scheduling", rec)
     assert not finish_retry(store, rig.task(TASK), rig.sched(TASK))
     assert rig.task(TASK).state is TaskState.FAILED and not rig.events("worker-settlement-completed")
+
+
+def test_completing_a_settlement_reads_the_records_again_before_it_decides(repo: Path, state_dir: Path) -> None:
+    rig = cli_rig(repo, state_dir)
+    rig.activate(TaskSpec("api", "backend", "API"))
+    store = rig.coord.store
+    with store.transaction():
+        task = rig.task(TASK)
+        transition_task(task, TaskState.IN_PROGRESS, "test")
+        transition_task(task, TaskState.FAILED, "test")
+        store.save_task(task)
+        rec = load_scheduling(store, task)
+        rec.next_attempt_at, rec.waiting = T0, {"category": SUBSCRIPTION, "reason": "r", "since": iso(T0)}
+        store.save_record("scheduling", rec)
+    read_before = rig.task(TASK), rig.sched(TASK)  # due, as the cycle read them...
+    with store.transaction():                      # ...and held for an operator meanwhile
+        rec.attention = {"category": SUBSCRIPTION, "reason": "held", "since": iso(T0), "action": "a"}
+        store.save_record("scheduling", rec)
+    assert not finish_retry(store, *read_before)
+    assert rig.task(TASK).state is TaskState.FAILED and not rig.events("worker-settlement-completed")

@@ -391,6 +391,23 @@ def test_a_crash_during_probe_startup_releases_it_without_a_recovery(repo: Path,
     assert load(store).scopes[scope]["resolved"]["holder"] == f"task:{TASK}:L2" and sessions(agent) == 1
 
 
+def test_a_probe_reserved_for_a_launch_its_repair_attempt_refuses_is_released(
+        repo: Path, state_dir: Path, agent: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rig = SharedRig(repo, state_dir, config=shared_config(agent), monkeypatch=monkeypatch)
+    store, scope = rig.coord.store, scope_of(rig.coord.store)
+    cool(store, scope, T0 - 1000)                                        # expired: the next launch probes
+    rig.activate(TaskSpec("api", "backend", "API"))
+    identity = account_identity({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                                 **DEFAULT_ACCOUNT})
+    head = rig.coord.git.rev_parse("refs/heads/feature/w4")
+    monkeypatch.setattr("feature_coordinator.task_launch.count_launch", lambda *_a: False)  # ended or used up meanwhile
+    assert begin_launch(rig.coord, rig.task(TASK), head, instance="deadbeef0001", worker_id="w", per_attempt=2,
+                        identity=identity, now=T0) is None
+    assert state(store, scope, T0) == PROBE_DUE and store.load_record("scheduling", TASK) is None  # nothing counted
+    released = [h for h in load(store).scopes[scope]["history"] if h["kind"] == "probe-released"]
+    assert [h["holder"] for h in released] == [f"task:{TASK}:L1"]
+
+
 def test_a_successful_probe_resolves_only_its_generation(repo: Path, state_dir: Path, agent: Path,
                                                          monkeypatch: pytest.MonkeyPatch) -> None:
     steer(agent, API_WRITE, CMD_WRITE)
