@@ -12,7 +12,11 @@ slow:<seconds> — pass after a while (cancellable); hang — run until cancelle
 IN_REVIEW), then report how the CLI ended ("failed", as a killed CLI would); deaf — like hang, but it never reads the
 job record (only a signal from the waiting side stops it); crash — the CLI started (its output file
 exists), then exit without a result; nolaunch — exit without a result before the CLI would have started;
-othermodel — a valid PASS whose run facts say another model ran (sonnet); nofacts — a valid PASS without run facts.
+othermodel — a valid PASS whose run facts say another model ran (sonnet); nofacts — a valid PASS without run facts;
+gate:<mode> — held (cancellable, at most GATE_SECONDS) until the test creates `gate` in the run directory, then
+<mode>: the test decides when the process goes on, so it is certainly alive before that (Issue #134);
+lingers:<mode> — <mode>, but the process does not end after its result is written (SIGTERM does not end it either);
+stubborn — the real supervisor runs a CLI (a real, tagged process in its own session) that ignores SIGTERM.
 The run facts are ClaudeCodeReviewer's: `model` (the configured model) and `reported_model` (Claude Code's init event).
 """
 
@@ -31,8 +35,13 @@ from pathlib import Path
 from feature_coordinator.config import default_config
 from feature_coordinator.integration_config import GitHubIntegrationConfig
 from feature_coordinator.integration_review_process import integration_exec
+from feature_coordinator.review_process import REVIEW_TAG_ENV, tagged_run
 from feature_coordinator.reviewer import ReviewRequest, ReviewResult
-from feature_coordinator.supervisor import install_termination_handlers, stop_requested
+from feature_coordinator.supervisor import install_termination_handlers, stop_requested, supervise
+
+GATE_SECONDS = 60.0
+STUBBORN_CLI = ("import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"print('ready', flush=True)\ntime.sleep({GATE_SECONDS})")
 
 
 def first_file(prompt: str) -> str:
@@ -99,6 +108,30 @@ class ScriptedReviewer:  # pylint: disable=too-few-public-methods
         return ReviewResult("ok", output=answer(request, verdict, findings), details=details)
 
 
+class GatedReviewer(ScriptedReviewer):  # pylint: disable=too-few-public-methods
+    """`gate:<mode>`: nothing happens until the test opens the gate; then the scripted reviewer of <mode>."""
+
+    def review(self, request: ReviewRequest) -> ReviewResult:
+        deadline = time.monotonic() + GATE_SECONDS
+        while not (request.run_dir / "gate").exists():
+            if stop_requested() or (request.cancelled and request.cancelled()) or time.monotonic() >= deadline:
+                return ReviewResult("cancelled", error="cancelled at the gate")
+            time.sleep(0.02)
+        return super().review(request)
+
+
+class SupervisingReviewer:  # pylint: disable=too-few-public-methods
+    """`stubborn`: the CLI is a real process under the real supervisor, tagged as ClaudeCodeReviewer's is."""
+
+    def review(self, request: ReviewRequest) -> ReviewResult:
+        run = tagged_run(supervise, os.environ[REVIEW_TAG_ENV])
+        ended = run([sys.executable, "-I", "-S", "-c", STUBBORN_CLI], cwd=request.run_dir,
+                    env={"PATH": os.environ["PATH"]}, stdout_path=request.run_dir / "stdout.jsonl",
+                    stderr_path=request.run_dir / "stderr.txt", timeout_seconds=GATE_SECONDS,
+                    cancelled=request.cancelled, grace_seconds=10.0)
+        return ReviewResult("failed", error=f"the CLI ended {ended.exit_code}")
+
+
 def main() -> int:
     install_termination_handlers()
     config = default_config()
@@ -111,9 +144,15 @@ def main() -> int:
                                                                     review=review))
     run_dir = Path(sys.argv[1])
     (run_dir / "fake-env.json").write_text(json.dumps(sorted(os.environ)), encoding="utf-8")
-    return integration_exec(config, Path(os.environ["FAKE_STATE_DIR"]), run_dir,
-                            reviewer=ScriptedReviewer(os.environ.get("FAKE_REVIEW_MODE", "pass"),
-                                                      config.github.review.model))
+    mode = os.environ.get("FAKE_REVIEW_MODE", "pass")
+    lingers, mode = mode.startswith("lingers:"), mode.removeprefix("lingers:")
+    scripted = GatedReviewer if mode.startswith("gate:") else ScriptedReviewer
+    code = integration_exec(config, Path(os.environ["FAKE_STATE_DIR"]), run_dir,
+                            reviewer=SupervisingReviewer() if mode == "stubborn" else
+                            scripted(mode.removeprefix("gate:"), config.github.review.model))
+    if lingers:
+        time.sleep(GATE_SECONDS)
+    return code
 
 
 if __name__ == "__main__":
