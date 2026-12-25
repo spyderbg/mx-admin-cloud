@@ -165,6 +165,19 @@ def test_the_repair_configuration_is_validated(change: dict, message: str) -> No
         config_from_mapping(data)
 
 
+@pytest.mark.parametrize("key, low, high", [
+    ("max_attempts", 1, 2), ("max_launches_per_attempt", 1, 2), ("poll_interval_seconds", 10, 3600)])
+def test_the_repair_bounds_are_exact(key: str, low: int, high: int) -> None:
+    data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
+    for value in (low, high):
+        data["github"]["repair"][key] = value
+        assert getattr(config_from_mapping(data).github.repair, key) == value
+    for value in (low - 1, high + 1):
+        data["github"]["repair"][key] = value
+        with pytest.raises(ConfigError, match=rf"^github\.repair\.{key} must be {low}\.\.{high}$"):
+            config_from_mapping(data)
+
+
 def test_repair_needs_the_ai_review() -> None:
     data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
     data["github"]["repair"]["enabled"] = True

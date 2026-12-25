@@ -111,6 +111,22 @@ def test_the_review_configuration_is_strict(change: dict[str, Any], message: str
         config_from_mapping(data)
 
 
+@pytest.mark.parametrize(("key", "low", "high"), [
+    ("timeout_seconds", 60, 1800), ("max_attempts", 1, 3), ("unavailable_wait_seconds", 60, 86400),
+    ("max_diff_characters", 1000, 400000), ("max_findings", 1, 100), ("poll_interval_seconds", 10, 3600),
+    ("subscription_max_wait_seconds", 3600, 691200), ("subscription_max_rechecks", 1, 200),
+])
+def test_the_review_bounds_are_exact(key: str, low: int, high: int) -> None:
+    data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
+    for value in (low, high):
+        data["github"]["review"][key] = value
+        assert getattr(config_from_mapping(data).github.review, key) == value
+    for value in (low - 1, high + 1):
+        data["github"]["review"][key] = value
+        with pytest.raises(ConfigError, match=rf"^github\.review\.{key} must be {low}\.\.{high}$"):
+            config_from_mapping(data)
+
+
 def test_enabling_the_review_needs_intake_and_publication() -> None:
     data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
     data["github"]["review"]["enabled"] = True
