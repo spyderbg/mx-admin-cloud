@@ -15,6 +15,7 @@ real GitHub, no model, no real merge."""
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import inspect
 import json
@@ -24,17 +25,17 @@ from typing import Any
 
 import pytest
 
-from feature_coordinator import integration_recovery, integration_recovery_commands, integration_schedule, \
-    integration_slot, integration_worker, review_process
+from feature_coordinator import integration_commands, integration_recovery, integration_schedule, integration_slot, \
+    integration_worker, review_process
 from feature_coordinator.claims import ClaimManager
 from feature_coordinator.cli import main as cli_main
 from feature_coordinator.demo import build_coordinator
 from feature_coordinator.errors import CheckoutBusyError, ConfigError, CoordinatorError, StateDirError, \
     WritersActiveError
 from feature_coordinator.integration import JobState
+from feature_coordinator.integration_commands import _resume
 from feature_coordinator.integration_config import DEFAULT_WORKER_STAGES, IntegrationWorkerConfig, \
     integration_from_mapping, worker_from_mapping
-from feature_coordinator.integration_recovery_commands import _resume
 from feature_coordinator.integration_schedule import ACTOR, OPERATOR as BY_OPERATOR, RECORD_KIND, STAGES, WORKER, \
     Schedule, assigned, next_step, stage_argv
 from feature_coordinator.integration_slot import confirm_launch, execution_owner, list_schedules, read_schedule
@@ -139,12 +140,20 @@ def test_the_stage_commands_are_exactly_the_existing_commands():
         assert stage_argv(stage, "int-20261121-0001") == ["integration", stage, "--job", "int-20261121-0001",
                                                           "--apply", "--actor", ACTOR, "--json"]
     # the scheduling and recovery code holds no GitHub client, binds no trust anchors and has no path to the merge run
-    for module in (integration_worker, integration_schedule, integration_recovery, integration_recovery_commands):
-        source = inspect.getsource(module)
+    sources = {module.__name__: inspect.getsource(module)
+               for module in (integration_worker, integration_schedule, integration_recovery)}
+    # (`recover` and `schedule` share a module with the merge command: their functions are read one by one)
+    text = inspect.getsource(integration_commands)
+    functions = {node.name: ast.get_source_segment(text, node) or "" for node in ast.parse(text).body
+                 if isinstance(node, ast.FunctionDef)}
+    commands = {name: functions[name] for name in ("cmd_recover", "_row_lines", "cmd_schedule", "_resume")}
+    for name, source in {**sources, **commands}.items():
         for forbidden in ("_bind_integration", "IntegrationAnchors", "merge_integration_pull_request",
                           "create_integration_pull_request", "cmd_merge", "--retry\""):
-            assert forbidden not in source, (module.__name__, forbidden)
-    assert ".run(" not in inspect.getsource(integration_recovery_commands)   # recover calls settle(), never run()
+            assert forbidden not in source, (name, forbidden)
+    assert ".settle(" in commands["cmd_recover"]
+    assert not [name for name, source in commands.items() if ".run(" in source]   # settle(), never run()
+    assert [name for name, source in functions.items() if "_bind_integration" in source] == ["cmd_merge"]
 
 
 def test_the_worker_configuration_is_strict():
@@ -586,7 +595,7 @@ def test_resume_cannot_discard_a_launch_that_is_between_its_record_and_its_proce
                                                                                    monkeypatch: pytest.MonkeyPatch):
     """`schedule --resume` while the step is between recording a launch and starting its process: the step holds its
     lock across that handoff, so the resume is refused — the launch stays recorded and its process tracked."""
-    monkeypatch.setattr(integration_recovery_commands, "STEP_WAIT_SECONDS", 0.2)
+    monkeypatch.setattr(integration_commands, "STEP_WAIT_SECONDS", 0.2)
     scheduling(rrig)
     job = approved_job(rrig)
     runner, clock = stages(hold=("inspect",)), Clock()

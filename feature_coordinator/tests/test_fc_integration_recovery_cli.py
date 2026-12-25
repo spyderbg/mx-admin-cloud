@@ -1,5 +1,5 @@
 """W4.7 (M6): `integration recover`, `integration schedule` and `worker status` through the real CLI
-(integration_recovery_commands.py). The jobs come from the M2–M5 rig over the configuration FILE the CLI loads; the
+(integration_commands.py). The jobs come from the M2–M5 rig over the configuration FILE the CLI loads; the
 scripted GitHub stands behind every client the commands build. No network, no real GitHub, no real merge."""
 
 # pylint: disable=missing-function-docstring,redefined-outer-name,protected-access,unused-argument,unused-import
@@ -53,6 +53,14 @@ def cli(seeded: Path, state_dir: Path, key: OperatorKey, tmp_path: Path, github_
         code = cli_main([*base, group, *args])
         return code, capsys.readouterr().out
     return rig, fake, run
+
+
+def test_the_integration_group_is_registered_once_and_in_its_fixed_order(capsys: pytest.CaptureFixture[str]):
+    with pytest.raises(SystemExit) as stopped:
+        cli_main(["integration", "--help"])
+    out = capsys.readouterr().out
+    assert stopped.value.code == 0
+    assert "{intake,status,abort,approve,inspect,validate,review,review-exec,merge,recover,schedule}" in out
 
 
 def test_recover_diagnoses_read_only_and_settles_an_interrupted_merge_without_writing(cli: Any, launchers: Any):

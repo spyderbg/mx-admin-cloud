@@ -21,8 +21,8 @@ from feature_coordinator import integration_worker
 from feature_coordinator.autonomy import write_control
 from feature_coordinator.errors import CoordinatorError
 from feature_coordinator.integration import JobState
+from feature_coordinator.integration_commands import _resume
 from feature_coordinator.integration_config import IntegrationWorkerConfig
-from feature_coordinator.integration_recovery_commands import _resume
 from feature_coordinator.model import TaskState
 from feature_coordinator.service import WorkerService
 
