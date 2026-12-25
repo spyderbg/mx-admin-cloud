@@ -26,8 +26,8 @@ from feature_coordinator.claims import ClaimManager
 from feature_coordinator.errors import CheckoutBusyError, CoordinatorError
 from feature_coordinator.gates import GateContext, GateResult
 from feature_coordinator.integration import JobState
+from feature_coordinator.integration_commands import _resume
 from feature_coordinator.integration_recovery import interruption
-from feature_coordinator.integration_recovery_commands import _resume
 from feature_coordinator.integration_slot import execution_owner
 from feature_coordinator.integration_worker import job_lock_busy
 from feature_coordinator.issue_sync import SimulatedCrash
