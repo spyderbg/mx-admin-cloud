@@ -16,9 +16,9 @@ from typing import Any
 
 import pytest
 
+from feature_coordinator.gates import DEFAULT_INTEGRATION_GATES
 from feature_coordinator.intake import feature_id_for, load_intake
 from feature_coordinator.model import FeatureState, TaskState
-from feature_coordinator.workflow import DEFAULT_INTEGRATION_GATES
 
 from test_fc_issue_planning import EDITS, MULTI, SINGLE, FakePlanner, PlanRig, planning_config
 from test_fc_project_sync import values

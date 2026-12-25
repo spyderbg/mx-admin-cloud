@@ -59,11 +59,11 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 from urllib.parse import parse_qs, urlencode, urlparse
 
+from .config import PER_PAGE
 from .errors import GitHubError, GitHubResponseError
-from .github_api import PER_PAGE, parse_pull
 from .integration_schema import clean_text
 from .integration_objects import CommitObject
-from .issues import PullRequest
+from .issues import PullRequest, parse_pull
 
 _LINK_RE = re.compile(r'<([^>]*)>\s*;\s*rel="([a-z]+)"')
 _LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?")
@@ -158,7 +158,7 @@ SNAPSHOT_FIELDS = ("state", "merged", "draft", "head_repo", "head", "head_sha", 
 
 
 def strict_pull(item: Any, *, single: bool = False) -> PullRequest:
-    """A PR object of a live answer: github_api.parse_pull, after checking that every field the reuse rules read is
+    """A PR object of a live answer: issues.parse_pull, after checking that every field the reuse rules read is
     PRESENT (parse_pull fills in defaults for some — a missing `draft`, `merged` or head `repo` — which must never stand
     for an answer GitHub did not give). *single*: the `/pulls/{n}` answer, which must also carry `merged`."""
     if not isinstance(item, dict):

@@ -20,7 +20,8 @@ Coordinator comments carry an operation marker (`feature-coordinator:op`) so a r
 request after a crash can find the comment it already posted instead of posting it twice.
 
 The live adapter is github_api.GitHubClient; MockIssueTracker implements the same
-TrackerClient protocol for tests, the demo and the local JSON tracker.
+TrackerClient protocol for tests, the demo and the local JSON tracker. The parsers that turn GitHub's
+untrusted answers into this module's types (`parse_issue`, `parse_pull`, …) are here, next to the types.
 """
 
 from __future__ import annotations
@@ -32,9 +33,16 @@ import re
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Protocol
+from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol
 
-from .errors import GitHubNotFoundError, GitHubValidationError, OwnershipError, PullRequestPolicyError, TrackerError
+from .errors import (
+    GitHubNotFoundError,
+    GitHubResponseError,
+    GitHubValidationError,
+    OwnershipError,
+    PullRequestPolicyError,
+    TrackerError,
+)
 
 FEATURE_PREFIX = "feature:"
 PARENT_LABEL = "feature:parent"
@@ -250,6 +258,190 @@ class TrackerClient(Protocol):
 
     def get_workflow_run(self, run_id: int) -> dict[str, Any]:
         """One GitHub Actions run: id, event, path, head_branch, created_at, actor, repository (GitHubNotFoundError)."""
+
+
+# ---------------------------------------------------------------------------
+# Response validation (GitHub data is untrusted input)
+# ---------------------------------------------------------------------------
+
+_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$")
+_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
+_NODE_ID_RE = re.compile(r"^[A-Za-z0-9_=-]{2,120}$")
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
+
+
+def _field(data: Mapping[str, Any], name: str, kind: type | tuple[type, ...], where: str) -> Any:
+    value = data.get(name)
+    if not isinstance(value, kind) or isinstance(value, bool) and kind is int:
+        raise GitHubResponseError(f"{where}: field {name!r} has an unexpected type")
+    return value
+
+
+def _login(data: Any, where: str) -> str:
+    if not isinstance(data, dict):
+        raise GitHubResponseError(f"{where}: missing user")
+    login = _field(data, "login", str, where)
+    if not _LOGIN_RE.fullmatch(login):
+        raise GitHubResponseError(f"{where}: invalid login")
+    return login
+
+
+def parse_issue(data: Any) -> RemoteIssue:
+    """A validated RemoteIssue from an Issues API object."""
+    if not isinstance(data, dict):
+        raise GitHubResponseError("issue: not an object")
+    number = _field(data, "number", int, "issue")
+    where = f"issue #{number}"
+    if number <= 0:
+        raise GitHubResponseError(f"{where}: invalid number")
+    state = _field(data, "state", str, where)
+    if state not in ("open", "closed"):
+        raise GitHubResponseError(f"{where}: unexpected state")
+    labels_raw = _field(data, "labels", list, where)
+    labels = []
+    for label in labels_raw:
+        name = label.get("name") if isinstance(label, dict) else label
+        if not isinstance(name, str) or not name or len(name) > 100:
+            raise GitHubResponseError(f"{where}: invalid label")
+        labels.append(name)
+    body = data.get("body") or ""
+    if not isinstance(body, str):
+        raise GitHubResponseError(f"{where}: body is not text")
+    url = data.get("html_url") or ""
+    if not isinstance(url, str) or url and not url.startswith("https://"):
+        raise GitHubResponseError(f"{where}: unexpected html_url")
+    updated = data.get("updated_at") or ""
+    if not isinstance(updated, str) or updated and not _ISO_RE.fullmatch(updated):
+        raise GitHubResponseError(f"{where}: unexpected updated_at")
+    reason = data.get("state_reason")
+    node_id = data.get("node_id") or ""
+    if not isinstance(node_id, str) or node_id and not _NODE_ID_RE.fullmatch(node_id):
+        raise GitHubResponseError(f"{where}: unexpected node_id")
+    return RemoteIssue(number=number, id=_field(data, "id", int, where), title=_field(data, "title", str, where),
+                       body=body, state=state, labels=tuple(labels), author=_login(data.get("user"), where),
+                       url=url, is_pull_request=data.get("pull_request") is not None, updated_at=updated,
+                       comments=int(data.get("comments") or 0),
+                       state_reason=reason if isinstance(reason, str) else None, node_id=node_id)
+
+
+def parse_comment(data: Any) -> RemoteComment:
+    """A validated RemoteComment."""
+    if not isinstance(data, dict):
+        raise GitHubResponseError("comment: not an object")
+    comment_id = _field(data, "id", int, "comment")
+    where = f"comment {comment_id}"
+    created = _field(data, "created_at", str, where)
+    if not _ISO_RE.fullmatch(created):
+        raise GitHubResponseError(f"{where}: unexpected created_at")
+    body = data.get("body") or ""
+    if not isinstance(body, str):
+        raise GitHubResponseError(f"{where}: body is not text")
+    url = data.get("html_url") or ""
+    updated = data.get("updated_at")
+    return RemoteComment(id=comment_id, author=_login(data.get("user"), where), body=body, created_at=created,
+                         url=url if isinstance(url, str) else "",
+                         updated_at=updated if isinstance(updated, str) and _ISO_RE.fullmatch(updated) else "")
+
+
+def parse_issue_event(data: Any) -> RemoteIssueEvent:
+    """W4.5: a validated Issue event (`GET .../issues/{n}/events`). A deleted actor ("ghost") or a missing
+    label stays "" — such an event never authorizes anything."""
+    if not isinstance(data, dict):
+        raise GitHubResponseError("issue event: not an object")
+    event_id = _field(data, "id", int, "issue event")
+    where = f"issue event {event_id}"
+    kind = _field(data, "event", str, where)
+    created = _field(data, "created_at", str, where)
+    if not _ISO_RE.fullmatch(created):
+        raise GitHubResponseError(f"{where}: unexpected created_at")
+    actor = data.get("actor")
+    login = actor.get("login") if isinstance(actor, dict) else None
+    label = data.get("label")
+    name = label.get("name") if isinstance(label, dict) else None
+    return RemoteIssueEvent(id=event_id, event=kind[:60],
+                            actor=login if isinstance(login, str) and _LOGIN_RE.fullmatch(login) else "",
+                            created_at=created, label=name if isinstance(name, str) and len(name) <= 100 else "")
+
+
+def parse_workflow_run(data: Any) -> dict[str, Any]:
+    """W4.5: the fields of a GitHub Actions run that an approval receipt is checked against."""
+    if not isinstance(data, dict):
+        raise GitHubResponseError("workflow run: not an object")
+    run_id = _field(data, "id", int, "workflow run")
+    where = f"workflow run {run_id}"
+    repo = data.get("repository") if isinstance(data.get("repository"), dict) else {}
+
+    def text(name: str) -> str:
+        value = data.get(name)
+        return value[:300] if isinstance(value, str) else ""
+
+    def login(name: str) -> str:
+        user = data.get(name)
+        value = user.get("login") if isinstance(user, dict) else None
+        return value if isinstance(value, str) and _LOGIN_RE.fullmatch(value) else ""
+    attempt = data.get("run_attempt")
+    created = text("created_at")
+    return {"id": run_id, "event": text("event"), "path": text("path"), "head_branch": text("head_branch"),
+            "created_at": created if _ISO_RE.fullmatch(created) else "",
+            "status": text("status"), "actor": login("actor"), "triggering_actor": login("triggering_actor"),
+            "run_attempt": attempt if isinstance(attempt, int) and not isinstance(attempt, bool) else 0,
+            "repository": str(repo.get("full_name", ""))[:200], "where": where}
+
+
+def _optional_text(data: Mapping[str, Any], name: str, pattern: re.Pattern[str], where: str) -> str:
+    value = data.get(name)
+    if value is None:
+        return ""
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise GitHubResponseError(f"{where}: unexpected {name}")
+    return value
+
+
+def _pull_end(data: Any, side: str, where: str) -> tuple[str, str, str]:
+    """(ref, sha, repository full name) of a PR's head or base; the repository is "" when GitHub reports
+    none (a deleted fork)."""
+    if not isinstance(data, dict):
+        raise GitHubResponseError(f"{where}: missing {side}")
+    ref, sha = _field(data, "ref", str, where), _field(data, "sha", str, where)
+    if not _REF_RE.fullmatch(ref) or not _SHA_RE.fullmatch(sha):
+        raise GitHubResponseError(f"{where}: unexpected {side} ref or sha")
+    repo = data.get("repo")
+    name = repo.get("full_name") if isinstance(repo, dict) else ""
+    if not isinstance(name, str) or name and not re.fullmatch(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}", name):
+        raise GitHubResponseError(f"{where}: unexpected {side} repository")
+    return ref, sha, name
+
+
+def parse_pull(data: Any) -> PullRequest:
+    """A validated PullRequest from a Pulls API object (list or single; only the single one says `merged`,
+    so a listed PR counts as merged when it has `merged_at`)."""
+    if not isinstance(data, dict):
+        raise GitHubResponseError("pull request: not an object")
+    number = _field(data, "number", int, "pull request")
+    where = f"pull request #{number}"
+    state = _field(data, "state", str, where)
+    if number <= 0 or state not in ("open", "closed"):
+        raise GitHubResponseError(f"{where}: invalid number or state")
+    head, head_sha, head_repo = _pull_end(data.get("head"), "head", where)
+    base, base_sha, base_repo = _pull_end(data.get("base"), "base", where)
+    merged_at = _optional_text(data, "merged_at", _ISO_RE, where)
+    merged = data.get("merged", bool(merged_at))
+    url, body = data.get("html_url") or "", data.get("body") or ""
+    if not isinstance(url, str) or url and not url.startswith("https://"):
+        raise GitHubResponseError(f"{where}: unexpected html_url")
+    if not all(isinstance(value, kind) for value, kind in ((merged, bool), (body, str),
+                                                            (data.get("draft", False), bool))):
+        raise GitHubResponseError(f"{where}: unexpected merged, draft or body")
+    merged_by = data.get("merged_by")
+    return PullRequest(number=number, head=head, base=base, title=_field(data, "title", str, where), body=body,
+                       state=state, head_sha=head_sha, head_repo=head_repo, base_repo=base_repo,
+                       draft=bool(data.get("draft", False)), merged=merged, merged_at=merged_at,
+                       merged_by=_login(merged_by, where) if merged_by else "",
+                       merge_commit_sha=_optional_text(data, "merge_commit_sha", _SHA_RE, where),
+                       author=_login(data.get("user"), where), url=url,
+                       node_id=_optional_text(data, "node_id", _NODE_ID_RE, where), id=_field(data, "id", int, where),
+                       base_sha=base_sha)
 
 
 # ---------------------------------------------------------------------------

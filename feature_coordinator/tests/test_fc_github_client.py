@@ -8,6 +8,7 @@ responses) are exercised here; the live acceptance tests are in test_fc_github_l
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import json
 import os
@@ -19,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from feature_coordinator import github_api
+from feature_coordinator import config, github_api, issues
 from feature_coordinator.config import GitHubConfig
 from feature_coordinator.errors import (
     GitHubAuthError,
@@ -300,6 +301,23 @@ def test_github_api_uses_the_shared_sanitize() -> None:
     # relocation `sanitize` is imported from feature_coordinator.redaction, so this is github_api.sanitize is
     # redaction.sanitize (not a re-export: github_api imports it for its own use).
     assert github_api.sanitize is sanitize
+
+
+def test_github_api_uses_the_moved_definitions_and_keeps_no_copy() -> None:
+    # F8.1 (Issue #115): the parsers live in issues.py, the page size in config.py and the write route in
+    # integration_authority.py. github_api imports what it uses itself; a second definition could drift apart unseen.
+    shared = ("_LOGIN_RE", "_REF_RE", "_SHA_RE", "_login", "parse_comment", "parse_issue", "parse_issue_event",
+              "parse_pull", "parse_workflow_run")
+    for name in shared:
+        assert getattr(github_api, name) is getattr(issues, name), name
+    assert github_api.PER_PAGE == config.PER_PAGE == 100
+    tree = ast.parse(Path(github_api.__file__).read_text(encoding="utf-8"))
+    defined = {node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))} | {
+        target.id for node in tree.body if isinstance(node, ast.Assign) for target in node.targets
+        if isinstance(target, ast.Name)}
+    assert "GitHubClient" in defined and "API_VERSION" in defined
+    assert not defined & {*shared, "PER_PAGE", "_ISO_RE", "_NODE_ID_RE", "_field", "_optional_text", "_pull_end",
+                          "_INTEGRATION_REPOSITORY_RE", "integration_route"}
 
 
 # -- text safety: focused regression tests (F4, Issue #110, MC4) ---------------------------------------------------

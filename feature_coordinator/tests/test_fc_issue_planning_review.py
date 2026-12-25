@@ -18,8 +18,8 @@ import yaml
 
 from feature_coordinator import plan_digest as pd
 from feature_coordinator.errors import GitHubResponseError
-from feature_coordinator.github_api import parse_comment, parse_issue_event, parse_workflow_run
 from feature_coordinator.intake import feature_id_for, load_intake
+from feature_coordinator.issues import parse_comment, parse_issue_event, parse_workflow_run
 
 from test_fc_intake import OPERATOR
 from test_fc_issue_planning import ACTION, BOT, WORKFLOW_FILE, MockApi, PlanRig, prig  # pylint: disable=unused-import

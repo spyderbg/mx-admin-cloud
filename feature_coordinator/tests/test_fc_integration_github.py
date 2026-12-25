@@ -10,7 +10,7 @@ from typing import Any, Callable
 import pytest
 
 from feature_coordinator.errors import GitHubResponseError, GitHubUnavailableError
-from feature_coordinator.github_api import ApiResponse, parse_pull
+from feature_coordinator.github_api import ApiResponse
 from feature_coordinator.integration_github import (
     SNAPSHOT_FIELDS,
     AttributionUnavailable,
@@ -31,7 +31,7 @@ from feature_coordinator.integration_github import (
     strict_pull,
 )
 from feature_coordinator.integration_objects import CommitObject, Identity
-from feature_coordinator.issues import MockIssueTracker
+from feature_coordinator.issues import MockIssueTracker, parse_pull
 
 from fc_integration_rig import BRANCH, OPERATOR, REPOSITORY, FakeGitHub, commit_node, live_client, pr_json
 

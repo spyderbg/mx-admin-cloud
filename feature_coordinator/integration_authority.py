@@ -24,7 +24,7 @@ One write is authorized under ONE policy snapshot, as close to the request as pr
      same allowed-signers content;
   4. the persisted write-ahead intent — the newest `merge-attempt`, open and never dispatched — names exactly this
      operation, PR, SHA, head, base and repository (integration_merge_schema), and the request goes to exactly the
-     ROUTE that operation has (github_api.integration_route: the snapshot's repository and, for a merge, the intent's
+     ROUTE that operation has (`integration_route` below: the snapshot's repository and, for a merge, the intent's
      PR — the client's mutable `repo_path` plays no part; the client sends to the route it was authorized for and
      nothing else);
   5. the candidate's PATHS are classified again under the snapshot (integration_paths.classify_paths — the M2/M3
@@ -77,6 +77,7 @@ import dataclasses
 import functools
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -84,7 +85,6 @@ from typing import Any, Callable, Mapping
 
 from .config import ProjectConfig, load_config
 from .errors import CoordinatorError, GitHubError, IntegrationWriteRefused
-from .github_api import integration_route
 from .integration import (
     IntegrationJob,
     IntegrationJobs,
@@ -115,9 +115,26 @@ from .integration_validate import validated_for
 from .locks import LockSet
 from .model import utc_now
 from .paths import PathPolicy
+from .redaction import sanitize
 from .store import StateStore
 
 OPERATIONS = ("create-pr", "merge")
+_INTEGRATION_REPOSITORY_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}")
+
+
+def integration_route(operation: str, repository: str, number: int | None = None) -> tuple[str, str]:
+    """The ONE (method, path) of an integration write (Codex F1, routing): built from exact values only — *repository*
+    (`owner/name`) and, for a merge, the PR *number* — never from `repo_path`, a prefix, a suffix or a query. A value
+    that is not exactly that shape is a refusal (nothing is recorded or sent)."""
+    if type(repository) is not str or not _INTEGRATION_REPOSITORY_RE.fullmatch(repository) \
+            or repository.endswith((".git", ".")):  # pylint: disable=unidiomatic-typecheck
+        raise IntegrationWriteRefused([f"an integration write needs the plain owner/name of its repository, not "
+                                       f"{sanitize(repository, 120)!r}"])
+    if operation == "create-pr" and number is None:
+        return "POST", f"repos/{repository}/pulls"
+    if operation == "merge" and type(number) is int and number > 0:  # pylint: disable=unidiomatic-typecheck
+        return "PUT", f"repos/{repository}/pulls/{number}/merge"
+    raise IntegrationWriteRefused([f"no route for the integration write {operation!r} with PR {number!r}"])
 
 
 @dataclass(frozen=True)

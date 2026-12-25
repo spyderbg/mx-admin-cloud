@@ -67,6 +67,7 @@ ROLES = ("backend", "cli", "frontend", "automation", "coordination")
 FULL_PROJECT = "full-project"
 MAX_WRITERS_PER_ROLE = 1
 SCHEMA_VERSION = 1
+PER_PAGE = 100  # items per page of every GitHub listing (fixed: not a configuration key)
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 _SEGMENT_RE = re.compile(r"^[A-Za-z0-9._*-]+$")
 

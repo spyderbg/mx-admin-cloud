@@ -24,7 +24,7 @@ merge.
     unowned_gates    (M3) the gates `integration validate` requires when the candidate changes a path that NO role owns
                      (e.g. feature_coordinator/**, root files). Gate NAMES of the existing registry (`gates`,
                      `lint_gates`), not a second registry: owned paths take their role's `github.intake.role_gates`, and
-                     every candidate takes the feature integration gates (workflow.DEFAULT_INTEGRATION_GATES). A name
+                     every candidate takes the feature integration gates (gates.DEFAULT_INTEGRATION_GATES). A name
                      that is not configured is a missing gate: validation is BLOCKED, never passed. Default:
                      coordinator-tests.
     gate_timeouts    (M3) per-gate timeouts in seconds for `integration validate`, {gate name: seconds}; a gate not

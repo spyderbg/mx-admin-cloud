@@ -21,7 +21,7 @@ module turns a proposal into the CANONICAL plan, or refuses it, by deterministic
   * gates: every role's intake gates are REQUIRED and always present, first and in their configured
     order (as for `/worker approve`); a plan may add configured gates (after them, in configuration
     order), never remove one. The integration gates are the
-    coordinator's (workflow.DEFAULT_INTEGRATION_GATES).
+    coordinator's (gates.DEFAULT_INTEGRATION_GATES).
 
 The canonical plan (`PLAN_SCHEMA`, plan_digest.py) carries the repository, the Issue identity,
 the Issue's spec digest at planning time, the plan VERSION, the feature and the tasks; its
@@ -68,7 +68,7 @@ MAX_PATHS = 20
 PROPOSAL_KEYS = frozenset({"feature", "tasks", "attention"})
 FEATURE_KEYS = frozenset({"title", "summary", "acceptance_criteria"})
 TASK_KEYS = frozenset({"id", "title", "role", "instructions", "acceptance_criteria", "paths", "depends_on", "gates"})
-INTEGRATION_GATES = ("contract-check", "docs-check")  # = workflow.DEFAULT_INTEGRATION_GATES (a test enforces it)
+INTEGRATION_GATES = ("contract-check", "docs-check")  # = gates.DEFAULT_INTEGRATION_GATES (a test enforces it)
 
 
 # ---------------------------------------------------------------------------

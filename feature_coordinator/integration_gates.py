@@ -7,7 +7,7 @@ Which gates (gate_plan) — from the EXISTING configuration only; there is no se
     task of the role must pass (W4.3.1). A role without gates there is a MISSING gate (`role:<name>`);
   * a changed path that no role owns (`feature_coordinator/**`, the repository root, an approval-required path without
     a role): the gates named by `github.integration.unowned_gates` (default `coordinator-tests`);
-  * always: the feature integration gates (workflow.DEFAULT_INTEGRATION_GATES — `contract-check`, `docs-check`), the
+  * always: the feature integration gates (gates.DEFAULT_INTEGRATION_GATES — `contract-check`, `docs-check`), the
     combined checks every feature integration runs.
 
 Every name resolves through the gate registry (`gates`, `lint_gates`); a name that is not configured is MISSING and a
@@ -56,12 +56,11 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .config import ProjectConfig
 from .errors import CoordinatorError, GitOperationError
-from .gates import GateContext, SandboxedGateRunner, gate_cwd
+from .gates import DEFAULT_INTEGRATION_GATES, GateContext, SandboxedGateRunner, gate_cwd
 from .integration_schema import GATE_STATUS_RESULT, clean_text, evidence_digest
 from .lint_baseline import PYLINT_ARGS, changed_python_files
 from .model import EXIT_BLOCKED, GateResult, utc_now
 from .sandbox import Bind, SandboxUnavailableError
-from .workflow import DEFAULT_INTEGRATION_GATES
 
 UNOWNED = "unowned"            # required_by: a changed path no role owns
 INTEGRATION = "integration"    # required_by: the feature integration gates

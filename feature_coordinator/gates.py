@@ -31,6 +31,7 @@ from .sandbox import Bind, SandboxBuilder, SandboxUnavailableError, check_bwrap,
 from .supervisor import supervise
 
 COMPONENT_PREFIXES = ("backend-", "cli-", "frontend-")
+DEFAULT_INTEGRATION_GATES = ("contract-check", "docs-check")
 GATE_ENV = {"CI": "1", "NO_COLOR": "1", "npm_config_update_notifier": "false", "npm_config_fund": "false",
             "PYTHONDONTWRITEBYTECODE": "1"}
 
