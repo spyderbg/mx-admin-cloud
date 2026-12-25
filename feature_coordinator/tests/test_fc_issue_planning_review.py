@@ -17,7 +17,8 @@ import pytest
 import yaml
 
 from feature_coordinator import plan_digest as pd
-from feature_coordinator.github_api import parse_comment, parse_workflow_run
+from feature_coordinator.errors import GitHubResponseError
+from feature_coordinator.github_api import parse_comment, parse_issue_event, parse_workflow_run
 from feature_coordinator.intake import feature_id_for, load_intake
 
 from test_fc_intake import OPERATOR
@@ -274,6 +275,34 @@ def test_one_run_cannot_authorize_approvals_of_two_issues(prig: PlanRig) -> None
     report = prig.poll()
     assert len(report.approved) == 1, report.lines()
     assert any(f"workflow run {run_id} already authorized the approval of #" in r["reason"] for r in report.rejected)
+
+
+def test_an_issue_event_names_its_actor_and_label_only_when_they_are_valid() -> None:
+    # F8.1 (Issue #115): an event's actor decides whether its approval label counts.
+    event = {"id": 7, "event": "labeled", "created_at": "2026-11-04T10:00:00Z", "actor": {"login": OPERATOR},
+             "label": {"name": APPROVE}}
+    parsed = parse_issue_event(event)
+    assert (parsed.id, parsed.event, parsed.actor, parsed.label) == (7, "labeled", OPERATOR, APPROVE)
+    assert parsed.created_at == "2026-11-04T10:00:00Z"
+    for actor in (None, {}, {"login": 5}, {"login": "bad login"}, {"login": f"{OPERATOR}\n"}):
+        assert parse_issue_event({**event, "actor": actor}).actor == ""
+    for label in (None, {}, {"name": 5}, {"name": "x" * 101}):
+        assert parse_issue_event({**event, "label": label}).label == ""
+    for broken in ([], {**event, "id": "7"}, {**event, "event": None}, {**event, "created_at": "yesterday"}):
+        with pytest.raises(GitHubResponseError):
+            parse_issue_event(broken)
+
+
+def test_an_approval_run_or_comment_with_an_invalid_field_claims_nothing() -> None:
+    # F8.1 (Issue #115): the run's actors and attempt, and the comment's time, are part of an approval receipt.
+    run = parse_workflow_run({"id": 9, "run_attempt": True, "actor": {"login": "bad login"},
+                              "triggering_actor": {"login": f"{OPERATOR}\n"}})
+    assert (run["run_attempt"], run["actor"], run["triggering_actor"]) == (0, "", "")
+    run = parse_workflow_run({"id": 9, "run_attempt": 2, "actor": {"login": BOT},
+                              "triggering_actor": {"login": OPERATOR}})
+    assert (run["run_attempt"], run["actor"], run["triggering_actor"]) == (2, BOT, OPERATOR)
+    with pytest.raises(GitHubResponseError):
+        parse_comment({"id": 5, "user": {"login": BOT}, "body": "x", "created_at": "yesterday"})
 
 
 def test_the_live_adapter_reads_edit_and_creation_times() -> None:

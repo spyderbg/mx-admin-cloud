@@ -195,6 +195,17 @@ def test_integration_requires_everything_verified_and_a_clean_checkout(coord: Fe
     assert coord.integrate(feature.id).state is FeatureState.REVIEW
 
 
+def test_the_default_integration_gates_run_in_their_fixed_order(repo: Path, state_dir: Path) -> None:
+    # F8.1 (Issue #115): the names are literals, not the constant, so a dropped or reordered default gate fails here.
+    gates = RecordingGates()
+    coord = build_coordinator(repo, state_dir, scripts=DEMO_SCRIPTS, gates=gates)
+    feature_id = _verified_feature(coord)
+    gates.calls.clear()
+    evidence = coord.integrate(feature_id).integration_evidence
+    assert gates.calls == ["contract-check", "docs-check"]
+    assert evidence is not None and [gate.gate for gate in evidence.gates] == ["contract-check", "docs-check"]
+
+
 def test_single_pr_needs_approval_and_done_needs_a_merge(coord: FeatureCoordinator) -> None:
     feature_id = _verified_feature(coord)
     feature = coord.integrate(feature_id)

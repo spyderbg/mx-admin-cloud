@@ -257,6 +257,14 @@ def test_f1_integration_route_is_built_from_exact_values_only():
         integration_route("delete", REPOSITORY)
 
 
+@pytest.mark.parametrize("repository", ["o/..", "o/.", "o/r."])
+def test_a_repository_name_that_ends_in_a_dot_has_no_route(repository: str):
+    """F8.1 (Issue #115): `o/..` would make the path climb out of `repos/{owner}/{name}`."""
+    for operation, number in (("create-pr", None), ("merge", 101)):
+        with pytest.raises(IntegrationWriteRefused, match="plain owner/name"):
+            integration_route(operation, repository, number)
+
+
 DISGUISED = ["repos/o/r/pulls?", "repos/o/r/pulls#", "REPOS/o/r/PULLS?", "repos//o/r//pulls?", "repos/o%2Fr/pulls?",
              "repos/o/r/x/../pulls?", "repos/o/r/pulls/?", "repos/o/r/%70ulls?",
              "https://api.github.com/repos/o/r/pulls?"]
