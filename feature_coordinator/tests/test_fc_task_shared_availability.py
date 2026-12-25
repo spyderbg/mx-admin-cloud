@@ -26,7 +26,7 @@ from feature_coordinator.model import TaskState
 from feature_coordinator.native_backend import NativeCliRunner
 from feature_coordinator.operations import build_runners
 from feature_coordinator.runners import RunResult
-from feature_coordinator.service import LAUNCH_TAG_ENV
+from feature_coordinator.service import LAUNCH_TAG_ENV, begin_launch
 from feature_coordinator.store import StateStore
 from feature_coordinator.subscription_availability import (
     AVAILABLE, COOLING, PROBE_DUE, PROBING, observation, observation_id, view,
@@ -43,7 +43,6 @@ from feature_coordinator.task_availability import (
     settled_hook,
 )
 from feature_coordinator.task_budget import DEFERRAL, DEFERRED, PROGRESS, WORKSPACE, deferral_exemption_problem
-from feature_coordinator.task_launch import begin_launch
 from feature_coordinator.worker import FeatureWorker
 from feature_coordinator.workflow import FeatureSpec, TaskSpec
 
@@ -300,7 +299,7 @@ def test_the_definitive_gate_defers_before_anything_is_counted(repo: Path, state
     store = rig.coord.store
     rig.activate(TaskSpec("api", "backend", "API"))
     counted: list[str] = []
-    monkeypatch.setattr("feature_coordinator.task_launch.count_launch",
+    monkeypatch.setattr("feature_coordinator.service.count_launch",
                         lambda _store, task, _per: counted.append(task.id) or True)
     identity = account_identity({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
                                  **DEFAULT_ACCOUNT})
@@ -400,7 +399,7 @@ def test_a_probe_reserved_for_a_launch_its_repair_attempt_refuses_is_released(
     identity = account_identity({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
                                  **DEFAULT_ACCOUNT})
     head = rig.coord.git.rev_parse("refs/heads/feature/w4")
-    monkeypatch.setattr("feature_coordinator.task_launch.count_launch", lambda *_a: False)  # ended or used up meanwhile
+    monkeypatch.setattr("feature_coordinator.service.count_launch", lambda *_a: False)  # ended or used up meanwhile
     assert begin_launch(rig.coord, rig.task(TASK), head, instance="deadbeef0001", worker_id="w", per_attempt=2,
                         identity=identity, now=T0) is None
     assert state(store, scope, T0) == PROBE_DUE and store.load_record("scheduling", TASK) is None  # nothing counted
