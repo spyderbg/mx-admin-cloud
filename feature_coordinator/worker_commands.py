@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import ProjectConfig
+from .gates import DEFAULT_INTEGRATION_GATES
 from .model import validate_dag, utc_now
 from .statedir import ensure_state_dir, resolve_state_dir
-from .workflow import DEFAULT_INTEGRATION_GATES
 from .workspace import workspace_problems
 
 # The documented example configuration (as in cli.py; not imported from there to avoid a cycle).

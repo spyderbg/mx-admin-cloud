@@ -29,8 +29,8 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 from urllib.parse import quote, urlencode
 
+from .config import PER_PAGE
 from .errors import GitHubError, GitHubResponseError
-from .github_api import PER_PAGE
 from .integration import IntegrationJob
 from .integration_schema import clean_text
 from .integration_github import strict_pages

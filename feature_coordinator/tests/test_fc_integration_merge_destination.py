@@ -3,7 +3,7 @@
 The write boundary authorized the approved repository and PR, but the client sent the request to `{repo_path}/…` — a
 public, mutable field. `client.repo_path = "repos/unapproved/target"` sent the PR creation and the merge to another
 repository; `client.repo_path = "repos/<approved>/pulls/555/merge?unused="` merged PR #555 into `release` although the
-signed approval authorized PR #101 into `dev`. Now github_api.integration_route builds the one method and path of a
+signed approval authorized PR #101 into `dev`. Now integration_route builds the one method and path of a
 write from exact values (the configured repository and, for a merge, the PR number) — `repo_path` plays no part —, the
 boundary compares it with the route it derives from the anchored configuration and the recorded intent before it
 records anything, and the request core sends exactly the authorized request and nothing else.
@@ -18,14 +18,16 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from feature_coordinator import github_api, integration_authority
 from feature_coordinator.errors import IntegrationWriteRefused, PullRequestPolicyError
-from feature_coordinator.github_api import GitHubClient, integration_route
-from feature_coordinator.integration_authority import IntegrationWriteAuthority
+from feature_coordinator.github_api import GitHubClient
+from feature_coordinator.integration_authority import IntegrationWriteAuthority, integration_route
 from feature_coordinator.issue_sync import SimulatedCrash
 
 from fc_integration_merge_rig import FakeMergeGitHub, anchors_for, bare, merge
@@ -255,6 +257,31 @@ def test_f1_integration_route_is_built_from_exact_values_only():
         integration_route("create-pr", REPOSITORY, 101)
     with pytest.raises(IntegrationWriteRefused):
         integration_route("delete", REPOSITORY)
+
+
+@pytest.mark.parametrize("repository", ["o/..", "o/.", "o/r."])
+def test_a_repository_name_that_ends_in_a_dot_has_no_route(repository: str):
+    """F8.1 (Issue #115): `o/..` would make the path climb out of `repos/{owner}/{name}`."""
+    for operation, number in (("create-pr", None), ("merge", 101)):
+        with pytest.raises(IntegrationWriteRefused, match="plain owner/name"):
+            integration_route(operation, repository, number)
+
+
+@pytest.mark.parametrize("action", ACTIONS)
+def test_the_client_and_the_boundary_build_the_route_with_the_same_function(
+        rrig: Rig, launchers: Any, github_origin: Path, monkeypatch: pytest.MonkeyPatch, action: str):
+    """F8.1 (Issue #115): integration_authority.integration_route is the only route source. The client calls it before
+    the authorization and the boundary calls it for its own comparison; github_api has no copy of its own."""
+    job, fake, intent = intent_open(rrig, launchers, github_origin, action)
+    sent, callers = outgoing(fake), []
+
+    def spy(*args: Any) -> tuple[str, str]:
+        callers.append(sys._getframe(1).f_globals["__name__"].rpartition(".")[2])
+        return integration_route(*args)
+    monkeypatch.setattr(integration_authority, "integration_route", spy)
+    send(rrig, job, intent, action)
+    assert callers[0] == "github_api" and set(callers[1:]) == {"integration_authority"}
+    assert sent == [expected(job, action)] and not hasattr(github_api, "integration_route")
 
 
 DISGUISED = ["repos/o/r/pulls?", "repos/o/r/pulls#", "REPOS/o/r/PULLS?", "repos//o/r//pulls?", "repos/o%2Fr/pulls?",

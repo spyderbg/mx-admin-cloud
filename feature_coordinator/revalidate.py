@@ -57,6 +57,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Iterable, Mapping, NoReturn
 
 from .errors import CoordinatorError, GitHubNotFoundError, SimulatedCrash, StateDirError, WritersActiveError
+from .gates import DEFAULT_INTEGRATION_GATES
 from .intake import IntakeRecord, issue_problem, known_problem, load_intake
 from .issues import PullRequest
 from .model import Evidence, Feature, FeatureState, PullRequestCandidate, Task, TaskState, utc_now
@@ -64,7 +65,6 @@ from .publish import PullRequestPublisher
 from .redaction import sanitize
 from .review import ReviewRunner, invalidate_superseded, load_review
 from .review_process import attempt_processes
-from .workflow import DEFAULT_INTEGRATION_GATES
 
 REVALIDATION_SCHEMA = 1
 ATTEMPT_STATUSES = ("running", "validated", "failed", "stale", "refused", "deferred", "interrupted")

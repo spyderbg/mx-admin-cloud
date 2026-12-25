@@ -40,10 +40,10 @@ from feature_coordinator.errors import (
     ScopeViolationError,
 )
 from feature_coordinator.gitops import GitCoordinator
-from feature_coordinator.github_api import parse_pull
 from feature_coordinator.intake import feature_id_for, load_intake
 from feature_coordinator.intake_poll import IntakePoller
 from feature_coordinator.issue_sync import SimulatedCrash
+from feature_coordinator.issues import parse_pull
 from feature_coordinator.model import Feature, FeatureState, PullRequestCandidate, TaskState
 from feature_coordinator.publish import PullRequestPublisher, github_repository_of
 from feature_coordinator.statedir import ensure_state_dir

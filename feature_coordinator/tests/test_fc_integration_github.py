@@ -5,12 +5,12 @@ the REAL GitHubClient over a scripted transport. No network, no GitHub."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 
 from feature_coordinator.errors import GitHubResponseError, GitHubUnavailableError
-from feature_coordinator.github_api import ApiResponse, parse_pull
+from feature_coordinator.github_api import ApiResponse
 from feature_coordinator.integration_github import (
     SNAPSHOT_FIELDS,
     AttributionUnavailable,
@@ -31,7 +31,7 @@ from feature_coordinator.integration_github import (
     strict_pull,
 )
 from feature_coordinator.integration_objects import CommitObject, Identity
-from feature_coordinator.issues import MockIssueTracker
+from feature_coordinator.issues import MockIssueTracker, parse_pull
 
 from fc_integration_rig import BRANCH, OPERATOR, REPOSITORY, FakeGitHub, commit_node, live_client, pr_json
 
@@ -167,6 +167,29 @@ def pr(number: int, **fields: Any) -> Any:
     return parse_pull(pr_json(number, **{"head_sha": SHA, **fields}))
 
 
+@pytest.mark.parametrize("sha", ["A" * 40, "a" * 39 + "F"])
+@pytest.mark.parametrize("where", ["head", "base", "merge_commit_sha"])
+def test_a_commit_sha_with_an_uppercase_letter_is_refused(where: str, sha: str):
+    """F8.1 (Issue #115): a SHA is compared as text with Git's lowercase form, so no other case is accepted."""
+    data = pr_json(1, head_sha=SHA)
+    if where == "merge_commit_sha":
+        data[where] = sha
+    else:
+        data[where]["sha"] = sha
+    with pytest.raises(GitHubResponseError):
+        parse_pull(data)
+
+
+@pytest.mark.parametrize("change", [
+    {"merged_at": "2026-11-01T00:00:00"}, {"head": None}, {"base": "dev"},
+    {"base": {"ref": "dev", "sha": "b" * 40, "repo": {"full_name": f"{REPOSITORY}/pulls"}}},
+], ids=["time-without-zone", "no-head", "base-is-text", "repository-with-more-path"])
+def test_a_pull_request_with_an_incomplete_or_overlong_field_is_refused(change: dict[str, Any]):
+    """F8.1 (Issue #115): refused, never read as an empty or shortened value."""
+    with pytest.raises(GitHubResponseError):
+        parse_pull({**pr_json(1, head_sha=SHA), **change})
+
+
 def test_candidates_are_the_union_of_branch_and_sha_matches_deduplicated():
     prs = [pr(1), pr(2, head_sha="b" * 40), pr(3, head_ref="other"), pr(4, head_ref="x", head_sha="c" * 40),
            pr(5, head_repo="SpyderBG/MX-Admin-Cloud", head_sha="d" * 40), pr(6, head_repo=None, head_ref="gone"),
@@ -179,23 +202,26 @@ FACTS = {"repository": REPOSITORY, "source_repo": REPOSITORY, "source_ref": BRAN
          "base_ref": "dev"}
 
 
-@pytest.mark.parametrize(("candidates", "recorded", "result", "match"), [
-    ([], None, "none", ""),
-    ([pr(1)], None, "reuse", ""),
-    ([pr(1, draft=True)], 1, "reuse", ""),
-    ([pr(1)], 2, "refused", "recorded at intake is not a candidate"),
-    ([pr(1, state="closed")], None, "refused", "it is closed"),
-    ([pr(1, merged=True)], None, "refused", "it is merged"),
-    ([pr(1, base="main")], None, "refused", "targets"),
-    ([pr(1, base_repo="someone/upstream")], None, "refused", "targets"),
-    ([pr(1, head_sha="f" * 40)], None, "refused", "not source_sha"),
-    ([pr(1, head_repo="someone/fork")], None, "refused", "head repository"),
-    ([pr(1), pr(2, head_ref="copy")], None, "refused", "more than one candidate"),
-    ([], 3, "refused", "no longer a candidate"),
+# The cases are built when the test runs, not at import: a parser that refuses one fails this test, not the
+# collection (F8.1, Issue #115).
+@pytest.mark.parametrize(("make_candidates", "recorded", "result", "match"), [
+    (lambda: [], None, "none", ""),
+    (lambda: [pr(1)], None, "reuse", ""),
+    (lambda: [pr(1, draft=True)], 1, "reuse", ""),
+    (lambda: [pr(1)], 2, "refused", "recorded at intake is not a candidate"),
+    (lambda: [pr(1, state="closed")], None, "refused", "it is closed"),
+    (lambda: [pr(1, merged=True)], None, "refused", "it is merged"),
+    (lambda: [pr(1, base="main")], None, "refused", "targets"),
+    (lambda: [pr(1, base_repo="someone/upstream")], None, "refused", "targets"),
+    (lambda: [pr(1, head_sha="f" * 40)], None, "refused", "not source_sha"),
+    (lambda: [pr(1, head_repo="someone/fork")], None, "refused", "head repository"),
+    (lambda: [pr(1), pr(2, head_ref="copy")], None, "refused", "more than one candidate"),
+    (lambda: [], 3, "refused", "no longer a candidate"),
 ], ids=["none", "reuse", "reuse-recorded-draft", "recorded-mismatch", "closed", "merged", "other-base",
         "other-base-repo", "moved-head", "fork", "two", "recorded-vanished"])
-def test_the_reuse_rules_are_exactly_the_design_rules(candidates: list[Any], recorded: int | None, result: str,
-                                                      match: str):
+def test_the_reuse_rules_are_exactly_the_design_rules(make_candidates: Callable[[], list[Any]], recorded: int | None,
+                                                      result: str, match: str):
+    candidates = make_candidates()
     decision = decide_reuse(candidates, recorded_number=recorded, **FACTS)
     assert decision.result == result
     assert decision.number == (candidates[0].number if result == "reuse" else None)

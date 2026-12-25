@@ -117,7 +117,7 @@ from .model import (
 from .paths import PathPolicy, ScopedWorkspace
 from .redaction import redact_secrets, sanitize
 from .repair_record import repair_brief
-from .gates import GateContext, SandboxedGateRunner
+from .gates import DEFAULT_INTEGRATION_GATES, GateContext, SandboxedGateRunner
 from .launchers import run_context
 from .native_hardening import inert_launcher_anchor
 from .runners import RunRequest, RunResult, Runner
@@ -132,7 +132,6 @@ from .workspace_hold import abandon_execution, finish_execution, guard_before_ru
 # A gate runner gets the gate name and a GateContext and returns a GateResult (or an exit code).
 GateRunner = Callable[[str, GateContext], "GateResult | int"]
 ACTIVE_FEATURE_STATES = (FeatureState.ACTIVE, FeatureState.INTEGRATION, FeatureState.REVIEW)
-DEFAULT_INTEGRATION_GATES = ("contract-check", "docs-check")
 CONTRACT_GATES = ("contract-check", "backend-tests")
 CANCEL_FLAG = "cancel-{task}"
 

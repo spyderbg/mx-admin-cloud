@@ -29,6 +29,7 @@ from feature_coordinator.cli import EXAMPLE_CONFIG
 from feature_coordinator.cli import main as cli_main
 from feature_coordinator.config import GitHubPlanningConfig, config_from_mapping, default_config
 from feature_coordinator.errors import ClaimError, ConfigError, TrackerError
+from feature_coordinator.gates import DEFAULT_INTEGRATION_GATES
 from feature_coordinator.intake import IntakeRecord, feature_id_for, load_intake, spec_digest
 from feature_coordinator.intake_poll import IntakePoller
 from feature_coordinator.issue_sync import SimulatedCrash
@@ -41,7 +42,6 @@ from feature_coordinator.launchers import RunnerProbe
 from feature_coordinator.providers import ProviderKind
 from feature_coordinator.runners import FileEdit
 from feature_coordinator.supervisor import Supervision
-from feature_coordinator.workflow import DEFAULT_INTEGRATION_GATES
 
 from test_fc_intake import BODY, OPERATOR, TITLE, Rig, intake_config
 from test_fc_project_sync import values
