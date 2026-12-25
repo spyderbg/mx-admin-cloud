@@ -483,7 +483,7 @@ M4 is the design's milestone 4 (§8.5, phase P4): the independent AI review of t
 | --- | --- | --- |
 | Subscription login, no API key | `reviewer.ClaudeCodeReviewer` (native allowlist environment, `claude auth status` must report claude.ai, post-run stream checks, `apiKeySource: none`, model family) | — |
 | Process supervision | `review_process` (request/result files, process TAG, `attempt_processes`, `stop_attempt`, `run_exec`), the supervisor's deadline and cancellation | `run_exec(…, refusal=)`: the caller may decide who may run; default unchanged (`github.review.enabled`) |
-| Provider/model selection and eligibility | `github.review` (provider, model, independence, timeout, attempts, limits) | `review_config.reviewer_problem()` extracted from `validate_review` (same messages); M4 checks it at use time |
+| Provider/model selection and eligibility | `github.review` (provider, model, independence, timeout, attempts, limits) | `config.reviewer_problem()` extracted from `validate_review` (same messages); M4 checks it at use time |
 | Independence modes | `prefer` / `require` (§34) | — |
 | Structured output, validation, outcome | `review_result.review_schema`, `validate_output`, `decide` | — |
 | Prompt sanitization, confidentiality | `review_context` (change list, `content_guard`, withheld files, `clean`, per-field guard, nonce fences, conventions from the base, final boundary check, `max_diff_characters`) | its readers accept a callable Git reader besides the checkout path (`Root`), so they read the candidate repository |

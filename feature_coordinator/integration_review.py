@@ -17,7 +17,7 @@ Order of one run:
      resume or decide); AWAITING_MERGE_APPROVAL / NEEDS_REPAIR report their decision (a repeated review re-verifies
      and reuses it — nothing runs again — unless the current independence policy refuses it). Its effective inspect
      approval is valid NOW (signature, operator, expiry) and is the one the candidate was built under — else
-     `no-approval`, also for a dry run. The reviewer is eligible (review_config.reviewer_problem).
+     `no-approval`, also for a dry run. The reviewer is eligible (config.reviewer_problem).
   1. with --apply: `locks/integration-<job>.lock` (shared with inspect and validate; non-blocking: a concurrent run is
      refused). Without --apply (default) everything runs read-only (the candidate is rebuilt in a temporary repository),
      no reviewer runs and the report says what --apply would do.
@@ -83,7 +83,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, NoReturn
 
-from .config import ProjectConfig
+from .config import ProjectConfig, reviewer_problem
 from .errors import CoordinatorError, GitHubError, GitHubNotFoundError, LockBusyError, SimulatedCrash
 from .integration import (
     JOB_TRANSITIONS,
@@ -122,7 +122,6 @@ from .integration_schema import (
 from .integration_validate import IntegrationValidator, current_plan_sha256, validated_for
 from .locks import FileLock
 from .model import utc_now
-from .review_config import reviewer_problem
 from .review_context import ReviewContext
 from .review_process import attempt_processes
 from .supervisor import stop_requested

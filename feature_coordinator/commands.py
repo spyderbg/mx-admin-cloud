@@ -8,9 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from .broker import ROUTES, configured_credential
-from .broker_config import ignored_settings
 from .gitsafe import run_git
-from .config import ProjectConfig
+from .config import ProjectConfig, ignored_settings
 from .errors import BrokerUnavailableError, CoordinatorError
 from .gates import GateContext, SandboxedGateRunner, gate_cwd
 from .launchers import LAUNCHERS, missing_dependencies, probe_runner, version_floor_error

@@ -24,14 +24,13 @@ from feature_coordinator import service as service_module
 from feature_coordinator.autonomy import CRITICAL, Outcome, load_scheduling, write_control
 from feature_coordinator.cli import EXAMPLE_CONFIG
 from feature_coordinator.cli import main as cli_main
-from feature_coordinator.config import config_from_mapping, default_config
+from feature_coordinator.config import GitHubRepairConfig, config_from_mapping, default_config
 from feature_coordinator.errors import ConfigError, CoordinatorError
 from feature_coordinator.intake import load_intake
 from feature_coordinator.issue_sync import SimulatedCrash
 from feature_coordinator.issues import MockIssueTracker
 from feature_coordinator.model import FeatureState, Task, TaskState
 from feature_coordinator.repair import NEEDS_ATTENTION, RepairStep, abandon, launch_refusal
-from feature_coordinator.repair_config import GitHubRepairConfig
 from feature_coordinator.repair_record import load_repair, repair_brief, repairing_features
 from feature_coordinator.revalidate import load_revalidation
 from feature_coordinator.review import load_review, review_evidence
@@ -163,6 +162,19 @@ def test_the_repair_configuration_is_validated(change: dict, message: str) -> No
     data["github"]["repair"].update(change)
     with pytest.raises(ConfigError, match=message):
         config_from_mapping(data)
+
+
+@pytest.mark.parametrize("key, low, high", [
+    ("max_attempts", 1, 2), ("max_launches_per_attempt", 1, 2), ("poll_interval_seconds", 10, 3600)])
+def test_the_repair_bounds_are_exact(key: str, low: int, high: int) -> None:
+    data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
+    for value in (low, high):
+        data["github"]["repair"][key] = value
+        assert getattr(config_from_mapping(data).github.repair, key) == value
+    for value in (low - 1, high + 1):
+        data["github"]["repair"][key] = value
+        with pytest.raises(ConfigError, match=rf"^github\.repair\.{key} must be {low}\.\.{high}$"):
+            config_from_mapping(data)
 
 
 def test_repair_needs_the_ai_review() -> None:

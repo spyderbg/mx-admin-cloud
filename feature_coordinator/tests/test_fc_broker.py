@@ -343,6 +343,26 @@ def test_broker_configuration_is_validated(config: ProjectConfig) -> None:
             dataclasses.replace(config, broker=dataclasses.replace(config.broker, **change))
 
 
+def test_the_broker_limits_and_key_paths_are_exact(config: ProjectConfig) -> None:
+    def broker(**change) -> BrokerConfig:
+        return dataclasses.replace(config, broker=dataclasses.replace(config.broker, **change)).broker
+    keys = {"claude": "/run/keys/claude", "codex": "/run/keys/codex"}
+    assert broker(credential_source="api-key-file", api_key_files=keys).api_key_files == keys
+    for path in ("/run/../keys/claude", "/run/keys/..", "/run/keys\x00", ""):
+        with pytest.raises(ConfigError, match=r"broker\.api_key_files\['claude'\] must be an absolute host path"):
+            broker(credential_source="api-key-file", api_key_files={"claude": path})
+    limits = broker(max_request_bytes=256 * 1024 * 1024, max_concurrent_requests=64)
+    assert (limits.max_request_bytes, limits.max_concurrent_requests) == (256 * 1024 * 1024, 64)
+    for change in ({"max_request_bytes": 256 * 1024 * 1024 + 1}, {"max_concurrent_requests": 65}):
+        with pytest.raises(ConfigError, match="capped at 256 MiB and max_concurrent_requests at 64"):
+            broker(**change)
+    for name in ("max_request_bytes", "max_response_bytes", "upstream_idle_timeout_seconds", "max_request_seconds",
+                 "max_requests_per_run", "max_concurrent_requests", "handshake_timeout_seconds"):
+        assert getattr(broker(**{name: 1}), name) == 1
+        with pytest.raises(ConfigError, match=f"broker.{name} must be positive"):
+            broker(**{name: 0})
+
+
 def test_yaml_broker_section_rejects_inline_secrets(config: ProjectConfig) -> None:
     import yaml  # pylint: disable=import-outside-toplevel
     from feature_coordinator.cli import EXAMPLE_CONFIG  # pylint: disable=import-outside-toplevel

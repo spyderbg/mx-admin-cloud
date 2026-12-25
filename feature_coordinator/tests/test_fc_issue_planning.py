@@ -748,6 +748,40 @@ def test_the_planning_configuration_is_validated(change: dict, message: str) -> 
         config_from_mapping(data)
 
 
+@pytest.mark.parametrize("key, low, high", [
+    ("timeout_seconds", 60, 3600), ("max_attempts", 1, 3), ("max_tasks", 1, len(default_config().roles)),
+    ("max_instructions_characters", 500, 20000), ("receipt_wait_seconds", 60, 86400),
+    ("max_conventions_characters", 0, 20000), ("subscription_max_rechecks", 1, 200),
+    ("subscription_max_wait_seconds", 3600, 691200),
+])
+def test_the_planning_bounds_are_exact(key: str, low: int, high: int) -> None:
+    for value in (low, high):
+        assert getattr(planning_config(**{key: value}).github.planning, key) == value
+    for value in (low - 1, high + 1):
+        with pytest.raises(ConfigError, match=rf"^github\.planning\.{key} must be {low}\.\.{high}"):
+            planning_config(**{key: value})
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"provider": "nobody"}, "provider: unknown provider 'nobody'"),
+    ({"model": "gpt-5"}, "model"),
+    ({"receipt_author": "github-actions[bot]x"}, "receipt_author must be a GitHub App bot login"),
+    ({"receipt_author": "github-actions[bot]\n"}, "receipt_author must be a GitHub App bot login"),
+    ({"receipt_workflow": ".github/workflows/../x.yml"}, "receipt_workflow must be a file under"),
+    ({"receipt_workflow": ".github/workflows/x.yml.sh"}, "receipt_workflow must be a file under"),
+    ({"receipt_workflow": ".github/workflows/x.yml\n"}, "receipt_workflow must be a file under"),
+    ({"conventions_files": ("docs/../../etc/passwd",)}, "conventions_files must name repository files"),
+    ({"conventions_files": ("/etc/passwd",)}, "conventions_files must name repository files"),
+    ({"conventions_files": ("AGENTS.md\n",)}, "conventions_files must name repository files"),
+])
+def test_the_planning_configuration_names_only_what_it_may_trust(change: dict, message: str) -> None:
+    with pytest.raises(ConfigError, match=message):
+        planning_config(**change)
+    accepted = planning_config(conventions_files=("docs/CONVENTIONS.md",), receipt_author="my-app[bot]",
+                               receipt_workflow=".github/workflows/labels.yaml").github.planning
+    assert accepted.conventions_files == ("docs/CONVENTIONS.md",) and accepted.receipt_author == "my-app[bot]"
+
+
 # -- 11. forged or unauthorized evidence ------------------------------------------------------------------------------
 
 def _repo_change(payload: dict) -> None:

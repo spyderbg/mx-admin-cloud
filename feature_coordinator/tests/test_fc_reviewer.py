@@ -1,5 +1,5 @@
 """W4.6.1 (R1): the reviewer itself — Claude Code without tools (reviewer.py), the deterministic validation and
-outcome rules (review_result.py), the `github.review` configuration (review_config.py) and the context helpers
+outcome rules (review_result.py), the `github.review` configuration (config.py) and the context helpers
 (review_context.py). A fake supervisor stands in for the CLI: no model, no network."""
 
 # pylint: disable=missing-function-docstring,redefined-outer-name
@@ -17,14 +17,13 @@ import pytest
 import yaml
 
 from feature_coordinator.cli import EXAMPLE_CONFIG
-from feature_coordinator.config import config_from_mapping, default_config
+from feature_coordinator.config import GitHubReviewConfig, config_from_mapping, default_config
 from feature_coordinator.errors import ConfigError
 from feature_coordinator.intake import IntakeRecord
 from feature_coordinator.launchers import RunnerProbe
 from feature_coordinator.model import Feature, Task
 from feature_coordinator.native_backend import SubscriptionCheck
 from feature_coordinator.providers import ProviderKind
-from feature_coordinator.review_config import GitHubReviewConfig
 from feature_coordinator.review_context import (
     build_context,
     changed_files,
@@ -109,6 +108,22 @@ def test_the_review_configuration_is_strict(change: dict[str, Any], message: str
     data["github"]["review"].update(change)
     with pytest.raises(ConfigError, match=message):
         config_from_mapping(data)
+
+
+@pytest.mark.parametrize(("key", "low", "high"), [
+    ("timeout_seconds", 60, 1800), ("max_attempts", 1, 3), ("unavailable_wait_seconds", 60, 86400),
+    ("max_diff_characters", 1000, 400000), ("max_findings", 1, 100), ("poll_interval_seconds", 10, 3600),
+    ("subscription_max_wait_seconds", 3600, 691200), ("subscription_max_rechecks", 1, 200),
+])
+def test_the_review_bounds_are_exact(key: str, low: int, high: int) -> None:
+    data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
+    for value in (low, high):
+        data["github"]["review"][key] = value
+        assert getattr(config_from_mapping(data).github.review, key) == value
+    for value in (low - 1, high + 1):
+        data["github"]["review"][key] = value
+        with pytest.raises(ConfigError, match=rf"^github\.review\.{key} must be {low}\.\.{high}$"):
+            config_from_mapping(data)
 
 
 def test_enabling_the_review_needs_intake_and_publication() -> None:

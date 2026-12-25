@@ -594,7 +594,7 @@ A resumed request produces exactly one plan version and one plan comment, with t
 
 ## 13. Independent AI review of the Draft PR (W4.6.1, R1 and R2)
 
-> Status: **R1 (operator-started) merged; R2 (started by the Worker service, §13.7) implemented and tested offline only** (mock GitHub, fake reviewers and fake reviewer processes, disposable repositories; no model call). Not activated: `github.review.enabled` defaults **false**. Code: `feature_coordinator/review.py` (binding, records, comments), `review_context.py` (the reviewer's input), `reviewer.py` (Claude Code without tools), `review_result.py` (validation, outcome, comment), `review_config.py`, `review_commands.py`; R2: `review_worker.py` (the service step, reporting), `review_process.py` (the reviewer process). Tests: `feature_coordinator/tests/test_fc_review.py`, `test_fc_reviewer.py`, `test_fc_review_worker.py`. Design: Issue #53; R2: Issue #55.
+> Status: **R1 (operator-started) merged; R2 (started by the Worker service, §13.7) implemented and tested offline only** (mock GitHub, fake reviewers and fake reviewer processes, disposable repositories; no model call). Not activated: `github.review.enabled` defaults **false**. Code: `feature_coordinator/review.py` (binding, records, comments), `review_context.py` (the reviewer's input), `reviewer.py` (Claude Code without tools), `review_result.py` (validation, outcome, comment), the `github.review` section of `config.py`, `review_commands.py`; R2: `review_worker.py` (the service step, reporting), `review_process.py` (the reviewer process). Tests: `feature_coordinator/tests/test_fc_review.py`, `test_fc_reviewer.py`, `test_fc_review_worker.py`. Design: Issue #53; R2: Issue #55.
 
 After publication (§10) has opened the single Draft PR of an approved Issue's feature, an operator can have it reviewed by an AI reviewer that did not write it (R2: once enabled, the Worker service does this by itself, §13.7):
 
@@ -836,7 +836,7 @@ A crash after the reviewer returned but before the record was written is outside
 
 ## 14. Autonomous PR repair (W4.8.1)
 
-> Status: **implemented and tested offline only** (disposable repositories with a bare `origin`, mock GitHub, mock agents, recorded gates, fake reviewers and the real Worker service loop; no model call, no real GitHub). Not activated: `github.repair.enabled` defaults **false**. Code: `feature_coordinator/repair.py` (the Worker's repair step), `repair_record.py` (the record, the service and task hooks, the brief), `repair_config.py`, `repair_commands.py`; small hooks in `service.py`, `workflow.py`, `publish.py`, `review_worker.py` and `project_sync.py`. Tests: `feature_coordinator/tests/test_fc_repair.py`.
+> Status: **implemented and tested offline only** (disposable repositories with a bare `origin`, mock GitHub, mock agents, recorded gates, fake reviewers and the real Worker service loop; no model call, no real GitHub). Not activated: `github.repair.enabled` defaults **false**. Code: `feature_coordinator/repair.py` (the Worker's repair step), `repair_record.py` (the record, the service and task hooks, the brief), the `github.repair` section of `config.py`, `repair_commands.py`; small hooks in `service.py`, `workflow.py`, `publish.py`, `review_worker.py` and `project_sync.py`. Tests: `feature_coordinator/tests/test_fc_repair.py`.
 
 With `github.repair.enabled`, the Worker no longer only waits for a person when the AI review (§13) of an approved Issue's Draft PR requests changes. It addresses the review's blocking findings itself:
 
