@@ -71,7 +71,7 @@ from .errors import (
 from .locks import FileLock, ProcessIdentity
 from .model import Feature, FeatureState, Task, TaskState, transition_task, utc_now
 from .repair import launch_refusal as budget_refusal
-from .repair_record import count_launch, repairing_features
+from .repair_record import count_launch, launchable, repairing_features
 from .store import atomic_write_json
 from .subscription_availability import DEFER, PROBE
 from .subscription_ledger import release_holder
@@ -112,7 +112,8 @@ def github_steps(config: Any, coord: Any, hooks: Mapping[str, Any],
     github = config.github
     return [("publish", github.publish, lambda: PullRequestPublisher(coord)),
             ("review", github.review, lambda: ReviewStep(coord, start=start)),
-            ("repair", github.repair, lambda: RepairStep(coord)),
+            ("repair", dataclasses.replace(github.repair, enabled=github.repair.enabled or github.revision.enabled),
+             lambda: RepairStep(coord)),  # W4.6.2: it also runs the operator's revisions (their own switch)
             ("intake", github.intake, lambda: IntakePoller(coord, **hooks))]
 
 
@@ -576,8 +577,9 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
                                              f"{blocking}; no agent is started while they may modify the workspace")
             self._idle(self.cfg.idle_poll_seconds)
             return
+        eligible = [t for t in eligible_tasks(self.config, tasks, schedules, now) if launchable(self.store, t)]
         candidates, shared = shared_candidates(  # Issue #104: deferred by the shared subscription availability
-            self.coord, eligible_tasks(self.config, tasks, schedules, now), schedules, now)
+            self.coord, eligible, schedules, now)
         if candidates and not hold_problems(self.store, self.coord.root, self.config):  # S1: inventory, then launch
             self._run_task(feature, candidates[0])
             return

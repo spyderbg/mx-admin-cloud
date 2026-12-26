@@ -300,6 +300,7 @@ def build_parser() -> argparse.ArgumentParser:
     from .planning_commands import register as register_planning  # pylint: disable=import-outside-toplevel
     from .review_commands import register as register_review  # pylint: disable=import-outside-toplevel
     from .repair_commands import register as register_repair  # pylint: disable=import-outside-toplevel
+    from .revision_commands import register as register_revision  # pylint: disable=import-outside-toplevel
     github = register_github(sub)
     register_project(github)
     register_intake(github)
@@ -307,6 +308,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_planning(github)
     register_review(github)
     register_repair(github)
+    register_revision(github)
     sub.add_parser("status", help="show coordinator state (read-only)").set_defaults(func=cmd_status)
     sub.add_parser("demo", help="run the mock end-to-end feature in a temporary repository").set_defaults(func=cmd_demo)
     return parser
