@@ -1,17 +1,17 @@
 """Issue #102: a task's ordinary launch budget and its independent, persistent subscription recovery budget. This is
 the policy (pure; autonomy.py applies it); the Worker service's side (write-ahead, refusal, progress, completion of an
-interrupted settlement) is task_launch.py.
+interrupted settlement) is service.py.
 
 The scheduling record (`scheduling/<task>.json`, autonomy.Scheduling) separates launch identity from launch budget:
 
-  launches      every agent launch, counted BEFORE it can start (the write-ahead, task_launch.begin_launch). Its number
+  launches      every agent launch, counted BEFORE it can start (the write-ahead, service.begin_launch). Its number
                 is the launch's identity: process tag `<instance>.<launch>`, the `worker-agent-started` marker, the
                 launch log, checkpoint and event binding. Never decremented, reused or reset, not even by `worker
                 reset-retries` (before Issue #102 that command set it back to 0, so launch numbers were reused).
   charge_base   `launches` at the last operator reset: ordinary charges count only the launches after it.
   exempt        the launches after `charge_base` that were exempted from the ordinary budget (ascending, unique).
   ordinary      = launches − charge_base − len(exempt), checked against `worker.max_launches_per_task` before every
-                launch (task_launch.launch_refusal; a due repair agent keeps its attempt's own budget, unchanged). A
+                launch (service.launch_refusal; a due repair agent keeps its attempt's own budget, unchanged). A
                 launch is charged by its write-ahead, so a crash never refunds it: only its settlement may exempt it.
   subscription  the recovery window (`subscription_window`) from the first subscription notice after the last operator
                 reset: its deadline, the recheck budget then in force, the notices so far, the next eligible retry and
@@ -24,14 +24,14 @@ is the subscription limit Claude Code's own envelope reported for THIS launch (I
 launch (github.repair keeps its own cap, never refunded); its workspace verified unchanged outside the task's
 authorized paths (WORKSPACE: other roles' and unowned uncommitted files exactly as at the write-ahead, by content); and
 no progress (PROGRESS: the feature branch as at the write-ahead, and no checkpoint of the task recorded or settled).
-Both are compared with the baseline in `in_flight` by task_launch.with_progress. A launch that committed or completed a
+Both are compared with the baseline in `in_flight` by service.with_progress. A launch that committed or completed a
 step keeps its ordinary charge (so with a small `max_launches_per_task` such a launch can still exhaust the ordinary
 budget); so does one without a baseline (written by older code) or whose checkout could not be inspected. Uncommitted
 edits within the task's authorized paths are not progress (operator decision, Issue #102): they stay in place, and the
 next launch resumes from them (W3: the leftovers of an interrupted attempt).
 Authentication, security, ownership, integrity, cancellation, timeout, watchdog and gate outcomes outrank a limit
 (autonomy.classify, service._judge and _settle_in_flight): such a launch is never a subscription outcome at all; nor is
-one that changed uncommitted files outside its paths unexplained (task_launch.with_progress: CRITICAL).
+one that changed uncommitted files outside its paths unexplained (service.with_progress: CRITICAL).
 
 Recovery window, with the shared timing of subscription_limit.retry_at (as the AI review and the planner): the next
 retry is a reliable reset plus RESET_MARGIN_SECONDS, else `worker.retry.subscription.recheck_interval_seconds` (at
@@ -41,7 +41,7 @@ still exhausted at the last of `max_rechecks` rechecks (the first notice, then t
 structured or legacy. The window survives restarts, pause, stop, cancellation, an unavailable runner and repeated
 limits; only `worker reset-retries` (`operator_reset`) starts a new one. A retry stays pending until a launch completes
 its work (PROVES_AVAILABLE), and the whole policy in force applies right before every launch while it does
-(`pending_problem`, task_launch.launch_refusal): recovery disabled meanwhile, the recheck it would be beyond
+(`pending_problem`, service.launch_refusal): recovery disabled meanwhile, the recheck it would be beyond
 `max_rechecks`, its window's deadline passed (the service paused, stopped or down meanwhile) or earlier than the
 retry's time → it never starts (SUBSCRIPTION attention; REFUSED: no launch, charge, notice or failure counted).
 Bounds the configuration shortens are written into the window before anything is decided from it (`update_window`,
@@ -52,7 +52,7 @@ else no fresh window is assumed (`unverified`: never retried automatically). One
 before that retry can start (`update_window`).
 
 Crash consistency: the settlement (charges, exemption, window, wait, attention, history) is ONE scheduling record
-write, made before the task's FAILED → READY transition; task_launch.finish_retry completes a crash between the two.
+write, made before the task's FAILED → READY transition; service.finish_retry completes a crash between the two.
 
 Issue #104: a launch the shared subscription availability deferred AFTER its write-ahead (task_availability: inside the
 S1 launch gate, before its agent started) is the non-failure outcome DEFERRED — no failure counted, no notice, its
@@ -151,7 +151,7 @@ def effective_bounds(window: Mapping[str, Any], config: Any) -> tuple[float, int
 
 def pending_problem(rec: Any, config: Any, now: float) -> str:
     """Why the task's pending subscription retry may not start under the policy in force ('' : it may, or none is
-    pending) — right before every launch (task_launch.launch_refusal), so a retry scheduled under a laxer policy never
+    pending) — right before every launch (service.launch_refusal), so a retry scheduled under a laxer policy never
     starts: recovery disabled meanwhile; a first notice that could not be established (a migrated record); the recheck
     it would be beyond `max_rechecks` (the last permitted one still starts); its window's deadline passed — also after a
     long pause, stop or downtime — or earlier than the retry's time."""
@@ -193,7 +193,7 @@ def window_outdated(rec: Any, config: Any) -> bool:
 
 
 def update_window(rec: Any, config: Any, now: float, events: Sequence[Mapping[str, Any]]) -> bool:
-    """Bring the task's recovery window up to date before anything is decided from it (task_launch.recovery_record):
+    """Bring the task's recovery window up to date before anything is decided from it (service.recovery_record):
     a legacy pending retry gets its window (legacy_window, with the event log's *events*), and bounds the configuration
     shortens are written into it, so a later, larger configuration never extends them. True if *rec* changed."""
     migrated = legacy_pending(rec)

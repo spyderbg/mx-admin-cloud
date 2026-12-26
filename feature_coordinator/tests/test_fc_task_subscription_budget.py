@@ -45,12 +45,12 @@ from feature_coordinator.model import TaskState, transition_task
 from feature_coordinator.planning_subscription import plan_wait as planning_wait
 from feature_coordinator.review_subscription import plan_wait as review_wait
 from feature_coordinator.runners import RunRequest, RunResult
+from feature_coordinator.service import begin_launch, finish_retry, with_progress
 from feature_coordinator.store import StateStore, atomic_write_json
 from feature_coordinator.subscription_limit import SubscriptionLimit, iso
 from feature_coordinator.task_budget import (
     PROGRESS, WORKSPACE, budget_line, budget_view, exemption_problem, ordinary_used, subscription_window,
 )
-from feature_coordinator.task_launch import begin_launch, finish_retry, with_progress
 from feature_coordinator.workflow import TaskSpec
 
 from test_fc_autonomy import STEPS, T0, Rig, fail, long_waits, state_is, task_with
@@ -579,9 +579,9 @@ def test_the_worker_service_admits_no_concurrent_role_during_a_launch(repo: Path
 
 def test_an_unreadable_file_outside_the_paths_prevents_the_exemption(repo: Path, state_dir: Path,
                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
-    from feature_coordinator import task_launch  # pylint: disable=import-outside-toplevel
+    from feature_coordinator import service as service_module  # pylint: disable=import-outside-toplevel
     (repo / "NOTES.md").write_text("before the launch\n", encoding="utf-8")
-    real, reads = task_launch._content, []
+    real, reads = service_module._content, []
 
     def unreadable(target: Path) -> Any:  # read at the baseline; unreadable at the settlement
         if target.name == "NOTES.md":
@@ -589,7 +589,7 @@ def test_an_unreadable_file_outside_the_paths_prevents_the_exemption(repo: Path,
             if len(reads) > 1:
                 raise PermissionError(13, "Permission denied", str(target))
         return real(target)
-    monkeypatch.setattr(task_launch, "_content", unreadable)
+    monkeypatch.setattr(service_module, "_content", unreadable)
     rig = cli_rig(repo, state_dir, plan={TASK: [partial(repo, limited())]})
     rig.activate(TaskSpec("api", "backend", "API"))
     rig.service(until=state_is("WAITING"), max_cycles=10).run()
@@ -998,10 +998,10 @@ def test_a_repair_launch_is_marked_and_never_exempted(repo: Path, state_dir: Pat
                                                      monkeypatch: pytest.MonkeyPatch) -> None:
     rig = cli_rig(repo, state_dir)
     rig.activate(TaskSpec("api", "backend", "API"))
-    from feature_coordinator import task_launch  # pylint: disable=import-outside-toplevel
+    from feature_coordinator import service as service_module  # pylint: disable=import-outside-toplevel
     from feature_coordinator.model import FeatureState  # pylint: disable=import-outside-toplevel
     feature = rig.coord.store.load_feature("w4")
-    monkeypatch.setattr(task_launch, "count_launch", lambda *_a: True)  # the repair attempt counted it (W4.8.1)
+    monkeypatch.setattr(service_module, "count_launch", lambda *_a: True)  # the repair attempt counted it (W4.8.1)
     with rig.coord.store.transaction():
         feature.state = FeatureState.REVIEW
         rig.coord.store.save_feature(feature)
@@ -1111,15 +1111,15 @@ def test_a_cancelled_retry_and_a_restart_after_the_deadline_never_retry(repo: Pa
 
 def test_an_uninspectable_checkout_keeps_the_ordinary_charge(repo: Path, state_dir: Path,
                                                              monkeypatch: pytest.MonkeyPatch) -> None:
-    from feature_coordinator import task_launch  # pylint: disable=import-outside-toplevel
-    real, calls = task_launch.classify_uncommitted, []
+    from feature_coordinator import service as service_module  # pylint: disable=import-outside-toplevel
+    real, calls = service_module._outside, []
 
     def flaky(coord: Any, task: Any) -> Any:  # the baseline is taken; the settlement cannot read the checkout
         calls.append(task.id)
         if len(calls) > 1:
             raise subprocess.CalledProcessError(128, ["git", "status"])
         return real(coord, task)
-    monkeypatch.setattr(task_launch, "classify_uncommitted", flaky)
+    monkeypatch.setattr(service_module, "_outside", flaky)
     rig = cli_rig(repo, state_dir, plan={TASK: [limited()]})
     rig.activate(TaskSpec("api", "backend", "API"))
     rig.service(max_cycles=1).run()
@@ -1154,4 +1154,24 @@ def test_completing_a_settlement_never_overrides_attention(repo: Path, state_dir
         rec.attention = {"category": SUBSCRIPTION, "reason": "held", "since": iso(T0), "action": "a"}
         store.save_record("scheduling", rec)
     assert not finish_retry(store, rig.task(TASK), rig.sched(TASK))
+    assert rig.task(TASK).state is TaskState.FAILED and not rig.events("worker-settlement-completed")
+
+
+def test_completing_a_settlement_reads_the_records_again_before_it_decides(repo: Path, state_dir: Path) -> None:
+    rig = cli_rig(repo, state_dir)
+    rig.activate(TaskSpec("api", "backend", "API"))
+    store = rig.coord.store
+    with store.transaction():
+        task = rig.task(TASK)
+        transition_task(task, TaskState.IN_PROGRESS, "test")
+        transition_task(task, TaskState.FAILED, "test")
+        store.save_task(task)
+        rec = load_scheduling(store, task)
+        rec.next_attempt_at, rec.waiting = T0, {"category": SUBSCRIPTION, "reason": "r", "since": iso(T0)}
+        store.save_record("scheduling", rec)
+    read_before = rig.task(TASK), rig.sched(TASK)  # due, as the cycle read them...
+    with store.transaction():                      # ...and held for an operator meanwhile
+        rec.attention = {"category": SUBSCRIPTION, "reason": "held", "since": iso(T0), "action": "a"}
+        store.save_record("scheduling", rec)
+    assert not finish_retry(store, *read_before)
     assert rig.task(TASK).state is TaskState.FAILED and not rig.events("worker-settlement-completed")

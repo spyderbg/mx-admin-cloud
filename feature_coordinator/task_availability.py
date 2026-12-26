@@ -12,7 +12,7 @@ their tasks stay schedulable whatever a Claude Code subscription's state, and th
                   decides; nothing is spent on it. The service waits until the shared cooldown ends or the earliest
                   local recovery deadline of a deferred task, whichever comes first (a shared deferral never extends a
                   local deadline). Pending operator clears are completed and abandoned probes released first.
-  admit_launch    inside the transaction of task_launch.begin_launch, BEFORE the write-ahead: the fresh identity of
+  admit_launch    inside the transaction of service.begin_launch, BEFORE the write-ahead: the fresh identity of
                   the service's preflight. `defer` writes nothing (no launch identity, ordinary charge, repair launch,
                   attempt or notice); `probe` reserves the single probe for `task:<task>:L<launch>` with the launch's
                   process tag (FC_WORKER_LAUNCH) in the same transaction as the write-ahead (ledger first).
@@ -143,7 +143,7 @@ def forget_identities() -> None:
 # -- the Worker service: candidate selection -------------------------------------------------------------------------
 
 def local_refusal(coord: Any, task: Any, rec: Any, now: float) -> bool:
-    """A local, network-free refusal the service records itself (task_launch.launch_refusal): its ordinary budget, a
+    """A local, network-free refusal the service records itself (service.launch_refusal): its ordinary budget, a
     pending retry the recovery policy no longer allows, its repair attempt's cap."""
     if rec is None:
         return False
@@ -225,7 +225,7 @@ def _note(coord: Any, deferred: Sequence[tuple[Any, str, Admission]], schedules:
     note_deferrals(coord.store, "task", entries)
 
 
-# -- before the write-ahead (task_launch.begin_launch) ---------------------------------------------------------------
+# -- before the write-ahead (service.begin_launch) ---------------------------------------------------------------
 
 def admit_launch(coord: Any, task: Any, launch: int, tag: str, identity: str, now: float) -> Admission | None:
     """The admission of the service's launch *launch* (inside begin_launch's transaction, before anything is spent):

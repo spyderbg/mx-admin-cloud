@@ -3,7 +3,7 @@
 Finding 1: right before an agent would start, a pending subscription retry is checked against the whole policy in
 force (task_budget.pending_problem): recovery disabled (`worker.retry.enabled`, `worker.retry.subscription.enabled`),
 the recheck it would be beyond `max_rechecks` (the last permitted one still starts), the window's deadline. Bounds the
-configuration shortens are written into the window every cycle (task_launch.recovery_record), so a restart with a
+configuration shortens are written into the window every cycle (service.recovery_record), so a restart with a
 larger configuration never extends them. Finding 2: a pre-#102 record with a pending subscription retry gets its window
 from durable evidence (its history, the event log, its wait) before that retry can start; a first notice that cannot
 be established never gets a fresh window. A refused retry uses no launch identity, ordinary charge, subscription
