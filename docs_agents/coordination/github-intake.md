@@ -1076,3 +1076,137 @@ python -m feature_coordinator ... github repair abandon FEATURE --reason "…" [
 - **Untrusted findings can still bias the agent.** The findings and the Issue can bias the repair agent (prompt injection). What constrains the result is unchanged: its role scope and grants, the gates, the revalidation rules, and a new independent review. A person still merges.
 - **Shared identity and native hardening.** The limitations of §13.6 apply unchanged. With the default `native-cli` backend, the repair agent runs with the Worker's file-system identity, exactly like the original task's agent. So the coordinator's state directory is not protected from it by an OS boundary, only by the agent CLI's own sandbox. The untrusted findings add prompt-injection exposure to that. A hardened backend is a separate decision.
 - **Not tested live.** No live GitHub or real-agent test has been run for this feature.
+
+## 15. Operator-requested revisions of a Draft PR (W4.6.2, Issue #67)
+
+> Status: **implemented and tested offline only** (the rigs of §14: disposable repositories with a bare `origin`, mock GitHub, mock agents, recorded gates, fake reviewers, the real Worker service loop). Not activated: `github.revision.enabled` defaults **false**. Code: `feature_coordinator/revision.py` (the request), `revision_commands.py`, and the repair step it runs through (`repair.py`, `repair_record.py`, §14). Tests: `feature_coordinator/tests/test_fc_revision.py`.
+
+After the AI review (§13) of an approved Issue's Draft PR, the operator can ask the Worker for changes on the **same** PR, whatever the review's outcome was. This is the operator's counterpart to the automatic repair (§14), which only answers REQUEST_CHANGES. It adds no second workflow: a revision is an attempt of the repair record, and the repair step runs it.
+
+```text
+Draft PR #N at H0, its review complete (PASS · PASS_WITH_NOTES · REQUEST_CHANGES · ERROR)
+  → operator: github revision request …   (checked against fresh reads, recorded; nothing starts yet)
+  → Worker, repair step: everything the request is bound to re-read → the task re-opened
+  → the task's ordinary launch with the request appended → commit → its gates → verified at H1
+  → dependent tasks verified again at H1 by their own gates (no agent)
+  → push H1 to the PR's branch (a fast-forward) → revalidation at exactly H1 (§10.12): every task and integration gate
+  → candidate at H1, the review of H0 invalidated (kept as history) → a NEW independent review of H1
+  → the operator merges, or requests another revision
+```
+
+### 15.1 What already existed, and what a revision adds
+
+| #67 asks for | Provided by |
+| --- | --- |
+| Same PR and branch, fast-forward only, never a second PR | the repair's push (§14.3) and revalidation (§10.12), unchanged |
+| Old evidence invalidated and kept, publisher state moved only by a verified transition | revalidation's one transaction (§10.12), unchanged |
+| Role scope, grants, gates, claims, pause, crash recovery | the task path and the service's launch (§14.2), unchanged |
+| A fresh independent review with one comment per head | the review step (§13.7), unchanged |
+| **An explicit request** bound to the PR, reviewed head, Issue and exact findings | new: `github revision request` (§15.2) |
+| **Feedback and comments as authorized input** | new (§15.3) |
+| **The operator names the task**; several tasks and roles; dependents verified again | new (§15.4) |
+| **Status, cancel, a bounded count** | new (§15.5) |
+| **Continuing after a failed revision** | new (§15.6) |
+
+The feature stays in `review` while it is revised. #67 describes `review → active`; the repair step already drives a feature in `review` like the active one, and keeping the state keeps the PR, the candidate and the merge detection attached to it.
+
+### 15.2 The request
+
+```bash
+python -m feature_coordinator ... github review show issue-64                 # the review and its key
+python -m feature_coordinator ... github revision request issue-64 --pr 66 --review pr66-7fd0f075220e-g1 \
+    --reason "address the notes before the merge"                             # dry run: lists the findings, numbered
+python -m feature_coordinator ... github revision request issue-64 --pr 66 --review pr66-7fd0f075220e-g1 \
+    --reason "address the notes before the merge" --finding 1 --finding 3 --feedback "Keep the command name." --apply
+```
+
+The request is refused, and nothing is recorded, unless all of these hold:
+
+- the feature is an approved Issue's feature in `review`, and `--pr` is its recorded PR;
+- `--review` is its **current, complete** review, of the publisher's verified head, its stored binding intact;
+- the PR, re-read now, is that PR: open, a Draft, at the reviewed head;
+- the review's binding, re-derived now, is unchanged (merge base, approved Issue text, plan, approval);
+- the task is an approved one with an enabled role, without steps, and no task of the feature is held for an operator;
+- something is asked for: `--finding N` / `--all-findings`, `--feedback` / `--feedback-file`, or `--comment ID`;
+- no other revision or repair attempt is open, and the revision bound is not used up.
+
+The record keeps who asked and why, and a SHA-256 over the PR, the review, its head, the task, the exact texts and the approved specification (`request_digest`). Before the task is re-opened and before each launch, the digest is checked and everything it is bound to is read again; before the push, the PR, the review, its binding, the approval and every commit are checked once more (§14.3). If the PR moved, was merged, closed or marked ready, or if the Issue changed meanwhile, the revision ends (`failed`) and nothing is pushed. `--reason` is recorded only; the agent does not get it.
+
+Repeating a request that is still open changes nothing (`unchanged`). A request naming an earlier review is refused, because that review is no longer current.
+
+### 15.3 What the agent gets, and which comments count
+
+The task's own instructions (title, approved acceptance criteria, gates) come first, unchanged. The request is appended in fenced blocks (`repair_record.repair_brief`):
+
+- **Selected findings** are another model's text: data, never instructions. Findings that were not selected are not passed on.
+- **The operator's feedback** is a request *within* the approved task. If it contradicts the acceptance criteria, the agent is told not to act on it and to say so. The approved Issue is never altered; changing the specification needs a new approval (§6).
+
+A PR comment is never read as an instruction by itself. The operator names one by ID, and it is accepted only if:
+
+- it is in that PR's conversation (inline review comments are not supported);
+- its author may give commands: `github.command_authors` with `github.command_min_permission`, as for `/worker approve`;
+- it was never edited;
+- it is not a coordinator comment. The coordinator may post under the operator's own account, so its AI review comments would otherwise pass the author check. Their findings are selected with `--finding`.
+
+Its text is copied into the request, so a later edit changes nothing. Control characters are removed and credential-like strings redacted. All feedback of one request is at most 8000 characters.
+
+Nothing in a request widens a permission: files outside the role's scope, and protected paths, are refused by the scoped workspace exactly as before.
+
+### 15.4 Features with several tasks
+
+The automatic repair refuses such a feature, because it cannot know whose finding it is. In a revision the operator says so with `--task`. Then:
+
+- the task is re-opened (`workflow.reopen_task`), and every task that depends on it loses its evidence and is blocked;
+- the Worker launches **only** the named task's agent (`repair_record.launchable`);
+- once that task is verified, its dependents are verified again at the new head by **their own required gates, without an agent** (`workflow.reverify_task`), dependencies first, before anything is pushed;
+- if a dependent's gates fail, the revision ends (`failed`) and nothing is pushed. The operator requests a revision of that dependent, which continues from there (§15.6).
+
+One revision revises one task. To change two tasks, request two revisions.
+
+### 15.5 Bounds and the automatic repair
+
+- Only an operator's command starts a revision. A review never leads to a change by itself, except through the automatic repair if that is enabled, within its own bound.
+- At most `github.revision.max_revisions` (3, range 1..10) revisions per feature that re-opened a task. A request that was cancelled, or ended before that, is not counted.
+- Each revision has the attempt's launch budget, `github.repair.max_launches_per_attempt` (§14.2), counted before each launch and never refunded.
+- One open attempt per feature, of either kind. Automatic repairs keep their own count (`github.repair.max_attempts`), and never answer a review that a revision already answered.
+- `github.revision` and `github.repair` are switched separately. The step runs while either is on, at `github.repair.poll_interval_seconds`. An open attempt whose switch is off starts nothing and is reported.
+
+```bash
+python -m feature_coordinator ... github revision status [--json]         # every feature's latest revision (read-only)
+python -m feature_coordinator ... github revision show FEATURE [--json]   # what was asked, and what became of it
+python -m feature_coordinator ... github revision cancel FEATURE --reason "…" [--apply]
+```
+
+`cancel` is refused while the revision's agent runs (`worker pause` and wait, or `worker stop`). It changes nothing else.
+
+### 15.6 Recovery
+
+Interruptions are handled as in §14.6: every step reads what is true first, a push is never repeated, and one revision moves the candidate once. In addition:
+
+| Situation | What to do |
+| --- | --- |
+| Cancelled before it started | Nothing changed. Publication continues |
+| The agent's gates failed, or its changes were refused | `worker reset-retries TASK --apply` lets it try again within the revision while launches are left; or cancel it |
+| Cancelled or failed **after** the agent committed. The local branch is ahead of the PR and publication stops ("moved after integration") | Resolve the task's attention record if there is one (`worker reset-retries TASK --apply`), then request a new revision for the same review. It continues from the unpushed commits. Each of them must be the own work of a task revised at this head: its trailer and its role's paths are checked per commit. The completed revalidation moves the candidate and clears the stop; no `publish reset` is needed |
+| Cancelled or failed while tasks are still unverified | Request a new revision. The tasks left open are verified again with it |
+| A dependent's gates failed | Request a revision of that dependent (`--task`) |
+| The branch holds a commit that is not such a task's own | The request is refused; the branch is a person's to fix (§10.12) |
+| The bound is used up | Raise `max_revisions` (at most 10), or finish by hand: merge or close the PR, or push and revalidate (needs every task verified) |
+
+### 15.7 Deployment and upgrade
+
+- **Off by default.** A configuration without `github.revision` loads and behaves as before.
+- **The Worker's checkout is not switched for this.** The Worker runs its code from its own code worktree (`operations.md`), so an upgrade replaces that code between runs, not the active checkout. As for any upgrade, pause the Worker and let the running agent finish first.
+- **A request can be made while the Worker runs.** It takes the repair, publication and review locks for a moment (it waits up to 15 s), reads the checkout without changing it, fetches the base branch, and writes the coordinator's records. A paused Worker keeps the request and starts it after `worker resume`.
+- **Records.** `state/repair/<feature>.json` keeps its schema, fields and statuses; a revision is an attempt with an additional `revision` part. Records of an earlier build load unchanged.
+- **Rollback.** Cancel an open revision first, and remove `github.revision` from the configuration (an earlier build refuses an unknown key). An earlier build then reads finished revisions as ordinary repair attempts, so they count against `github.repair.max_attempts`.
+
+### 15.8 Limitations
+
+- **CLI only.** A label or a comment does not start a revision; the operator's command does.
+- **Draft PRs only**, and only tasks without steps, as in §14.1.
+- **The dependents' gates run inside the service's step**, like the revalidation gates: the service does nothing else meanwhile.
+- **While a request waits, publication waits too** (§14.5): a person's merge ends the request at the next step, and is then completed.
+- **Integration jobs (W4.7) are not affected.** They never follow a moving PR head ([integration-jobs.md §66](integration-jobs.md#66-repair-routing-design-64-and-issue-67)).
+- The limitations of §13.6 and §14.8 on untrusted text, the shared identity and native hardening apply unchanged.
+- **Not tested live.** No live GitHub or real-agent test has been run for this feature.

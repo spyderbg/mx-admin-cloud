@@ -116,7 +116,7 @@ from .model import (
 )
 from .paths import PathPolicy, ScopedWorkspace
 from .redaction import redact_secrets, sanitize
-from .repair_record import repair_brief
+from .repair_record import open_repair, repair_brief
 from .gates import DEFAULT_INTEGRATION_GATES, GateContext, SandboxedGateRunner
 from .launchers import run_context
 from .native_hardening import inert_launcher_anchor
@@ -418,6 +418,35 @@ class FeatureCoordinator:  # pylint: disable=too-many-instance-attributes
                     self.store.set_flag(CANCEL_FLAG.format(task=task_id), None)
         result = self._confirm_approval(result)  # W4.3.1: the claim is released, a request is allowed again
         # After the role slot is released: the Issues never delay another writer.
+        self.sync_issues(feature.id)
+        return result
+
+    def reverify_task(self, task_id: str) -> TaskRun:
+        """W4.6.2 (Issue #67): run a task's required gates again at the branch HEAD WITHOUT its agent — a task the
+        open revision of another task re-opened (a dependent: its work is unchanged, what it relied on is not).
+        Like run_task(): the same preconditions, claim, evidence rule and approval re-reads, and every exit leaves the
+        task in a defined state (verified; failed: its gates do not pass; ready: not judged, run it again)."""
+        task = self.store.load_task(task_id)
+        feature = self.store.load_feature(task.feature_id)
+        if feature.state is not FeatureState.REVIEW or open_repair(self.store, feature.id) is None:
+            raise ClaimError(f"task {task_id!r} is verified without its agent only during a revision of its feature")
+        if self.git.current_branch() != feature.branch:
+            raise GitOperationError(f"the shared checkout is not on {feature.branch!r}")
+        require_workspace(self.root, feature)
+        guard_before_run(self.store, self.root, self.config)
+        self._require_approval(task)
+        if task.state is TaskState.FAILED:  # its gates failed in an earlier revision; they are judged again
+            with self.store.transaction():
+                task = self.store.load_task(task_id)
+                transition_task(task, TaskState.READY, "verified again after another task was revised")
+                self.store.save_task(task)
+        claim = self.claims.claim(task_id, role=task.role, branch=feature.branch, head_sha=self._head(feature),
+                                  admission=lambda: require_no_hold(self.store, self.root))
+        try:
+            result = self._verify(feature, task, TaskRun(task_id, TaskState.IN_PROGRESS, RunResult("none", "advisory")))
+        finally:
+            self.claims.release(claim, yield_task=True)
+        result = self._confirm_approval(result)
         self.sync_issues(feature.id)
         return result
 

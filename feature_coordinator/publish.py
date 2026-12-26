@@ -87,7 +87,7 @@ from .issue_sync import OutboxEntry
 from .issues import PullRequest, escape_markdown_comment
 from .model import Evidence, Feature, FeatureState, PullRequestCandidate, Task, TaskState, utc_now
 from .redaction import sanitize
-from .repair_record import load_repair, open_repair
+from .repair_record import attempt_label, load_repair, open_repair
 from .workspace import identity as workspace_identity
 
 PROTECTED_BRANCHES = ("main", "master", "dev")  # never pushed (gitops pushes `feature/…` only, besides)
@@ -328,9 +328,10 @@ class PullRequestPublisher:  # pylint: disable=too-few-public-methods
         assert cand is not None
         repair = open_repair(self.store, feature.id)  # W4.8.1: an open repair attempt owns the PR's head (repair.py)
         if repair is not None:
-            report.waiting.append(f"{feature.id}: Draft PR #{cand.number}: automatic repair attempt {repair['number']} "
+            kind = "operator-requested" if repair.get("revision") else "automatic"  # W4.6.2 (revision.py)
+            report.waiting.append(f"{feature.id}: Draft PR #{cand.number}: {kind} {attempt_label(repair)} "
                                   f"is in progress ({repair['status']}); publication waits for it")
-            self._status(report, feature, "repairing", f"repair attempt {repair['number']} ({repair['status']})")
+            self._status(report, feature, "repairing", f"{attempt_label(repair)} ({repair['status']})")
             return
         if cand.attention:
             self._stop(feature, report, f"{cand.attention.get('reason')} (since {cand.attention.get('since')}; after "

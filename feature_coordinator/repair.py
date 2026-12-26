@@ -50,6 +50,18 @@ step reads what is true first: a crash after the attempt was counted re-opens th
 the push finds the remote at the commit (nothing pushed twice); one after the revalidation finds the PR at the
 candidate (`unchanged`). While an attempt is open, publication waits for it (publish.py). Records are never
 rewritten, only extended. `github repair abandon` (an operator's decision) ends an open attempt.
+
+W4.6.2 (Issue #67): the same step runs an operator's REVISIONS (revision.py records the request; its own switch
+`github.revision.enabled`, its own bound `max_revisions`). A revision is an attempt with a `revision` part and takes the
+path above — launch budget, gates, push, revalidation, a new review — with these differences:
+
+  - it starts only from an operator's explicit request, for a review of any outcome, never by itself. The step opens
+    its task (`_admit`) once the checkout is free and everything the request is bound to still holds; otherwise it ends;
+  - the operator names the task, so the feature may have several tasks and roles. Tasks that depend on the revised one
+    are re-opened with it and verified again at the new head by their own required gates, without an agent, before
+    anything is pushed (`_reverify`); one that fails ends the revision, and the operator may request a revision of it;
+  - it may continue an ended attempt of the same reviewed head: the unpushed commits that attempt left on the local
+    branch are kept and pushed only together, each checked as its own task's work (`_owners`, `_foreign`).
 """
 
 from __future__ import annotations
@@ -74,10 +86,21 @@ from .errors import (
 )
 from .intake import issue_problem, known_problem, load_intake
 from .integration_slot import execution_owner
-from .model import Feature, FeatureState, Task, TaskState, utc_now
+from .model import Feature, FeatureState, Task, TaskState, utc_now, validate_dag
 from .publish import PROTECTED_BRANCHES, PullRequestPublisher
 from .redaction import sanitize
-from .repair_record import RepairRecord, agent_attempt, findings_digest, load_repair
+from .repair_record import (
+    OPEN_STATUSES,
+    RepairRecord,
+    abandon_command,
+    agent_attempt,
+    attempt_enabled,
+    attempt_kind,
+    attempt_label,
+    findings_digest,
+    load_repair,
+    request_digest,
+)
 from .review import BINDING_KEYS, ReviewRunner, load_review, review_evidence
 from .review_process import attempt_processes
 from .review_result import BLOCKING
@@ -132,7 +155,7 @@ class RepairStep:  # pylint: disable=too-few-public-methods
     def poll(self, *, apply: bool = True) -> RepairStepReport:
         """One step over the approved Issues' features in review (see the module docstring)."""
         report = RepairStepReport()
-        if not apply or not self.cfg.enabled:
+        if not apply or not (self.cfg.enabled or self.config.github.revision.enabled):
             return report
         lock = self.store.locks.repair()
         try:
@@ -169,10 +192,14 @@ class RepairStep:  # pylint: disable=too-few-public-methods
     def _advance(self, feature: Feature, report: RepairStepReport) -> None:
         record = load_repair(self.store, feature.id)
         attempt = record.open_attempt() if record else None
-        if attempt is not None:
-            self._continue(feature, attempt, report)
-        else:
+        if attempt is None:
             self._consider(feature, record, report)
+        elif attempt_enabled(self.config, attempt):
+            self._continue(feature, attempt, report)
+        else:  # the other kind's switch keeps this step running
+            report.waiting.append(f"{feature.id}: {attempt_label(attempt)} of PR #{attempt['pr']} is open, but "
+                                  f"github.{attempt_kind(attempt)}.enabled is false: "
+                                  f"nothing is done for it; {abandon_command(attempt, feature.id)} ends it")
 
     # -- starting an attempt ------------------------------------------------------------------------------------------
 
@@ -181,15 +208,17 @@ class RepairStep:  # pylint: disable=too-few-public-methods
         assert cand is not None and cand.number is not None
         review = load_review(self.store, feature.id)
         entry = review.entry(review.current) if review else None
-        if entry is None or entry["status"] != "complete" or entry["outcome"] != "REQUEST_CHANGES":
-            return  # nothing to repair (PASS / PASS_WITH_NOTES wait for a person; ERROR is the review's attention)
+        if entry is None or entry["status"] != "complete":
+            return
         if (entry["binding"]["pr"], entry["binding"]["head_sha"]) != (cand.number, cand.head_sha):
             return  # not the review of the verified head: never repaired (the review step reviews that head)
         done = record.for_review(entry["key"]) if record else None
         if done is not None:
             self._ended(feature, done, report)
             return
-        used = len(record.attempts) if record else 0
+        if not self.cfg.enabled or entry["outcome"] != "REQUEST_CHANGES":
+            return  # nothing to repair (PASS / PASS_WITH_NOTES wait for a person; ERROR is the review's attention)
+        used = len(record.repairs()) if record else 0
         blocking = [f for f in entry["findings"] if f.get("severity") in BLOCKING]
         where = f"PR #{cand.number} at {cand.head_sha[:12]}"
         if used >= self.cfg.max_attempts:
@@ -244,10 +273,9 @@ class RepairStep:  # pylint: disable=too-few-public-methods
                     (bool(load_scheduling(self.store, task).attention), f"{task.id} needs an operator (attention)"))
         return next((why for bad, why in problems if bad), "")
 
-    def _busy(self, feature: Feature, entry: Mapping[str, Any]) -> str:
-        """Why no attempt can start NOW (it resolves by itself or through another step) ('' : it can)."""
-        cand = feature.pull_request
-        assert cand is not None
+    def _busy(self, feature: Feature, entry: Mapping[str, Any], revision: Mapping[str, Any] | None = None) -> str:
+        """Why no attempt can start NOW (it resolves by itself or through another step) ('' : it can). *revision*: the
+        operator's requested revision that waits to start."""
         if (entry.get("comment") or {}).get("status") != "posted":
             return "the review's PR comment is not posted yet"
         claims = sorted(self.store.list_claims())
@@ -257,14 +285,40 @@ class RepairStep:  # pylint: disable=too-few-public-methods
         problems = [
             (claims or flights or stage) and f"the checkout's execution slot is busy (claims {claims}, launches in "
                                              f"flight {flights}{'; ' if stage else ''}{stage})",
-            self._reviewer_running() and "a reviewer process runs",
-            cand.attention and f"publication is stopped ({cand.attention.get('reason')})"]
+            self._reviewer_running() and "a reviewer process runs"]
         if not any(problems):
-            problems += [self.publisher._repository_problem(feature),  # pylint: disable=protected-access
-                         self.publisher._head_problem(feature, cand),  # pylint: disable=protected-access
+            problems += [self.branch_stop(feature, revision),
                          self.git.current_branch() != feature.branch and f"the checkout is not on {feature.branch}",
                          bool(self.coord.foreign_changes()) and "the shared checkout has uncommitted changes"]
         return next((str(p) for p in problems if p), "")
+
+    def branch_stop(self, feature: Feature, revision: Mapping[str, Any] | None = None) -> str:
+        """Why the publisher's own state stops an attempt ('' : it does not): publication stopped, another repository,
+        the local branch not at the verified head. For a *revision*, unpushed commits that ended attempts of the same
+        reviewed head left on the local branch (and the publication stop they cause) are no obstacle: it continues
+        them, and its completed revalidation is what moves the candidate and clears that stop."""
+        cand = feature.pull_request
+        assert cand is not None
+        left = revision is not None and self._leftover(feature, revision)
+        if cand.attention and not left:
+            return f"publication is stopped ({cand.attention.get('reason')})"
+        return str(self.publisher._repository_problem(feature)  # pylint: disable=protected-access
+                   or (None if left else self.publisher._head_problem(feature, cand)) or "")  # pylint: disable=protected-access
+
+    def _leftover(self, feature: Feature, revision: Mapping[str, Any]) -> bool:
+        """Whether the local branch is ahead of the reviewed head only by the own commits of ended attempts of it."""
+        record, old = load_repair(self.store, feature.id), revision["review_head"]
+        if record is None or not any(a["review_head"] == old and a["status"] not in OPEN_STATUSES
+                                     for a in record.attempts):
+            return False
+        try:
+            local = self.git.rev_parse(f"refs/heads/{feature.branch}")
+        except GitConfigExecutionError:
+            raise
+        except GitOperationError:  # a missing branch: `_head_problem` says so
+            return False
+        return local != old and self.git.is_ancestor(old, local) \
+            and not self._foreign(self._owners(feature.id, revision), old, local)
 
     def _reviewer_running(self) -> bool:
         for raw in self.store.list_records("review"):
@@ -294,9 +348,10 @@ class RepairStep:  # pylint: disable=too-few-public-methods
             f"{entry['key']} ({len(blocking)} blocking finding(s)) of PR #{attempt['pr']} at "
             f"{attempt['review_head'][:12]}: {task.id} re-opened; the Worker runs its agent next")
 
-    def _count(self, feature: Feature, entry: Mapping[str, Any], blocking: list[dict[str, Any]], task: Task,
-               used: int) -> dict[str, Any]:
-        """The attempt, recorded BEFORE anything runs, after the local facts were re-read in the same transaction."""
+    def _count(self, feature: Feature, entry: Mapping[str, Any], findings: list[dict[str, Any]], task: Task,  # pylint: disable=too-many-arguments
+               used: int, *, revision: Mapping[str, Any] | None = None, actor: str = "worker") -> dict[str, Any]:
+        """The attempt, recorded BEFORE anything runs, after the local facts were re-read in the same transaction.
+        *revision*: an operator's request (revision.py) — recorded as open but not started: `_admit` starts it."""
         cand = feature.pull_request
         assert cand is not None
         with self.store.transaction():
@@ -308,34 +363,118 @@ class RepairStep:  # pylint: disable=too-few-public-methods
                 (fresh.state is not FeatureState.REVIEW, f"the feature is {fresh.state.value}"),
                 (now is None or (now.number, now.head_sha) != (cand.number, cand.head_sha), "the candidate changed"),
                 (review is None or review.current != entry["key"], "the current review changed"),
-                (self.store.load_task(task.id).state is not TaskState.VERIFIED, f"{task.id} changed"),
-                (bool(self.store.list_claims()), "a claim started"),
-                (record.open_attempt() is not None or record.for_review(entry["key"]) is not None
-                 or len(record.attempts) != used, "another attempt was recorded")) if bad]
+                (self.store.load_task(task.id).state is not task.state, f"{task.id} changed"),
+                (revision is None and bool(self.store.list_claims()), "a claim started"),
+                (record.open_attempt() is not None
+                 or (revision is None and record.for_review(entry["key"]) is not None)
+                 or (len(record.repairs()) if revision is None else record.revisions_used()) != used,
+                 "another attempt was recorded")) if bad]
             if changed:
-                raise CoordinatorError(f"{feature.id} changed while its repair was being started "
-                                       f"({'; '.join(changed)})")
-            attempt = {"id": f"a{used + 1}-{secrets.token_hex(4)}", "number": used + 1, "status": "started",
+                raise CoordinatorError(f"{feature.id} changed while its {'repair' if revision is None else 'revision'} "
+                                       f"was being started ({'; '.join(changed)})")
+            number = 1 + len(record.repairs() if revision is None else record.revisions())
+            attempt = {"id": f"{'a' if revision is None else 'r'}{number}-{secrets.token_hex(4)}", "number": number,
+                       "status": "started",
                        "review": entry["key"], "review_head": cand.head_sha, "pr": cand.number, "task": task.id,
-                       "role": task.role, "findings": blocking, "findings_sha256": findings_digest(blocking),
+                       "role": task.role, "findings": findings, "findings_sha256": findings_digest(findings),
                        "started_at": utc_now(), "reopened_at": "", "launches": 0, "verified_head": "",
                        "verified_at": "", "pushing": None, "pushed": None, "revalidation": None, "finished_at": "",
-                       "reason": "", "actor": "worker"}
+                       "reason": "", "actor": actor, **({"revision": dict(revision)} if revision else {})}
             record.attempts.append(attempt)
             record.stopped, record.updated_at = None, utc_now()
             self.store.save_record("repair", record)
-            self.store.append_event("repair-started", feature=feature.id, attempt=attempt["id"], review=entry["key"],
-                                    pr=cand.number, head=cand.head_sha, task=task.id, findings=len(blocking))
+            asked = {"actor": actor, "request_sha256": revision["sha256"], "feedback": len(revision["feedback"]),
+                     "reason": sanitize(revision["reason"], 300)} if revision else {}
+            self.store.append_event("revision-requested" if revision else "repair-started", feature=feature.id,
+                                    attempt=attempt["id"], review=entry["key"], pr=cand.number, head=cand.head_sha,
+                                    task=task.id, findings=len(findings), **asked)
         return attempt
 
     def _reopen(self, feature: Feature, attempt: Mapping[str, Any]) -> None:
         """verified → ready (workflow.reopen_task), then `reopened_at`. A crash between both: re-opened next step."""
-        task = self.store.load_task(attempt["task"])
-        if task.state is TaskState.VERIFIED:
-            self.coord.reopen_task(task.id, f"W4.8.1 repair attempt {attempt['number']}: review {attempt['review']} "
-                                            f"of PR #{attempt['pr']} requested changes")
+        task, revision = self.store.load_task(attempt["task"]), attempt.get("revision")
+        if task.state is TaskState.VERIFIED or (revision and task.state is TaskState.FAILED):
+            self.coord.reopen_task(task.id, (
+                f"W4.6.2 revision {attempt['number']} of PR #{attempt['pr']} (review {attempt['review']}), requested "
+                f"by {sanitize(attempt['actor'], 60)}: {sanitize(revision['reason'], 200)}") if revision else (
+                f"W4.8.1 repair attempt {attempt['number']}: review {attempt['review']} of PR #{attempt['pr']} "
+                "requested changes"))
         self._fault(f"crash-after-reopen:{feature.id}")
-        self._update(feature.id, attempt["id"], reopened_at=utc_now())
+        self._update(feature.id, attempt["id"], event="revision-started" if revision else "", reopened_at=utc_now())
+
+    # -- an operator's revision (W4.6.2, revision.py) -----------------------------------------------------------------
+
+    def _admit(self, feature: Feature, attempt: Mapping[str, Any], report: RepairStepReport) -> bool:
+        """Whether a requested revision may start now (its task is then re-opened). It ends (`failed`) when what it is
+        bound to no longer holds; it waits while the checkout is busy."""
+        label = f"{feature.id}: {attempt_label(attempt)} of PR #{attempt['pr']}"
+        problem = self.revision_problem(feature, attempt)
+        if problem:
+            self._end(feature, attempt, "failed", f"{problem}; its agent is not started and nothing is pushed",
+                      report)
+        review = load_review(self.store, feature.id)
+        entry = review.entry(attempt["review"]) if review else None
+        assert entry is not None  # revision_problem: it is the current, complete review
+        busy = self._busy(feature, entry, attempt)
+        if busy:
+            report.waiting.append(f"{label} was requested by {sanitize(attempt['actor'], 60)} and waits: {busy}")
+        return not busy
+
+    def revision_problem(self, feature: Feature, attempt: Mapping[str, Any], *, fetch: bool = True) -> str:
+        """Why an operator's requested revision cannot start, now or later ('' : it can): the PR, review and approval it
+        is bound to, re-read now (`_stale`, `_binding_problem`), and its task. Used for the request itself too."""
+        return self._stale(feature, attempt) or self._revision_task_problem(feature, attempt) \
+            or self._binding_problem(feature, attempt, fetch=fetch)
+
+    def _revision_task_problem(self, feature: Feature, attempt: Mapping[str, Any]) -> str:
+        """Why the named task cannot be revised, from the local records ('' : it can)."""
+        tasks, intake = self.store.load_tasks(feature), load_intake(self.store, feature.id)
+        task, record = tasks.get(attempt["task"]), load_repair(self.store, feature.id)
+        if intake is None or task is None or task.id not in intake.all_task_ids:
+            return f"{attempt['task']} is not an approved task of {feature.id}"
+        unmet = [d for d in task.depends_on if d in tasks and tasks[d].state is not TaskState.VERIFIED]
+        held = sorted(t for t in tasks if load_scheduling(self.store, tasks[t]).attention
+                      or tasks[t].state is TaskState.NEEDS_HUMAN)
+        again = (TaskState.READY, TaskState.FAILED) if record and record.attempts else ()  # an ended attempt left it so
+        return next((why for bad, why in (
+            (bool(task.steps), f"{task.id} has steps (W3 checkpoints): only a single-step task is revised"),
+            (not self.config.role(task.role).enabled, f"the role {task.role} is disabled"),
+            (bool(held), f"task(s) {held} are held for an operator (`python -m feature_coordinator worker attention`); "
+                         "resolve that first (`worker reset-retries TASK --apply`)"),
+            (bool(unmet), f"{task.id} depends on {unmet}, not verified since an earlier revision: revise that first"),
+            (task.state not in (TaskState.VERIFIED, *again), f"{task.id} is {task.state.value}, not verified"))
+                     if bad), "")
+
+    def _reverify(self, feature: Feature, attempt: Mapping[str, Any], report: RepairStepReport) -> bool:
+        """Every other task the revision left unverified (the dependents of the revised one) verified again at the new
+        head by its own required gates, without its agent, dependencies first. False: one was not judged yet (the next
+        step tries again). One whose gates fail ends the attempt: nothing was pushed. (An automatic repair's feature has
+        one task: nothing to do.)"""
+        label = f"{feature.id}: {attempt_label(attempt)} of PR #{attempt['pr']}"
+        for task_id in validate_dag(self.store.load_tasks(feature)):
+            task = self.store.load_task(task_id)
+            if task.state is TaskState.VERIFIED:
+                continue
+            if self.store.load_claim(task_id) is not None:  # a step that died while it verified this task
+                self.coord.claims.recover(task_ids=[task_id])
+                if self.store.load_claim(task_id) is not None:
+                    report.waiting.append(f"{label}: {task_id} is claimed by another process")
+                    return False
+                task = self.store.load_task(task_id)
+            if task.state in (TaskState.READY, TaskState.FAILED):
+                self.coord.reverify_task(task_id)
+                task = self.store.load_task(task_id)
+            if task.state is TaskState.READY:
+                report.waiting.append(f"{label}: {task_id} could not be verified again yet; the next step tries again")
+                return False
+            if task.state is not TaskState.VERIFIED:
+                why = task.history[-1].reason if task.history else ""
+                self._end(feature, attempt, "failed", (
+                    f"{attempt['task']} was revised, but {task_id}, which relies on it, is {task.state.value} at the "
+                    f"new head ({why}); nothing is pushed. Request a revision of {task_id} to continue from "
+                    "here"), report)
+            report.events.append(f"{label}: {task_id} verified again at the new head (its required gates, no agent)")
+        return True
 
     # -- an attempt in progress ---------------------------------------------------------------------------------------
 
@@ -358,7 +497,7 @@ class RepairStep:  # pylint: disable=too-few-public-methods
         """A `verified` or `pushed` attempt advances (push, revalidation) only while its task's launch is settled and
         needs no operator, and its record is consistent (the task verified at exactly the recorded head); an
         inconsistent record fails closed (`failed`). False: wait or stop, nothing pushed or revalidated."""
-        label = f"{feature.id}: repair attempt {attempt['number']} of PR #{attempt['pr']} ({attempt['status']})"
+        label = f"{feature.id}: {attempt_label(attempt)} of PR #{attempt['pr']} ({attempt['status']})"
         task = self.store.load_task(attempt["task"])
         rec = load_scheduling(self.store, task)
         if self.store.load_claim(task.id) is not None or rec.in_flight:
@@ -371,8 +510,8 @@ class RepairStep:  # pylint: disable=too-few-public-methods
             report.attention.append(
                 f"{label} stopped: {task.id} is held for an operator ({sanitize(rec.attention.get('reason'), 300)}). "
                 f"Nothing is pushed or revalidated; the attempt stays open: after inspecting it, `python -m "
-                f"feature_coordinator worker reset-retries {task.id} --apply` lets it continue; `python -m "
-                f"feature_coordinator github repair abandon {feature.id} --reason … --apply` ends it")
+                f"feature_coordinator worker reset-retries {task.id} --apply` lets it continue; "
+                f"{abandon_command(attempt, feature.id)} ends it")
             return False
         head, evidence = attempt.get("verified_head") or "", task.evidence.head_sha if task.evidence else ""
         if task.state is not TaskState.VERIFIED or not head or evidence != head:
@@ -384,13 +523,15 @@ class RepairStep:  # pylint: disable=too-few-public-methods
 
     def _agent_done(self, feature: Feature, attempt: dict[str, Any], report: RepairStepReport) -> bool:
         """True once the task was verified again at a new head continuing the PR's (the attempt is then verified)."""
-        label = f"{feature.id}: repair attempt {attempt['number']} of PR #{attempt['pr']}"
+        label = f"{feature.id}: {attempt_label(attempt)} of PR #{attempt['pr']}"
         task = self.store.load_task(attempt["task"])
         rec, claim = load_scheduling(self.store, task), self.store.load_claim(task.id)
         if (not attempt.get("reopened_at") or task.state is not TaskState.VERIFIED) and claim is None \
                 and not rec.in_flight:  # its agent does not run (yet): a changed PR or review ends the attempt
             self._moot(feature, attempt, report)
-        if not attempt.get("reopened_at"):  # interrupted after it was counted
+        if not attempt.get("reopened_at"):  # interrupted after it was counted, or an operator's request to start
+            if attempt.get("revision") and not self._admit(feature, attempt, report):
+                return False
             self._reopen(feature, attempt)
             report.waiting.append(f"{label}: {attempt['task']} re-opened; the Worker runs its agent next")
             return False
@@ -404,8 +545,7 @@ class RepairStep:  # pylint: disable=too-few-public-methods
                          f"its launches are used up ({used} of {budget}; never refunded); ")
                 report.attention.append(
                     f"{label} stopped: {task.id} needs an operator ({sanitize(why, 300)}). The attempt stays open: "
-                    f"{again}`python -m feature_coordinator github repair abandon {feature.id} --reason … --apply` "
-                    "ends it")
+                    f"{again}{abandon_command(attempt, feature.id)} ends it")
             else:
                 report.waiting.append(f"{label}: {task.id} is {status} (the Worker runs its agent)")
             return False
@@ -418,39 +558,64 @@ class RepairStep:  # pylint: disable=too-few-public-methods
                 f"{label} stopped: {task.id} is verified, but the Worker's outcome of its launch needs an operator "
                 f"({sanitize(rec.attention.get('reason'), 300)}). Nothing is pushed; the attempt stays open: after "
                 f"inspecting it, `python -m feature_coordinator worker reset-retries {task.id} --apply` accepts the "
-                f"verified result; `python -m feature_coordinator github repair abandon {feature.id} --reason … "
-                "--apply` ends it")
+                f"verified result; {abandon_command(attempt, feature.id)} ends it")
             return False
+        return self._accept(feature, attempt, task, report)
+
+    def _accept(self, feature: Feature, attempt: Mapping[str, Any], task: Task, report: RepairStepReport) -> bool:
+        """The verified, settled result of the attempt's agent: True once the attempt is recorded `verified` — a new
+        head, only the task's own work, every dependent verified at it too; otherwise the attempt ends, or waits."""
         head = task.evidence.head_sha if task.evidence else ""
         local = self.git.rev_parse(f"refs/heads/{feature.branch}")
         if head == attempt["review_head"]:
+            if not self._reverify(feature, attempt, report):  # a revision's dependents: verified again as they were
+                return False
             self._end(feature, attempt, "no-changes", f"the repair agent changed nothing: {task.id} was verified again "
                                                       f"at the reviewed head {head[:12]}", report)
         if head != local or not self.git.is_ancestor(attempt["review_head"], head):
             self._end(feature, attempt, "failed", f"{task.id} was verified at {head[:12]}, not at the feature branch's "
                                                   f"continuation of {attempt['review_head'][:12]} (now {local[:12]})",
                       report)
-        foreign = self._foreign(task, attempt["review_head"], head)
+        foreign = self._foreign(self._owners(feature.id, attempt), attempt["review_head"], head)
         if foreign:
             self._end(feature, attempt, "failed", f"{attempt['review_head'][:12]}..{head[:12]} is not only {task.id}'s "
                                                   f"own work: {foreign}; nothing is pushed", report)
+        if not self._reverify(feature, attempt, report):
+            return False
         self._update(feature.id, attempt["id"], event="repair-verified", status="verified", verified_head=head,
                      verified_at=utc_now())
         self._fault(f"crash-after-verified:{feature.id}")
-        report.events.append(f"{label}: {task.id} verified again at {head[:12]} (its required gates passed)")
+        report.events.append(f"{feature.id}: {attempt_label(attempt)} of PR #{attempt['pr']}: {task.id} verified "
+                             f"again at {head[:12]} (its required gates passed)")
         return True
 
-    def _foreign(self, task: Task, old: str, new: str) -> str:
-        """Why the commits old..new are not all the task's own work, checked BEFORE they are pushed: plain commits made
-        by the Git coordinator for this task, changing only paths its role may write ('' : they are)."""
-        commits, merges = self.git.commits_between(old, new), self.git.merge_commits(old, new)
-        others = [c[:12] for c in commits if self.git.trailers(c).get("Feature-Task") != [task.id]]
-        touched = {p for c in commits if c not in merges for p in self.git.touched_paths(f"{c}^", c)}  # each commit's
-        outside = sorted(p for p in touched if not self.coord.policy.check(task.role, p, grants=task.grants).allowed)
+    def _owners(self, feature_id: str, attempt: Mapping[str, Any]) -> dict[str, Task]:
+        """The tasks whose commits on top of the reviewed head may be pushed: the attempt's own, and those of the
+        feature's earlier attempts at the same head (a revision may continue what an ended attempt left)."""
+        record = load_repair(self.store, feature_id)
+        ids = {attempt["task"], *(a["task"] for a in (record.attempts if record else [])
+                                  if (a["pr"], a["review_head"]) == (attempt["pr"], attempt["review_head"]))}
+        return {t: self.store.load_task(t) for t in sorted(ids)}
+
+    def _foreign(self, owners: Mapping[str, Task], old: str, new: str) -> str:
+        """Why the commits old..new are not all the *owners*' own work, checked BEFORE they are pushed: plain commits
+        made by the Git coordinator for one of these tasks, changing only paths that task's role may write ('' : they
+        are)."""
+        merges, others, outside = self.git.merge_commits(old, new), [], set()
+        for commit in self.git.commits_between(old, new):
+            trailer = self.git.trailers(commit).get("Feature-Task") or []
+            owner = owners.get(trailer[0]) if len(trailer) == 1 else None
+            if owner is None:
+                others.append(commit[:12])
+            if commit not in merges:  # each commit's paths
+                outside |= {p for p in self.git.touched_paths(f"{commit}^", commit) if not any(
+                    self.coord.policy.check(t.role, p, grants=t.grants).allowed
+                    for t in ([owner] if owner else owners.values()))}
+        roles = ", ".join(sorted({t.role for t in owners.values()}))
         return "; ".join(why for bad, why in (
             (merges, f"merge commit(s) {[m[:12] for m in merges]}"),
-            (others, f"commit(s) {others} not made by the Git coordinator for {task.id}"),
-            (outside, f"path(s) {task.role} may not write: {[sanitize(p, 120) for p in outside[:10]]}")) if bad)
+            (others, f"commit(s) {others} not made by the Git coordinator for {', '.join(owners)}"),
+            (outside, f"path(s) {roles} may not write: {[sanitize(p, 120) for p in sorted(outside)[:10]]}")) if bad)
 
     def _stale(self, feature: Feature, attempt: Mapping[str, Any]) -> str:
         """Why the attempt's findings no longer apply ('' : they still do): the recorded candidate, the current review
@@ -459,6 +624,8 @@ class RepairStep:  # pylint: disable=too-few-public-methods
         local = next((why for bad, why in (
             (cand is None or (cand.number, cand.head_sha) != (attempt["pr"], attempt["review_head"]),
              "the recorded PR candidate changed"),
+            (bool(attempt.get("revision")) and request_digest(attempt) != attempt["revision"]["sha256"],
+             "the recorded revision request does not match its digest"),
             (True, self._review_gone(feature.id, attempt))) if bad and why), "")
         if local:
             return local
@@ -476,11 +643,11 @@ class RepairStep:  # pylint: disable=too-few-public-methods
                                                     f"pushed): the findings of {attempt['review_head'][:12]} no "
                                                     "longer apply")) if bad), "")
 
-    def _binding_problem(self, feature: Feature, attempt: Mapping[str, Any]) -> str:
+    def _binding_problem(self, feature: Feature, attempt: Mapping[str, Any], *, fetch: bool = True) -> str:
         """Why the answered review's binding no longer holds for the REVIEWED head ('' : it holds): ReviewRunner's own
         binding, re-derived now for the PR at the reviewed head — the base branch fetched, the merge base, the approval,
         the plan — must equal the entry's (the local branch may already be at the repaired head). A failed read
-        raises (the step or the launch waits)."""
+        raises (the step or the launch waits). *fetch* False: a dry run (the last fetched base branch)."""
         review, intake = load_review(self.store, feature.id), load_intake(self.store, feature.id)
         entry = review.entry(attempt["review"]) if review else None
         if entry is None or intake is None:
@@ -490,7 +657,7 @@ class RepairStep:  # pylint: disable=too-few-public-methods
         except GitHubNotFoundError:
             return f"PR #{attempt['pr']} no longer exists"
         binding, problems = ReviewRunner(self.coord)._bind(  # pylint: disable=protected-access
-            feature, intake, dataclasses.replace(pr, head_sha=attempt["review_head"]), True)
+            feature, intake, dataclasses.replace(pr, head_sha=attempt["review_head"]), fetch)
         changed = [k for k in BINDING_KEYS if entry["binding"].get(k) != binding.get(k)]
         why = "; ".join(([f"changed: {', '.join(changed)}"] if changed else []) + problems)
         return (f"review {attempt['review']} no longer holds for the reviewed head {attempt['review_head'][:12]} "
@@ -524,7 +691,7 @@ class RepairStep:  # pylint: disable=too-few-public-methods
         cand = self.store.load_feature(feature.id).pull_request
         if cand is None or (cand.number, cand.head_sha) != (attempt["pr"], old):
             return "the recorded PR candidate changed during the repair"
-        foreign = self._foreign(self.store.load_task(attempt["task"]), old, head)
+        foreign = self._foreign(self._owners(feature.id, attempt), old, head)
         if foreign:
             return f"{old[:12]}..{head[:12]} is not only {attempt['task']}'s own work: {foreign}"
         intake = load_intake(self.store, feature.id)
@@ -581,7 +748,7 @@ class RepairStep:  # pylint: disable=too-few-public-methods
         except GitOperationError as exc:  # an unclean checkout, a busy Git lock: retried by the next step
             if isinstance(exc, GitConfigExecutionError):
                 raise
-            report.deferred.append(f"{feature.id}: repair attempt {attempt['number']}: not pushed yet: "
+            report.deferred.append(f"{feature.id}: {attempt_label(attempt)}: not pushed yet: "
                                    f"{sanitize(exc, 300)}")
             return
         finally:
@@ -590,15 +757,15 @@ class RepairStep:  # pylint: disable=too-few-public-methods
         self._fault(f"crash-after-push:{feature.id}")
         self._update(feature.id, attempt["id"], event="repair-pushed", status="pushed", pushed={
             "sha": result.sha, "before": result.before, "pushed": result.pushed, "at": utc_now()})
-        report.events.append(f"{feature.id}: repair attempt {attempt['number']}: pushed {head[:12]} to "
+        report.events.append(f"{feature.id}: {attempt_label(attempt)}: pushed {head[:12]} to "
                              f"{feature.branch} (PR #{attempt['pr']}; a fast-forward of {old[:12]})" if result.pushed
-                             else f"{feature.id}: repair attempt {attempt['number']}: origin already has {head[:12]}")
+                             else f"{feature.id}: {attempt_label(attempt)}: origin already has {head[:12]}")
 
     def _revalidate(self, feature: Feature, attempt: dict[str, Any], report: RepairStepReport) -> None:
         """revalidate.py at exactly the pushed head; the candidate moves only if it validates."""
         head = attempt["verified_head"]
         result = PullRequestRevalidator(self.coord).run(feature.id, apply=True, expected_head=head,
-                                                        actor=f"worker repair {attempt['id']}")
+                                                        actor=f"worker {attempt_kind(attempt)} {attempt['id']}")
         self._fault(f"crash-after-revalidate:{feature.id}")
         cand = self.store.load_feature(feature.id).pull_request
         if result.status == "revalidated" or (result.status == "unchanged" and cand and cand.head_sha == head):
@@ -610,7 +777,7 @@ class RepairStep:  # pylint: disable=too-few-public-methods
             self._update(feature.id, attempt["id"], event="repair-completed", status="completed",
                          revalidation=op, finished_at=utc_now(),
                          reason=f"PR #{attempt['pr']} revalidated at {head[:12]}")
-            report.events += [*result.lines, f"{feature.id}: repair attempt {attempt['number']} completed: PR "
+            report.events += [*result.lines, f"{feature.id}: {attempt_label(attempt)} completed: PR "
                                              f"#{attempt['pr']} is at {head[:12]}; a new independent AI review of it "
                                              "is required (the review step starts it)"]
             report.deferred += result.deferred
@@ -621,7 +788,7 @@ class RepairStep:  # pylint: disable=too-few-public-methods
         pushed_at = epoch((attempt.get("pushed") or {}).get("at")) or 0.0
         if result.status == "stale" and result.to_head in ("", attempt["review_head"], head) \
                 and time.time() - pushed_at < STALE_GRACE_SECONDS:
-            report.waiting.append(f"{feature.id}: repair attempt {attempt['number']}: PR #{attempt['pr']} does not "
+            report.waiting.append(f"{feature.id}: {attempt_label(attempt)}: PR #{attempt['pr']} does not "
                                   f"show {head[:12]} on GitHub yet; it is revalidated by a later step")
             return
         reason = "; ".join(result.attention or result.deferred) or result.status
@@ -659,14 +826,15 @@ class RepairStep:  # pylint: disable=too-few-public-methods
         reason = sanitize(reason, 900)
         self._update(feature.id, attempt["id"], event="repair-ended", status=status, finished_at=utc_now(),
                      reason=reason)
-        report.attention.append(f"{feature.id}: repair attempt {attempt['number']} ended ({status}): {reason}")
+        report.attention.append(f"{feature.id}: {attempt_label(attempt)} ended ({status}): {reason}")
         raise _Stopped(reason)
 
     def _ended(self, feature: Feature, attempt: Mapping[str, Any], report: RepairStepReport) -> None:
         """The current review was already answered by *attempt*: a failed or empty attempt still needs an operator."""
         if attempt["status"] in ("failed", "no-changes"):
-            report.attention.append(f"{feature.id}: repair attempt {attempt['number']} ended ({attempt['status']}): "
-                                    f"{attempt['reason']}; automatic repair does not try this review again")
+            report.attention.append(f"{feature.id}: {attempt_label(attempt)} ended ({attempt['status']}): "
+                                    f"{attempt['reason']}; automatic repair does not try this review again"
+                                    + ("; an operator may request another revision" if attempt.get("revision") else ""))
 
     def _stop(self, feature: Feature, entry: Mapping[str, Any], report: RepairStepReport, reason: str) -> NoReturn:
         """Automatic repair stops for this review: NEEDS_ATTENTION, recorded (and its event written) once."""
@@ -705,21 +873,26 @@ class RepairStep:  # pylint: disable=too-few-public-methods
 
 # -- the operator's commands (repair_commands.py) ----------------------------------------------------------------------
 
-def abandon(store: Any, feature_id: str, *, reason: str, actor: str, apply: bool) -> list[str]:
+def abandon(store: Any, feature_id: str, *, reason: str, actor: str, apply: bool,  # pylint: disable=too-many-arguments
+            revision_only: bool = False) -> list[str]:
     """An operator ends the feature's open attempt (`abandoned`, with who and why). Refused while its agent runs or a
     launch is in flight. Nothing else changes: the task, the branch, the PR and every record stay as they are, and
-    publication resumes its own checks (a branch the agent moved stops it, as a person's push would)."""
+    publication resumes its own checks (a branch the agent moved stops it, as a person's push would). *revision_only*
+    (`github revision cancel`): only an operator's revision, never an automatic repair."""
     with store.locks.repair().acquire():
         record = load_repair(store, feature_id)
         attempt = record.open_attempt() if record else None
         if attempt is None:
             raise CoordinatorError(f"{feature_id} has no open repair attempt")
+        if revision_only and not attempt.get("revision"):
+            raise CoordinatorError(f"the open attempt of {feature_id} is an automatic repair, not a revision: "
+                                   f"{abandon_command(attempt, feature_id)} ends it")
         flight = (store.load_record("scheduling", attempt["task"]) or {}).get("in_flight")
         if store.load_claim(attempt["task"]) or flight:
-            raise CoordinatorError(f"the agent of repair attempt {attempt['number']} runs ({attempt['task']} is "
+            raise CoordinatorError(f"the agent of {attempt_label(attempt)} runs ({attempt['task']} is "
                                    "claimed or its launch is in flight): stop it first (`worker pause`, then wait, or "
                                    "`worker stop`)")
-        lines = [f"{feature_id}: repair attempt {attempt['number']} ({attempt['status']}, review {attempt['review']}, "
+        lines = [f"{feature_id}: {attempt_label(attempt)} ({attempt['status']}, review {attempt['review']}, "
                  f"task {attempt['task']} {store.load_task(attempt['task']).state.value})"]
         if not apply:
             return [*lines, "dry run — pass --apply to abandon it"]
@@ -731,7 +904,7 @@ def abandon(store: Any, feature_id: str, *, reason: str, actor: str, apply: bool
                 raise CoordinatorError(f"{feature_id}'s open repair attempt changed; run it again")
             if store.load_claim(attempt["task"]) or (store.load_record("scheduling", attempt["task"]) or {}).get(
                     "in_flight"):
-                raise CoordinatorError(f"the agent of repair attempt {attempt['number']} was just launched: stop it "
+                raise CoordinatorError(f"the agent of {attempt_label(attempt)} was just launched: stop it "
                                        "first")
             current.update(status="abandoned", finished_at=utc_now(), actor=actor,
                            reason=sanitize(f"abandoned by {actor}: {reason}", 600))
@@ -739,7 +912,7 @@ def abandon(store: Any, feature_id: str, *, reason: str, actor: str, apply: bool
             store.save_record("repair", record)
             store.append_event("repair-abandoned", feature=feature_id, attempt=current["id"], actor=actor,
                                reason=sanitize(reason, 300))
-    return [*lines, f"{feature_id}: repair attempt {attempt['number']} abandoned; automatic repair does not try "
+    return [*lines, f"{feature_id}: {attempt_label(attempt)} abandoned; automatic repair does not try "
                     f"review {attempt['review']} again"]
 
 
@@ -748,16 +921,17 @@ def launch_refusal(coord: Any, task: Task, launches: int, per_task: int) -> Outc
 
     - Not a due repair agent: `worker.max_launches_per_task` against the task's scheduling *launches*, exactly as
       before.
-    - A due repair agent: github.repair enabled, the attempt's OWN launches against
+    - A due repair agent: github.repair (a revision: github.revision) enabled, the attempt's OWN launches against
       `github.repair.max_launches_per_attempt`, then its PR and review re-read now (`launch_problem`: an attempt
       whose PR or review changed ends there, and nothing starts)."""
     attempt = agent_attempt(coord.store, load_repair(coord.store, task.feature_id))
     if attempt is None or attempt["task"] != task.id:
         exhausted = launches >= per_task
         return Outcome(CRITICAL, f"launch budget exhausted ({launches} of {per_task})") if exhausted else None
-    cfg, label = coord.config.github.repair, f"repair attempt {attempt['number']}"
-    if not cfg.enabled:
-        return Outcome(CANCELLED, f"github.repair.enabled is false: {label} starts no agent (`github repair abandon` "
+    cfg, label = coord.config.github.repair, attempt_label(attempt)
+    if not attempt_enabled(coord.config, attempt):
+        kind, end = attempt_kind(attempt), "cancel" if attempt.get("revision") else "abandon"
+        return Outcome(CANCELLED, f"github.{kind}.enabled is false: {label} starts no agent (`github {kind} {end}` "
                                   "ends it)")
     if int(attempt["launches"]) >= cfg.max_launches_per_attempt:
         return Outcome(CRITICAL, f"launch budget exhausted ({attempt['launches']} of {cfg.max_launches_per_attempt}) "
@@ -796,6 +970,7 @@ def repair_rows(store: Any) -> list[dict[str, Any]]:
         record = RepairRecord.from_dict(raw)
         last = record.attempts[-1] if record.attempts else None
         rows.append({"feature": record.id, "issue": record.issue_number, "attempts": len(record.attempts),
+                     "kind": attempt_kind(last) if last else None,
                      "open": bool(record.open_attempt()), "status": last["status"] if last else None,
                      "attempt": last["id"] if last else None, "review": last["review"] if last else None,
                      "head": (last.get("verified_head") or last["review_head"]) if last else None,

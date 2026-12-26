@@ -1251,7 +1251,7 @@ The design sends a defect to a repair task on its own branch and starts a new jo
 - The repair itself is ordinary authored work through the existing feature workflow: an approved Issue, the owning roles' write scopes and commit gates, its own branch. Nothing new is opened or scheduled by an integration job, and the Worker starts nothing for a NEEDS_REPAIR job.
 - The repaired source is a new commit: `integration abort --job J` and a **new** `integration intake`. The new job has its own SHA, its own signed approval and its own evidence. The old job's approval record is refused for it (it names the other job and SHA), and no validation or review evidence is copied. While the old job is open the branch cannot be taken by a second job.
 
-**Not implemented: Issue #67** (revising and re-reviewing an already published Draft PR). §16's open question stays open: W4.7 never follows a moving PR head, so a revision is a new job. The state machine is unchanged: NEEDS_REPAIR ends in ABORTED by the operator's abort (§6 item 7's proposal); no `SUPERSEDED` state and no in-place `NEEDS_REPAIR → INTAKE` edge were added.
+**Issue #67** (revising and re-reviewing an already published Draft PR) was not implemented in M6. W4.6.2 implements it for the Draft PRs of approved Issues ([github-intake.md §15](github-intake.md#15-operator-requested-revisions-of-a-draft-pr-w462-issue-67)), not for integration jobs. §16's open question stays open for those: W4.7 never follows a moving PR head, so a revision is a new job. The state machine is unchanged: NEEDS_REPAIR ends in ABORTED by the operator's abort (§6 item 7's proposal); no `SUPERSEDED` state and no in-place `NEEDS_REPAIR → INTAKE` edge were added.
 
 ## 67. Decisions taken in M6 that need operator confirmation
 
