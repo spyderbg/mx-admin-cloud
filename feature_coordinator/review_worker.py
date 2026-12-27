@@ -160,13 +160,12 @@ class WorkerReviewRunner(ReviewRunner):  # pylint: disable=too-few-public-method
         try:
             handle = self.start(["github", "review", "exec", str(run_dir)], f"review-{key}.{run}.log",
                                 process_environment(tag))
-        except OSError as exc:  # nothing started, no model request: the attempt is given back
+        except OSError as exc:  # nothing started, no model request: given back; an unavailable reviewer from now on
             self._update(feature_id, key, lambda e: (e["attempt_log"].append({
                 "attempt": attempt, "status": "not-started", "error": sanitize(exc, 300), "ended_at": utc_now()}),
-                e.update(attempts=attempt - 1, running=None, status="pending")),
-                         event=("review-deferred", {"status": "not-started", "error": sanitize(exc, 300)}))
-            report.status = "deferred"
-            report.deferred.append(f"{feature_id}: the reviewer process could not be started: {sanitize(exc, 300)}")
+                e.update(attempts=attempt - 1, running=None, status="pending")))
+            self.unavailable(feature_id, key, f"the reviewer process could not be started: {sanitize(exc, 200)}",
+                             report)
             return
         _CHILDREN[tag] = handle
         self._fault(f"crash-after-reviewer-started:{feature_id}")
@@ -295,14 +294,15 @@ class ReviewStep:  # pylint: disable=too-few-public-methods
                     "kind": kind, "reason": sanitize(why, 300), "at": utc_now(), "pids": pids}),
                                     event=("review-process-stopping", {"cause": kind, "pids": pids}))
             survivors = stop_attempt(running, self.config.runtime.terminate_grace_seconds)
-            with self.store.transaction():
-                self.store.append_event("review-process-stopped", feature=feature_id, review=key, cause=kind, pids=pids,
-                                        survivors=survivors)
-            report.events.append(f"{feature_id}: stopped the reviewer process of review {key}: {why}")
+            if survivors != running.get("survivors"):  # the next step tries again; the same result is recorded once
+                self.runner._update(feature_id, key, lambda e: e["running"].update(survivors=survivors),  # pylint: disable=protected-access
+                                    event=("review-process-stopped", {"cause": kind, "pids": pids,
+                                                                      "survivors": survivors}))
             if survivors:
                 report.attention.append(f"{feature_id}: processes {survivors} of review {key}'s reviewer could not be "
-                                        "stopped; no reviewer starts while they live")
+                                        f"stopped ({why}); no reviewer starts while they live")
                 return True
+            report.events.append(f"{feature_id}: stopped the reviewer process of review {key}: {why}")
         if moot:
             self._discard(feature_id, self.runner._now(feature_id, key), moot, report)  # pylint: disable=protected-access
             return False
