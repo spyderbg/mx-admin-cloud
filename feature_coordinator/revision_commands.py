@@ -83,6 +83,8 @@ def cmd_show(args: argparse.Namespace, config: ProjectConfig) -> int:
                   for f in attempt["findings"]]
         lines += [f"    - feedback from {f['source']} ({f['author']}): " + f["text"].replace("\n", "\n      ")
                   for f in asked["feedback"]]
+        if attempt.get("commits"):
+            lines.append(f"    commits made: {', '.join(c['sha'][:12] for c in attempt['commits'])}")
         if attempt["verified_head"]:
             lines.append(f"    verified at {attempt['verified_head'][:12]}, pushed "
                          f"{(attempt.get('pushed') or {}).get('at') or 'not yet'}, revalidation "

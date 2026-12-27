@@ -15,6 +15,9 @@ Draft PR, never rewritten:
     completed: the PR's head was revalidated (revalidate.py) and the recorded candidate moved to it
     failed | no-changes | abandoned: ended without a new candidate; an operator decides
 
+`commits` lists the exact commits the coordinator made from the attempt's agent runs, each recorded before the branch
+moved to it (`record_commit`).
+
 While an attempt is `started` and its task not verified, the service treats the feature (still in `review`) like
 the active feature (`repairing_features`) and runs only the attempt's own task of it (`launchable`); nothing else
 changes in the service's cycle.
@@ -34,7 +37,7 @@ import secrets
 from dataclasses import asdict, dataclass, field
 from typing import Any, Mapping
 
-from .errors import CoordinatorError, StateDirError
+from .errors import CoordinatorError, GitOperationError, StateDirError
 from .model import FeatureState, Task, TaskState, utc_now
 from .review_context import clean
 
@@ -216,6 +219,31 @@ def count_launch(store: Any, task: Task, per_attempt: int) -> bool:
     record.updated_at = utc_now()
     store.save_record("repair", record)
     return True
+
+
+def record_commit(store: Any, task: Task, sha: str, parent: str) -> None:
+    """Write-ahead, BEFORE the feature branch moves to it (gitops.commit `on_commit`): the exact commit *sha* that the
+    coordinator built from the run of *task*'s open attempt. This record — never a commit's own trailers, which anyone
+    can write — is what lets a later revision continue unpushed commits (`recorded_commits`). Without an open attempt of
+    *task* the commit is refused. Called under git.lock: nothing that waits for git.lock inside a transaction can run
+    beside it (`activate` needs project.lock EXCLUSIVE first, which the run's claim holds shared), and the wait is
+    bounded, as for gitops.push_branch's `on_push`."""
+    with store.transaction():
+        record = load_repair(store, task.feature_id)
+        attempt = record.open_attempt() if record else None
+        if record is None or attempt is None or attempt["task"] != task.id:
+            raise GitOperationError(f"{task.id} has no open repair attempt or revision: its commit is not made")
+        attempt.setdefault("commits", []).append({"sha": sha, "parent": parent, "at": utc_now()})
+        record.updated_at = utc_now()
+        store.save_record("repair", record)
+
+
+def recorded_commits(record: RepairRecord | None, pr: int, head: str) -> dict[str, str]:
+    """commit → task: every commit recorded as made by an attempt (of either kind) of PR *pr* at reviewed head *head*.
+    An attempt whose agent committed nothing, or never started, contributes none; neither does one an earlier build
+    recorded without its commits."""
+    return {c["sha"]: a["task"] for a in (record.attempts if record else [])
+            if (a["pr"], a["review_head"]) == (pr, head) for c in a.get("commits") or []}
 
 
 def reopened_by_repair(store: Any, task: Task) -> bool:

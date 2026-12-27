@@ -337,8 +337,11 @@ class GitCoordinator:  # pylint: disable=too-many-public-methods
 
     # -- role-scoped commits -------------------------------------------------
 
-    def commit(self, request: CommitRequest, *, author: tuple[str, str] | None = None) -> CommitResult:
-        """Land a role-scoped commit on the feature branch. See the module docstring."""
+    def commit(self, request: CommitRequest, *, author: tuple[str, str] | None = None,
+               on_commit: Callable[[str, str], None] | None = None) -> CommitResult:
+        """Land a role-scoped commit on the feature branch. See the module docstring. W4.6.2: *on_commit* (commit,
+        parent) — called with the finished commit object right before the branch moves to it (the caller records the
+        exact commit it is about to land; if it raises, the branch does not move)."""
         with self.locks.git().acquire(timeout=self.lock_timeout):
             # gitsafe: never build or land a commit while the checkout's own Git config could run a
             # program (an agent may have written .git/config during the run). Fail closed.
@@ -372,6 +375,8 @@ class GitCoordinator:  # pylint: disable=too-many-public-methods
             if request.checkpoint_id:
                 message += f"{CHECKPOINT_TRAILER}: {request.checkpoint_id}\n"
             sha = self._commit_tree(tree, head, message, commit_env)
+            if on_commit is not None:
+                on_commit(sha, head)
             result = subprocess.run(
                 self._argv("update-ref", "-m", f"feature-coordinator: {request.task_id}",
                            f"refs/heads/{request.branch}", sha, head),

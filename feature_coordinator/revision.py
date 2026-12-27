@@ -6,8 +6,9 @@
 The independent AI review (review.py) of a Draft PR ended (PASS, PASS_WITH_NOTES, REQUEST_CHANGES or ERROR), and the
 operator wants changes on the SAME PR. This module only checks and records that request; it starts no agent, pushes
 nothing and changes no task. The Worker's repair step (repair.py) then runs it like a repair attempt: the task
-re-opened, its agent run through the ordinary task path within the attempt's launch budget, its gates, the fast-forward
-push to the PR's branch, the revalidation at exactly that head, and a new independent review.
+re-opened, its agent run through the ordinary task path within the attempt's launch budget, its gates and then every
+integration gate at the new head, the fast-forward push to the PR's branch, the revalidation at exactly that head, and a
+new independent review.
 
 What a request is bound to (`request_digest`; checked against fresh reads again before the task is re-opened and before
 each launch, and the PR, review, approval and commits before the push): the recorded PR, the CURRENT complete review
@@ -17,10 +18,11 @@ and the exact texts of what is asked:
   - findings the operator selects by number from that review entry. They are another model's text: data for the agent;
   - the operator's own feedback, given on the command line or in a file;
   - a comment of the PR's conversation the operator names by ID. Naming it is not enough: its author must be allowed to
-    give commands (`github.command_authors` with `github.command_min_permission`, the `/worker approve` rule), it must
-    never have been edited, and it must not be a comment of the coordinator itself (an AI review the coordinator posted
-    under the shared account would otherwise become the operator's instructions). Its text is copied into the request:
-    a later edit changes nothing. No other comment of a PR is ever read as an instruction.
+    give commands (`github.command_authors` with `github.command_min_permission`, the `/worker approve` rule), GitHub's
+    times must show that it was never edited (both reported, valid and equal: `_edit_problem`), and it must not be a
+    comment of the coordinator itself (an AI review the coordinator posted under the shared account would otherwise
+    become the operator's instructions). Its text is copied into the request: a later edit changes nothing. No other
+    comment of a PR is ever read as an instruction.
 
 Feedback never changes the approved Issue: the agent gets it as a request WITHIN the approved task, whose acceptance
 criteria, role scope and grants stay as they are (repair_record.repair_brief). A change of the specification itself
@@ -35,9 +37,11 @@ the automatic repair of W4.8.1). Repeating a request that is already open change
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping, NoReturn, Sequence
 
+from .autonomy import epoch
 from .config import MAX_REVISIONS
 from .errors import CoordinatorError
 from .intake import has_coordinator_marker, load_intake
@@ -48,6 +52,7 @@ from .repair_record import OPEN_STATUSES, RepairRecord, abandon_command, load_re
 from .review import binding_digest, load_review
 from .review_context import clean
 
+_TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")  # GitHub's timestamps (issues.py)
 MAX_FEEDBACK_CHARACTERS = 8000   # all feedback texts of one request together
 LOCK_WAIT_SECONDS = 15.0         # a publication pass or a review step holds its lock for seconds
 
@@ -222,9 +227,9 @@ def _feedback(coord: Any, feature_id: str, asked: Asked) -> list[dict[str, Any]]
             unauthorized = coord.sync.authorize(comment)
             if unauthorized:
                 _refuse(feature_id, f"comment {comment_id} is not authorized input: {unauthorized}")
-            if comment.updated_at and comment.updated_at != comment.created_at:
-                _refuse(feature_id, f"comment {comment_id} was edited after it was posted ({comment.updated_at}); post "
-                                    "a new one, or give the text with --feedback")
+            edited = _edit_problem(comment)
+            if edited:
+                _refuse(feature_id, f"comment {comment_id} {edited}; post a new one, or give the text with --feedback")
             items.append({"source": f"comment {comment_id}", "author": comment.author, "url": comment.url,
                           "text": comment.body})
     for item in items:
@@ -236,6 +241,15 @@ def _feedback(coord: Any, feature_id: str, asked: Asked) -> list[dict[str, Any]]
     if total > MAX_FEEDBACK_CHARACTERS:
         _refuse(feature_id, f"the feedback has {total} characters; at most {MAX_FEEDBACK_CHARACTERS} are accepted")
     return items
+
+
+def _edit_problem(comment: Any) -> str:
+    """Why *comment* is not shown to be unedited ('' : it is). Positive evidence only: GitHub reports both times, both
+    are valid, and they are equal; a missing or malformed time proves nothing, so it is refused."""
+    times = (comment.created_at, comment.updated_at)
+    if not all(isinstance(t, str) and _TIME_RE.fullmatch(t) and epoch(t) is not None for t in times):
+        return f"cannot be shown to be unedited (created {times[0]!r}, updated {times[1]!r})"
+    return "" if times[0] == times[1] else f"was edited after it was posted ({times[1]})"
 
 
 def request_text_digest(text: str) -> str:

@@ -60,8 +60,12 @@ path above — launch budget, gates, push, revalidation, a new review — with t
   - the operator names the task, so the feature may have several tasks and roles. Tasks that depend on the revised one
     are re-opened with it and verified again at the new head by their own required gates, without an agent, before
     anything is pushed (`_reverify`); one that fails ends the revision, and the operator may request a revision of it;
-  - it may continue an ended attempt of the same reviewed head: the unpushed commits that attempt left on the local
-    branch are kept and pushed only together, each checked as its own task's work (`_owners`, `_foreign`).
+  - every gate the revalidation will require — the integration gates too — passes at exactly the proposed commit BEFORE
+    it is pushed (`_gates_pass`); the PR and its branch stay at the reviewed head otherwise. The revalidation after the
+    push is unchanged. (An automatic repair still pushes after its task's gates and is judged by the revalidation.);
+  - it may continue ended attempts of the same reviewed head: the unpushed commits they left on the local branch are
+    kept. Only commits the coordinator recorded when it made them from an attempt's agent run count (`_authored`,
+    `_foreign`); any other commit on the branch, whatever its trailers say, is never adopted or pushed.
 """
 
 from __future__ import annotations
@@ -83,6 +87,7 @@ from .errors import (
     RemoteRejectedError,
     ScopeViolationError,
     SimulatedCrash,
+    WritersActiveError,
 )
 from .intake import issue_problem, known_problem, load_intake
 from .integration_slot import execution_owner
@@ -90,7 +95,6 @@ from .model import Feature, FeatureState, Task, TaskState, utc_now, validate_dag
 from .publish import PROTECTED_BRANCHES, PullRequestPublisher
 from .redaction import sanitize
 from .repair_record import (
-    OPEN_STATUSES,
     RepairRecord,
     abandon_command,
     agent_attempt,
@@ -99,12 +103,13 @@ from .repair_record import (
     attempt_label,
     findings_digest,
     load_repair,
+    recorded_commits,
     request_digest,
 )
 from .review import BINDING_KEYS, ReviewRunner, load_review, review_evidence
 from .review_process import attempt_processes
 from .review_result import BLOCKING
-from .revalidate import PullRequestRevalidator, load_revalidation
+from .revalidate import PullRequestRevalidator, load_revalidation, revalidation_gates
 
 WAITING, NEEDS_ATTENTION = "WAITING", "NEEDS_ATTENTION"  # the Worker's states (autonomy.py)
 STALE_GRACE_SECONDS = 1800.0  # GitHub's PR head follows a push within seconds; still stale after this: an operator
@@ -306,10 +311,9 @@ class RepairStep:  # pylint: disable=too-few-public-methods
                    or (None if left else self.publisher._head_problem(feature, cand)) or "")  # pylint: disable=protected-access
 
     def _leftover(self, feature: Feature, revision: Mapping[str, Any]) -> bool:
-        """Whether the local branch is ahead of the reviewed head only by the own commits of ended attempts of it."""
-        record, old = load_repair(self.store, feature.id), revision["review_head"]
-        if record is None or not any(a["review_head"] == old and a["status"] not in OPEN_STATUSES
-                                     for a in record.attempts):
+        """Whether the local branch is ahead of the reviewed head only by commits recorded as made by attempts of it."""
+        old, (owners, made) = revision["review_head"], self._authored(feature.id, revision)
+        if not made:  # no attempt at this head committed anything: whatever is on the branch is not theirs
             return False
         try:
             local = self.git.rev_parse(f"refs/heads/{feature.branch}")
@@ -318,7 +322,7 @@ class RepairStep:  # pylint: disable=too-few-public-methods
         except GitOperationError:  # a missing branch: `_head_problem` says so
             return False
         return local != old and self.git.is_ancestor(old, local) \
-            and not self._foreign(self._owners(feature.id, revision), old, local)
+            and not self._foreign(owners, old, local, made)
 
     def _reviewer_running(self) -> bool:
         for raw in self.store.list_records("review"):
@@ -378,7 +382,8 @@ class RepairStep:  # pylint: disable=too-few-public-methods
                        "review": entry["key"], "review_head": cand.head_sha, "pr": cand.number, "task": task.id,
                        "role": task.role, "findings": findings, "findings_sha256": findings_digest(findings),
                        "started_at": utc_now(), "reopened_at": "", "launches": 0, "verified_head": "",
-                       "verified_at": "", "pushing": None, "pushed": None, "revalidation": None, "finished_at": "",
+                       "verified_at": "", "commits": [], "pushing": None, "pushed": None, "revalidation": None,
+                       "finished_at": "",
                        "reason": "", "actor": actor, **({"revision": dict(revision)} if revision else {})}
             record.attempts.append(attempt)
             record.stopped, record.updated_at = None, utc_now()
@@ -487,6 +492,8 @@ class RepairStep:  # pylint: disable=too-few-public-methods
         if attempt["status"] in ("verified", "pushed") and not self._settled(feature, attempt, report):
             return
         if attempt["status"] == "verified":
+            if attempt.get("revision") and not self._gates_pass(feature, attempt, report):
+                return
             self._push(feature, attempt, report)
             attempt = self._attempt(feature.id, attempt["id"])
         if attempt["status"] == "pushed":
@@ -576,7 +583,8 @@ class RepairStep:  # pylint: disable=too-few-public-methods
             self._end(feature, attempt, "failed", f"{task.id} was verified at {head[:12]}, not at the feature branch's "
                                                   f"continuation of {attempt['review_head'][:12]} (now {local[:12]})",
                       report)
-        foreign = self._foreign(self._owners(feature.id, attempt), attempt["review_head"], head)
+        owners, made = self._authored(feature.id, attempt)
+        foreign = self._foreign(owners, attempt["review_head"], head, made)
         if foreign:
             self._end(feature, attempt, "failed", f"{attempt['review_head'][:12]}..{head[:12]} is not only {task.id}'s "
                                                   f"own work: {foreign}; nothing is pushed", report)
@@ -589,23 +597,25 @@ class RepairStep:  # pylint: disable=too-few-public-methods
                              f"again at {head[:12]} (its required gates passed)")
         return True
 
-    def _owners(self, feature_id: str, attempt: Mapping[str, Any]) -> dict[str, Task]:
-        """The tasks whose commits on top of the reviewed head may be pushed: the attempt's own, and those of the
-        feature's earlier attempts at the same head (a revision may continue what an ended attempt left)."""
-        record = load_repair(self.store, feature_id)
-        ids = {attempt["task"], *(a["task"] for a in (record.attempts if record else [])
-                                  if (a["pr"], a["review_head"]) == (attempt["pr"], attempt["review_head"]))}
-        return {t: self.store.load_task(t) for t in sorted(ids)}
+    def _authored(self, feature_id: str, attempt: Mapping[str, Any]) -> tuple[dict[str, Task], dict[str, str] | None]:
+        """Whose commits on top of the reviewed head may be pushed: (the tasks, commit → task). For a revision, exactly
+        the commits RECORDED as made by it or by earlier attempts at the same head (repair_record.record_commit): it may
+        continue what they left, and nothing else on the branch is adopted, whatever its trailers say. For an automatic
+        repair its one task, by the commits' trailers as before (None)."""
+        if not attempt.get("revision"):
+            return {attempt["task"]: self.store.load_task(attempt["task"])}, None
+        made = recorded_commits(load_repair(self.store, feature_id), attempt["pr"], attempt["review_head"])
+        return {t: self.store.load_task(t) for t in sorted({attempt["task"], *made.values()})}, made
 
-    def _foreign(self, owners: Mapping[str, Task], old: str, new: str) -> str:
+    def _foreign(self, owners: Mapping[str, Task], old: str, new: str, made: Mapping[str, str] | None = None) -> str:
         """Why the commits old..new are not all the *owners*' own work, checked BEFORE they are pushed: plain commits
-        made by the Git coordinator for one of these tasks, changing only paths that task's role may write ('' : they
-        are)."""
+        made by the Git coordinator for one of these tasks — with *made*, each recorded as such — changing only paths
+        that task's role may write ('' : they are)."""
         merges, others, outside = self.git.merge_commits(old, new), [], set()
         for commit in self.git.commits_between(old, new):
             trailer = self.git.trailers(commit).get("Feature-Task") or []
             owner = owners.get(trailer[0]) if len(trailer) == 1 else None
-            if owner is None:
+            if owner is None or (made is not None and made.get(commit) != owner.id):
                 others.append(commit[:12])
             if commit not in merges:  # each commit's paths
                 outside |= {p for p in self.git.touched_paths(f"{commit}^", commit) if not any(
@@ -614,7 +624,8 @@ class RepairStep:  # pylint: disable=too-few-public-methods
         roles = ", ".join(sorted({t.role for t in owners.values()}))
         return "; ".join(why for bad, why in (
             (merges, f"merge commit(s) {[m[:12] for m in merges]}"),
-            (others, f"commit(s) {others} not made by the Git coordinator for {', '.join(owners)}"),
+            (others, f"commit(s) {others} not made by the Git coordinator for {', '.join(owners)}" if made is None else
+             f"commit(s) {others} not recorded as made by an attempt at this head"),
             (outside, f"path(s) {roles} may not write: {[sanitize(p, 120) for p in sorted(outside)[:10]]}")) if bad)
 
     def _stale(self, feature: Feature, attempt: Mapping[str, Any]) -> str:
@@ -683,6 +694,42 @@ class RepairStep:  # pylint: disable=too-few-public-methods
             self._end(feature, attempt, "failed", f"{problem}; its agent is not started again and nothing is pushed",
                       report)
 
+    def _gates_pass(self, feature: Feature, attempt: Mapping[str, Any], report: RepairStepReport) -> bool:
+        """A revision's head is pushed only after EVERY gate its revalidation will require (`revalidation_gates`: the
+        plan's or the default integration gates, the candidate's own, every task's) passed at exactly that commit, in
+        the clean shared checkout with no writer (project.lock EXCLUSIVE), as revalidation runs them. The result is
+        recorded (`prevalidated`), so a restart does not run them again. A gate that does not pass ends the revision and
+        nothing is pushed. False: not judged yet (the next step tries again). Revalidation still runs after the push."""
+        head, intake = attempt["verified_head"], load_intake(self.store, feature.id)
+        assert intake is not None
+        gates = revalidation_gates(feature, intake, self.store.load_tasks(feature))
+        done = attempt.get("prevalidated") or {}
+        if attempt.get("pushing") or (done.get("sha") == head and [g["gate"] for g in done["gates"]] == list(gates)):
+            return True  # passed at this head; once a push began, `_push` only reconciles it
+        label = f"{feature.id}: {attempt_label(attempt)} of PR #{attempt['pr']}"
+        project = self.store.locks.project(shared=False, busy_error=WritersActiveError).acquire()  # busy: deferred
+        try:
+            dirty = self.coord.foreign_changes()
+            if dirty or self.git.current_branch() != feature.branch:
+                report.waiting.append(f"{label}: its integration gates wait: the checkout is not clean on "
+                                      f"{feature.branch} ({[sanitize(p, 120) for p in dirty[:10]]})")
+                return False
+            evidence = self.coord.gate_evidence(feature, gates)
+        finally:
+            project.release()
+        results, failing = [g.to_dict() for g in evidence.gates], [g.gate for g in evidence.gates if not g.passed]
+        if failing or evidence.head_sha != head:
+            self._end(feature, attempt, "failed", (
+                f"the gates did not pass at {head[:12]}: {failing}" if failing else
+                f"the gates ran at {evidence.head_sha[:12]}, not at {head[:12]}")
+                      + f"; nothing is pushed, PR #{attempt['pr']} stays at {attempt['review_head'][:12]}. The commits "
+                        "stay on the local branch: a new revision continues from them", report)
+        self._update(feature.id, attempt["id"], event="revision-prevalidated",
+                     prevalidated={"sha": head, "gates": results, "at": utc_now()})
+        self._fault(f"crash-after-prevalidated:{feature.id}")
+        report.events.append(f"{label}: every task and integration gate passed at {head[:12]} before the push")
+        return True
+
     def _push_problem(self, feature: Feature, attempt: Mapping[str, Any]) -> str:
         """Why the verified head may not be pushed now, from fresh reads ('' : it may): the recorded candidate, the
         approval, the PR (the recorded one, open, a draft, at the reviewed or already the repaired head), and every
@@ -691,7 +738,8 @@ class RepairStep:  # pylint: disable=too-few-public-methods
         cand = self.store.load_feature(feature.id).pull_request
         if cand is None or (cand.number, cand.head_sha) != (attempt["pr"], old):
             return "the recorded PR candidate changed during the repair"
-        foreign = self._foreign(self._owners(feature.id, attempt), old, head)
+        owners, made = self._authored(feature.id, attempt)
+        foreign = self._foreign(owners, old, head, made)
         if foreign:
             return f"{old[:12]}..{head[:12]} is not only {attempt['task']}'s own work: {foreign}"
         intake = load_intake(self.store, feature.id)

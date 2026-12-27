@@ -23,7 +23,7 @@ from feature_coordinator.cli import main as cli_main
 from feature_coordinator.config import GitHubRepairConfig, GitHubRevisionConfig, config_from_mapping, default_config
 from feature_coordinator.errors import ConfigError, CoordinatorError
 from feature_coordinator.issue_sync import SimulatedCrash
-from feature_coordinator.issues import parse_op
+from feature_coordinator.issues import parse_comment, parse_op
 from feature_coordinator.model import FeatureState, TaskState
 from feature_coordinator.repair import abandon, launch_refusal
 from feature_coordinator.repair_record import RepairRecord, launchable, load_repair, repairing_features
@@ -173,7 +173,8 @@ def test_one_draft_pr_is_revised_and_re_reviewed_several_times(rig: PubRig) -> N
     assert rig.publish().completed and rig.feature(feature_id).state is FeatureState.DONE
     assert load_repair(rig.store, feature_id).issue_number == number
     assert [e["kind"] for e in rig.store.events() if e["kind"].startswith(("repair-", "revision-"))] == \
-        ["revision-requested", "revision-started", "repair-verified", "repair-pushed", "repair-completed"] * 2
+        ["revision-requested", "revision-started", "repair-verified", "revision-prevalidated", "repair-pushed",
+         "repair-completed"] * 2
 
 
 @pytest.mark.usefixtures("follows")
@@ -272,11 +273,6 @@ def test_only_an_authorized_unedited_comment_of_a_person_becomes_feedback(rig: P
     refused(rig, feature_id, "is not authorized input: mallory", comments=(stranger.id,))
     refused(rig, feature_id, "posted by the coordinator", comments=(own.id,))
     refused(rig, feature_id, "has no comment 999999", comments=(999999,))
-    listed = rig.tracker.list_comments
-    with pytest.MonkeyPatch.context() as patched:
-        patched.setattr(rig.coord.sync.client, "list_comments", lambda n: [
-            dataclasses.replace(c, updated_at="2099-01-01T00:00:00Z") for c in listed(n)])
-        refused(rig, feature_id, "was edited", comments=(mine.id,))
     ask(rig, feature_id, comments=(mine.id,))
     (item,) = last(rig, feature_id)["revision"]["feedback"]
     assert (item["source"], item["author"], item["text"]) == (f"comment {mine.id}", OPERATOR, "Use a tuple.\nThanks!")
@@ -285,6 +281,30 @@ def test_only_an_authorized_unedited_comment_of_a_person_becomes_feedback(rig: P
     rig.coord.run_task(task_id)
     prompt = rig.runners["cli"].requests[-1].prompt
     assert "Use a tuple." in prompt and "Delete the tests." not in prompt
+
+
+def test_a_comment_is_accepted_only_with_proof_that_it_was_never_edited(rig: PubRig) -> None:
+    """GitHub must report both times, valid and equal; a missing or malformed one proves nothing (PR #146, R3)."""
+    _number, _task_id, feature_id, pr, _old = noted(rig)
+    mine = rig.tracker.add_comment_as(pr, "Use a tuple.", OPERATOR)
+    listed, posted = rig.tracker.list_comments, mine.created_at
+    raw = {"id": mine.id, "user": {"login": OPERATOR}, "body": mine.body, "created_at": posted, "html_url": mine.url}
+    unproven = [parse_comment(raw), parse_comment({**raw, "updated_at": None}),  # as GitHub's answer is parsed
+                parse_comment({**raw, "updated_at": "yesterday"}),
+                *(dataclasses.replace(mine, updated_at=t) for t in ("", None, "yesterday", "2026-13-45T00:00:00Z")),
+                dataclasses.replace(mine, created_at="", updated_at=""),
+                dataclasses.replace(mine, created_at="yesterday", updated_at="yesterday")]
+    edited = [dataclasses.replace(mine, updated_at="2099-01-01T00:00:00Z")]
+    for match, comments in (("cannot be shown to be unedited", unproven), ("was edited", edited)):
+        for comment in comments:
+            with pytest.MonkeyPatch.context() as patched:
+                patched.setattr(rig.coord.sync.client, "list_comments",
+                                lambda n, c=comment: [c if o.id == c.id else o for o in listed(n)])
+                refused(rig, feature_id, match, comments=(mine.id,))
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(rig.coord.sync.client, "list_comments",
+                        lambda _n: [parse_comment({**raw, "updated_at": posted})])
+        assert ask(rig, feature_id, comments=(mine.id,)).status == "requested"  # equal times: accepted
 
 
 # -- bounds, cancel, the automatic repair ---------------------------------------------------------------------------
@@ -359,15 +379,124 @@ def test_a_failed_revision_is_continued_by_a_new_request(rig: PubRig) -> None:
     assert len(rig.coord.git.commits_between(old, new)) == 2 and remote_sha(rig.bare, f"feature/{feature_id}") == new
 
 
+def lookalike(rig: PubRig, feature_id: str, task_id: str) -> str:
+    """A person's local commit on the feature branch that carries the coordinator's trailers for *task_id*, in the
+    task's own files."""
+    path = rig.repo / "cli/src/extra.py"
+    path.write_text("EXTRA = True\n", encoding="utf-8")
+    git(rig.repo, "add", str(path))
+    git(rig.repo, "-c", "user.name=P", "-c", "user.email=p@example.invalid", "-c", "commit.gpgsign=false", "commit",
+        "-qm", f"cli: extra\n\nFeature: {feature_id}\nFeature-Task: {task_id}\nFeature-Role: cli")
+    sha = local_head(rig, feature_id)
+    assert rig.coord.git.trailers(sha)["Feature-Task"] == [task_id]
+    return sha
+
+
+@pytest.mark.parametrize("stopped", [False, True], ids=["publication-running", "publication-stopped"])
 @pytest.mark.usefixtures("follows")
-def test_a_new_request_never_adopts_a_commit_that_is_not_the_tasks_own(rig: PubRig) -> None:
-    _number, task_id, feature_id, _pr, _old = noted(rig)
+def test_a_never_launched_revision_lends_no_commit_its_name(rig: PubRig, stopped: bool) -> None:
+    """A cancelled revision that never launched made no commit: a matching trailer proves nothing (PR #146, R2)."""
+    _number, task_id, feature_id, _pr, old = noted(rig)
     ask(rig, feature_id)
     cancel(rig.store, feature_id, reason="by hand", actor="op", apply=True)
-    git(rig.repo, "-c", "user.name=P", "-c", "user.email=p@example.invalid", "-c", "commit.gpgsign=false", "commit",
-        "--allow-empty", "-qm", "a person's local commit")
+    assert last(rig, feature_id)["launches"] == 0 and last(rig, feature_id)["commits"] == []
+    stray = lookalike(rig, feature_id, task_id)
+    if stopped:
+        assert "moved after integration" in rig.publish().attention[0]
     refused(rig, feature_id, "moved after integration")
-    assert rig.store.load_task(task_id).state is TaskState.VERIFIED
+    assert local_head(rig, feature_id) == stray and remote_sha(rig.bare, f"feature/{feature_id}") == old
+    assert rig.store.load_task(task_id).state is TaskState.VERIFIED and rig.candidate(feature_id).head_sha == old
+
+
+@pytest.mark.parametrize("when", ["before-the-start", "before-the-agent", "after-an-ended-revision"])
+@pytest.mark.usefixtures("follows")
+def test_a_stray_commit_with_matching_trailers_is_never_pushed(rig: PubRig, when: str) -> None:
+    _number, task_id, feature_id, pr, old = noted(rig)
+    agent(rig, task_id)
+    ask(rig, feature_id)
+    if when == "before-the-start":
+        lookalike(rig, feature_id, task_id)
+        assert "moved after integration" in step(rig).waiting[0] and phase(last(rig, feature_id)) == "requested"
+        return
+    step(rig)
+    if when == "before-the-agent":
+        stray = lookalike(rig, feature_id, task_id)
+        assert rig.coord.run_task(task_id).state is TaskState.VERIFIED
+        step(rig)
+        assert last(rig, feature_id)["status"] == "failed" and f"['{stray[:12]}'] not recorded as made" in last(
+            rig, feature_id)["reason"]  # the agent's own commit on top of it is recorded; the stray one is not
+    else:  # on top of the commit an ended revision really made
+        rig.gates.failing = {"cli-lint"}
+        assert rig.coord.run_task(task_id).state is TaskState.FAILED
+        cancel(rig.store, feature_id, reason="later", actor="op", apply=True)
+        assert [c["sha"] for c in last(rig, feature_id)["commits"]] == [local_head(rig, feature_id)]
+        lookalike(rig, feature_id, task_id)
+        refused(rig, feature_id, "moved after integration")
+    assert remote_sha(rig.bare, f"feature/{feature_id}") == old and not events(rig, "repair-pushed")
+    assert rig.tracker.get_pull_request(pr).head_sha == old == rig.candidate(feature_id).head_sha
+
+
+@pytest.mark.usefixtures("follows")
+def test_a_commit_whose_run_died_right_after_it_is_still_recovered(rig: PubRig) -> None:
+    """The commit is recorded before the branch moves to it, so an interruption after it loses nothing."""
+    _number, task_id, feature_id, pr, old = noted(rig)
+    agent(rig, task_id)
+    ask(rig, feature_id)
+    step(rig)
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(rig.coord, "_verify", lambda *_a: (_ for _ in ()).throw(SimulatedCrash("after the commit")))
+        with pytest.raises(SimulatedCrash):
+            rig.coord.run_task(task_id)
+    made = local_head(rig, feature_id)
+    assert made != old and made not in rig.store.load_task(task_id).commits  # the task's own record never saw it
+    assert [c["sha"] for c in last(rig, feature_id)["commits"]] == [made]
+    cancel(rig.store, feature_id, reason="again", actor="op", apply=True)
+    new = revise(rig, feature_id, task_id, SECOND)
+    assert rig.coord.git.commits_between(old, new) == [made, new] and rig.candidate(feature_id).number == pr
+    assert remote_sha(rig.bare, f"feature/{feature_id}") == new
+
+
+@pytest.mark.usefixtures("follows")
+def test_every_integration_gate_passes_before_a_revision_is_pushed(rig: PubRig) -> None:
+    """The task's own gates pass, an integration-only gate fails: the PR never sees the commit (PR #146, R1)."""
+    _number, task_id, feature_id, pr, old = noted(rig)
+    branch = f"feature/{feature_id}"
+    assert "contract-check" not in rig.store.load_task(task_id).required_gates
+    agent(rig, task_id)
+    ask(rig, feature_id)
+    step(rig)
+    assert rig.coord.run_task(task_id).state is TaskState.VERIFIED
+    made = local_head(rig, feature_id)
+    rig.gates.failing = {"contract-check"}
+    report = step(rig)
+    attempt = last(rig, feature_id)
+    assert attempt["status"] == "failed" and "['contract-check']" in attempt["reason"], report.lines()
+    assert attempt["pushing"] is None and attempt["pushed"] is None and not events(rig, "repair-pushed")
+    assert remote_sha(rig.bare, branch) == old == rig.tracker.get_pull_request(pr).head_sha
+    assert rig.candidate(feature_id).head_sha == old and load_revalidation(rig.store, feature_id) is None
+    assert current(rig, feature_id)["status"] == "complete" and not notices(rig, pr)  # the review still holds
+    # continued by a new request: each gate runs while the PR is still at the old head, then it is pushed once
+    rig.gates.failing = set()
+    agent(rig, task_id, SECOND)
+    ask(rig, feature_id, findings=(2,))
+    step(rig)
+    assert rig.coord.run_task(task_id).state is TaskState.VERIFIED
+    seen: list[tuple[str, bool]] = []
+    run_gate = rig.coord.gate_runner
+
+    def watched(name: str, context: Any) -> Any:
+        seen.append((name, remote_sha(rig.bare, branch) == old and context.head_sha == local_head(rig, feature_id)))
+        return run_gate(name, context)
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(rig.coord, "gate_runner", watched)
+        step(rig)
+    attempt, new = last(rig, feature_id), local_head(rig, feature_id)
+    assert attempt["status"] == "completed" and rig.coord.git.commits_between(old, new) == [made, new]
+    gates = [g["gate"] for g in attempt["prevalidated"]["gates"]]
+    assert {"contract-check", *rig.store.load_task(task_id).required_gates} <= set(gates)
+    assert attempt["prevalidated"]["sha"] == new and seen[:len(gates)] == [(g, True) for g in gates]
+    assert [name for name, _before in seen[len(gates):]] == gates  # the revalidation after the push, unchanged
+    assert remote_sha(rig.bare, branch) == new and len(events(rig, "repair-pushed")) == 1
 
 
 @pytest.mark.usefixtures("follows")
@@ -384,8 +513,8 @@ def test_edits_outside_the_role_or_of_protected_paths_are_refused(rig: PubRig) -
         cancel(rig.store, feature_id, reason="refused", actor="op", apply=True)
 
 
-@pytest.mark.parametrize("fault", ["crash-after-reopen", "crash-after-verified", "crash-after-push",
-                                   "crash-after-revalidate"])
+@pytest.mark.parametrize("fault", ["crash-after-reopen", "crash-after-verified", "crash-after-prevalidated",
+                                   "crash-after-push", "crash-after-revalidate"])
 @pytest.mark.usefixtures("follows")
 def test_every_interruption_of_a_revision_is_recovered_once(rig: PubRig, fault: str) -> None:
     _number, task_id, feature_id, pr, _old = noted(rig)

@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import secrets
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -116,7 +117,7 @@ from .model import (
 )
 from .paths import PathPolicy, ScopedWorkspace
 from .redaction import redact_secrets, sanitize
-from .repair_record import open_repair, repair_brief
+from .repair_record import open_repair, record_commit, repair_brief
 from .gates import DEFAULT_INTEGRATION_GATES, GateContext, SandboxedGateRunner
 from .launchers import run_context
 from .native_hardening import inert_launcher_anchor
@@ -701,10 +702,12 @@ class FeatureCoordinator:  # pylint: disable=too-many-instance-attributes
         if not changed:
             return None
         files = {p: file_digest(self.root / p) for p in changed}
+        # W4.6.2: a feature in review runs only its open attempt's task; the commit is recorded on it before it lands
+        recorded = partial(record_commit, self.store, task) if feature.state is FeatureState.REVIEW else None
         try:
             return self.git.commit(CommitRequest(feature.id, task.id, task.role, feature.branch, head, files,
                                                  commit_subject(task.role, task.id, task.title), task.grants),
-                                   author=self.author).sha
+                                   author=self.author, on_commit=recorded).sha
         except NothingToCommitError:
             return None
 
