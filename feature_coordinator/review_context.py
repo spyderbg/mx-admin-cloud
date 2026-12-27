@@ -26,6 +26,8 @@ reviewed at all (never truncated).
 Security S1 — moving or copying protected content is never declassification. A rename or copy keeps BOTH paths, and
 the content is withheld when either is protected or secret (`backend/src/.env/key.py` → `backend/src/public.py`); a
 file whose content is byte-identical to a protected or secret file at the base or the head is withheld too.
+So is a file that holds a private key at the base or the head (_holds_private_key): a diff shows some of its lines
+without the BEGIN line that identifies them, as context or in a hunk header.
 
 ONE confidentiality guard (review_guard.py) then covers EVERY field, not only diffs: the lines and assignment
 values of every tracked secret file in the reviewed range are known, and text that repeats one — normalised, as a
@@ -55,7 +57,7 @@ from .intake import IntakeRecord
 from .model import Feature, Task
 from .paths import matching_prefix, protected_prefix, secret_prefix
 from .providers import ProviderKind
-from .redaction import CREDENTIAL_FORMATS, sanitize
+from .redaction import CREDENTIAL_FORMATS, holds_private_key, sanitize
 from .review_guard import WITHHELD, SecretGuard
 from .review_result import FileFacts, review_schema
 
@@ -64,13 +66,10 @@ MAX_CONVENTIONS = 8000      # characters of conventions in one prompt
 MAX_FILES = 300             # changed files in one reviewable diff
 MAX_COMMITS = 60
 _STATUS = re.compile(r"[ADMTUXB]|[RC]\d{1,3}")   # the complete grammar of a --name-status entry
-# First a line that is nothing but key material (its diff marker or hunk header, group 1, stays): Git shows lines of a
-# private key without the BEGIN line, as context or as the "function" of a hunk header. The other formats are looser
-# than the scanner's: a hunk header can cut one off, and removed control characters can join one to a word.
+# Looser than the scanner's formats: a hunk header can cut a token off, and a removed control character can join it to a
+# word. The diff of a file with a private key is not redacted but withheld (_shown_diff).
 _CREDENTIALS = re.compile(
-    r"(?m:^)(@@ [-+0-9, ]+ @@ |[ +\-]?[ \t]*)(?=[A-Za-z0-9+/=]{40})(?=[a-zA-Z+/=]*[0-9])(?=[a-z0-9+/=]*[A-Z])"
-    r"(?=[A-Z0-9+/=]*[a-z])[A-Za-z0-9+/=]+[ \t\r]*(?m:$)"
-    r"|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}"
+    r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}"
     r"|AIza[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|xox[abposr]-[A-Za-z0-9-]{10,}|(?i:bearer)\s+[A-Za-z0-9_.\-]{20,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)|" + CREDENTIAL_FORMATS)
 _CONTROL = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -189,7 +188,7 @@ def file_facts(root: Root, base: str, head: str, status: str, path: str) -> File
 def clean(text: str) -> tuple[str, int]:
     """(text without control characters and with credential-like strings redacted, number of redactions).
     Control characters go first: a token split by one would otherwise be joined again after the redaction."""
-    return _CREDENTIALS.subn(r"\1[redacted]", _CONTROL.sub("", text))
+    return _CREDENTIALS.subn("[redacted]", _CONTROL.sub("", text))
 
 
 def withheld(config: ProjectConfig, path: str) -> bool:
@@ -504,6 +503,11 @@ def _shown_diff(config: ProjectConfig, root: Root, base: str, head: str,  # pyli
                 ctx: ReviewContext) -> tuple[list[str], dict[str, str], str]:
     """(withheld paths, path → the protected source it carries, the raw diff of the rest); fills ctx.files."""
     secret, copies = _withheld_entries(config, root, base, head, entries, guard)
+    keys = [e.path for e in entries if e.path not in secret and _holds_private_key(root, base, head, e)]
+    if keys:
+        secret += keys
+        ctx.notes.append(f"the diff of {len(keys)} file(s) was withheld because the file holds a private key at the "
+                         "base or the head: " + ", ".join(sanitize(p, 80) for p in keys[:10]))
     ctx.files = {e.path: (FileFacts(e.status, None) if e.path in secret else
                           file_facts(root, base, head, e.status, e.path)) for e in entries}
     # an ordinary rename is diffed with its source, so it shows as a rename (a withheld one never is)
@@ -523,6 +527,12 @@ def _shown_diff(config: ProjectConfig, root: Root, base: str, head: str,  # pyli
                 ctx.files[path] = FileFacts(ctx.files[path].status, None)
         raw = _diff(root, base, head, specs([p for p in shown if p not in secret]))
     return secret, copies, raw
+
+
+def _holds_private_key(root: Root, base: str, head: str, entry: ChangedFile) -> bool:
+    """Whether a changed file holds a private key before (a rename or copy: its source) or after the change."""
+    return any(holds_private_key(_blob(root, sha, path) or b"")
+               for sha, path in ((base, entry.source or entry.path), (head, entry.path)))
 
 
 def _withheld_entries(config: ProjectConfig, root: Root, base: str, head: str,  # pylint: disable=too-many-arguments

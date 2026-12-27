@@ -485,11 +485,11 @@ def test_a_missing_or_expired_approval_refuses_also_for_a_dry_run(rrig: Rig, lau
 
 
 def test_an_authorized_credential_reaches_neither_the_reviewer_nor_a_record(rrig: Rig, launchers: Any):
-    """An ordinary source file with a Google key that the operator authorized is reviewed without the key; so is a
-    change below a private key that the base already holds."""
+    """An ordinary source file with a Google key that the operator authorized is reviewed without the key. Of a
+    file that holds a private key, here already at the base, only the name is shown."""
     google = "AI" + "za" + "aB3_x" * 7                         # synthetic, built here
-    line = "MC4C" + "Ab1x" * 15
-    held = 'KEY = """-----BEGIN ' + f"PRIVATE KEY-----\n{line}\n-----END " + 'PRIVATE KEY-----\n"""\n\n\n\n'
+    line, last = "MC4C" + "Ab1x" * 15, "Qw7" * 6 + "Q="
+    held = 'KEY = """-----BEGIN ' + f"PRIVATE KEY-----\n{line}\n{last}\n-----END " + 'PRIVATE KEY-----\n"""\n'
     path, keys = "backend/src/maps.py", "backend/src/keys.py"
     change_on(rrig.repo, "dev", {keys: held + "LEVEL = [1]\n"})
     change_on(rrig.repo, BRANCH, {keys: held + "LEVEL = [2]\n"}, message=f"the key is {google}")
@@ -501,13 +501,15 @@ def test_an_authorized_credential_reaches_neither_the_reviewer_nor_a_record(rrig
     assert report.outcome == "reviewed", (report.outcome, report.reasons)
     prompt = seen_prompt(rrig, job.job_id)
     assert 'MAPS_KEY = "[redacted]"' in prompt and "+ZOOM = 3" in prompt and "the key is [redacted]" in prompt
-    assert "+LEVEL = [2]" in prompt
+    assert f"- {keys} (M, content withheld)" in prompt and "LEVEL" not in prompt
     decision = of_kind(rrig, job.job_id, "review")[-1]
-    assert any("credential-like string(s) were withheld" in note for note in decision["coordinator_notes"])
+    for text in ("credential-like string(s) were withheld", f"holds a private key at the base or the head: {keys}",
+                 f"the content of 1 secret or protected file(s) was withheld: {keys}"):
+        assert any(text in note for note in decision["coordinator_notes"]), text
     # the prompt, the job record, the events, the run directory and every log: all of the state but the Git objects
     files = [f for f in rrig.state.rglob("*") if f.is_file() and "integration-candidates" not in f.parts]
     assert {"seen-prompt.txt", f"{job.job_id}.json"} <= {f.name for f in files}
-    for name, secret in (("google", google), ("private key", line)):
+    for name, secret in (("google", google), ("private key", line), ("its short last line", last)):
         assert secret not in prompt and secret not in json.dumps(report.to_dict()), name
         assert not [str(f) for f in files if secret.encode() in f.read_bytes()], name
 

@@ -586,26 +586,54 @@ def test_every_credential_the_scanner_recognizes_is_redacted(secret: str) -> Non
         assert secret not in text and KEY_LINE not in text and secret[:20] not in text, line
 
 
-@pytest.mark.parametrize("gap", [0, 5], ids=["next-to-the-key", "further-down"])
-def test_a_private_key_whose_header_is_outside_the_hunk_is_redacted(tmp_path: Path, gap: int) -> None:
-    """Git shows key lines without their BEGIN line: as context lines and in the hunk header (`@@ … @@ <line>`)."""
+KEY_LINES = (KEY_LINE, KEY_LINE[::-1], "Qw7" * 6 + "Q=")                 # the last line is short, as in real keys
+HELD = "-----BEGIN " + "PRIVATE KEY-----\n" + "\n".join(KEY_LINES) + "\n-----END " + "PRIVATE KEY-----\n"
+REST = "[0]\n" * 5 + "[1]\n"                                              # no line Git would take for a hunk header
+
+
+@pytest.mark.parametrize("before, after", [
+    ({"k.txt": HELD + "[1]\n"}, {"k.txt": HELD + "[2]\n"}),
+    ({"k.txt": HELD + REST}, {"k.txt": HELD + REST + "[2]\n"}),
+    ({"k.txt": REST}, {"k.txt": REST + HELD}), ({"k.txt": REST + HELD}, {"k.txt": REST}),
+    ({"k.txt": HELD}, {"k.txt": HELD.replace(KEY_LINE[::-1], "Zz9x" * 16)}),
+    ({"k.txt": HELD}, {"k.txt": HELD.split("\n", 2)[2]}), ({"k.txt": HELD + REST}, {"k.txt": None}),
+    ({"old.key.txt": REST * 9 + HELD}, {"old.key.txt": None, "k.txt": REST * 9 + HELD.split("\n", 1)[1]}),
+    ({"k.txt": '{"key": "' + HELD.replace("\n", "\\n") + '",\n"a": 1}\n'}, {"k.txt": '{"key": "",\n"a": 2}\n'})],
+    ids=["nearby", "hunk-header", "added", "removed", "replaced", "header-cut-off", "deleted", "renamed", "in-json"])
+def test_the_diff_of_a_file_with_a_private_key_at_the_base_or_the_head_is_withheld(
+        tmp_path: Path, before: dict[str, str | None], after: dict[str, str | None]) -> None:
     root, _base, _head = history(tmp_path)
-    ordinary = "x" * 64
-    before = ('KEY = """-----BEGIN ' + f"PRIVATE KEY-----\n{KEY_LINE}\n{KEY_LINE[::-1]}\n-----END "
-              + 'PRIVATE KEY-----\n"""\n' + "\n" * gap + "[1]\n")
+    certificate = "-----BEGIN CERTIFICATE-----\n" + "Ce7t" * 16 + "\n-----END CERTIFICATE-----"
     shas = []
-    for text in (before, before.replace("[1]", f"[2]\n{ordinary}")):
-        (root / "keys.py").write_text(text, encoding="utf-8")
-        git(root, "add", "keys.py")
+    for edits in (before, {**after, "ordinary.txt": certificate + "\n"}):
+        for name, text in edits.items():
+            if text is None:
+                (root / name).unlink()
+            else:
+                (root / name).write_text(text, encoding="utf-8")
+        git(root, "add", "-A")
         git(root, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit",
             "-q", "-m", "keys")
         shas.append(git(root, "rev-parse", "HEAD").strip())
-    raw = git(root, "diff", "--unified=3", *shas)
-    assert "BEGIN" not in raw and (KEY_LINE in raw or KEY_LINE[::-1] in raw)      # what the reviewer was shown before
-    text, count = clean(raw)
-    assert count and KEY_LINE not in text and KEY_LINE[::-1] not in text
-    assert re.search(r"(?m)^@@ -\d+,\d+ \+\d+,\d+ @@", text) and f"\n+{ordinary}\n" in text and "\n+[2]\n" in text
-    assert len(text.splitlines()) == len(raw.splitlines())                       # the line numbers still count
+    record = IntakeRecord(id="issue-7", issue_number=7, issue_id=907, node_id="I_7", url="mock://issues/7",
+                          issue_author="someone", title="Export items", body="Do it.", digest="d" * 64, role="cli",
+                          gates=["cli-lint"], task_id="issue-7.cli", approved_by="spyderbg", approval_comment_id=1,
+                          approval_comment_url="mock://c/1", approved_at="2026-11-05T10:00:00Z")
+    feature = Feature(id="issue-7", slug="issue-7", title="Export", base_branch="dev", branch="feature/issue-7",
+                      base_sha=shas[0])
+    ctx = build_context(enabled_config(), root, feature=feature, record=record, tasks=[], binding={
+        "repository": "spyderbg/mx-admin-cloud", "pr": 9, "head_branch": "feature/issue-7", "base_branch": "dev",
+        "head_sha": shas[1], "merge_base": shas[0]})
+    assert not ctx.problem
+    for line in (*KEY_LINES, "Zz9x" * 16):                                 # no fragment of it, however short
+        assert not [line[i:i + 8] for i in range(len(line) - 7) if line[i:i + 8] in ctx.prompt], line
+    [status] = [f.status for path, f in ctx.files.items() if path == "k.txt"]
+    assert f"- k.txt ({status}, content withheld)" in ctx.prompt and ctx.files["k.txt"].lines is None
+    assert "k.txt" not in ctx.prompt.split("<<<DIFF-", 1)[1]
+    assert "\n+" + certificate.replace("\n", "\n+") in ctx.prompt          # other files, also with base64, are shown
+    assert ctx.redactions == 0 and ctx.notes == [
+        "the diff of 1 file(s) was withheld because the file holds a private key at the base or the head: k.txt",
+        "the content of 1 secret or protected file(s) was withheld: k.txt"]
 
 
 def test_every_section_of_the_prompt_is_sanitized(tmp_path: Path) -> None:

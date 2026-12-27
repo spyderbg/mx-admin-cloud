@@ -25,19 +25,35 @@ _SECRET_RE = re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9_\-]{16,}|\bAIza[A-Za-z0-9_\-]
 _ASSIGNMENT_RE = re.compile(r"(?i)\b([A-Z0-9_]*(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTHORIZATION|CREDENTIALS?)"
                             r"[\"']?\s*[:=]\s*[\"']?)(?!\[redacted\])(?:(?:bearer|basic|token)\s+)?[^\s\"',;}]{4,}")
 
-# Credentials in a file's content: complete GitHub tokens, provider keys (`sk-…`: with a digit and a capital, so
-# `sk-some-long-css-class` is none; Google; AWS key IDs) and unencrypted private keys with their first key material.
-CREDENTIAL_FORMATS = (
-    r"\bgh[pousr]_[A-Za-z0-9]{36,}|\bgithub_pat_[A-Za-z0-9_]{36,}"
-    r"|\bsk-(?=[A-Za-z0-9_\-]*[0-9])(?=[A-Za-z0-9_\-]*[A-Z])[A-Za-z0-9_\-]{20,}"
-    r"|\bAIza[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])|\bAKIA[0-9A-Z]{16}\b"
-    r"|-----BEGIN (?:[A-Z]{2,10} ){0,2}PRIVATE KEY-----(?:\\[rn]|\s)*[A-Za-z0-9+/=]{16,120}")
-_CREDENTIAL_RE = re.compile(CREDENTIAL_FORMATS.encode("ascii"))
+# Credentials in a file's content: complete GitHub tokens, provider keys (`sk-…`; Google; AWS key IDs) and unencrypted
+# private keys with all of their key material, up to the END line. Each is searched on its own, in linear time: an
+# `sk-` run is matched once and judged afterwards (_is_key), not by looking ahead again from every `sk-` in it.
+_TOKEN_FORMATS = (r"\bgh[pousr]_[A-Za-z0-9]{36,}|\bgithub_pat_[A-Za-z0-9_]{36,}"
+                  r"|\bAIza[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])|\bAKIA[0-9A-Z]{16}\b")
+_SK_FORMAT = r"\bsk-[A-Za-z0-9_\-]{20,}"
+_PRIVATE_KEY_FORMAT = (r"-----BEGIN (?:[A-Z]{2,10} ){0,2}PRIVATE KEY-----(?:\\[rn]|\s)*[A-Za-z0-9+/=]{16}"
+                       r"(?:[A-Za-z0-9+/=\s]+|\\[rn])*")
+CREDENTIAL_FORMATS = f"{_TOKEN_FORMATS}|{_SK_FORMAT}|{_PRIVATE_KEY_FORMAT}"
+_TOKEN_FORMATS_RE, _SK_RE, _PRIVATE_KEY_RE = (
+    re.compile(text.encode("ascii")) for text in (_TOKEN_FORMATS, _SK_FORMAT, _PRIVATE_KEY_FORMAT))
+_LINE_BREAKS_RE = re.compile(rb"\\[rn]|\s")
+
+
+def _is_key(token: bytes) -> bool:
+    """An `sk-…` token is a key only with a digit and a capital: `sk-some-long-css-class` is none."""
+    return re.search(rb"[0-9]", token) is not None and re.search(rb"[A-Z]", token) is not None
 
 
 def credentials(content: bytes) -> frozenset[bytes]:
-    """The credentials *content* holds (to compare two versions of a file; never log, print or record them)."""
-    return frozenset(_CREDENTIAL_RE.findall(content))
+    """The credentials *content* holds (to compare two versions of a file; never log, print or record them). A private
+    key counts with its complete key material, without the line breaks: another layout of it is the same key."""
+    return frozenset((*_TOKEN_FORMATS_RE.findall(content), *filter(_is_key, _SK_RE.findall(content)),
+                      *(_LINE_BREAKS_RE.sub(b"", key) for key in _PRIVATE_KEY_RE.findall(content))))
+
+
+def holds_private_key(content: bytes) -> bool:
+    """Whether *content* holds one of the private keys `credentials` reports."""
+    return _PRIVATE_KEY_RE.search(content) is not None
 
 
 def redact_secrets(text: str) -> str:
