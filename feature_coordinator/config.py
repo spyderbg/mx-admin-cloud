@@ -27,7 +27,7 @@ label-approved, multi-task execution plans (intake_plan.py). W4.3.3 adds `github
 (publish.py): such a feature is integrated, its own branch pushed, ONE Draft PR opened to its base branch, and — after
 a person merged it — completed, its Issue closed and its Project #2 card moved to Done; the Worker never merges. W4.6.1
 adds `github.review`, the advisory AI review of that Draft PR; W4.8.1 `github.repair`, its autonomous repair after
-REQUEST_CHANGES. Each is off by default.
+REQUEST_CHANGES; W4.6.2 `github.revision`, an operator's revisions of it. Each is off by default.
 
 W2 (functional Worker): a role names its agent (`provider`), may override its model (`model`, validated per agent
 kind; "default" = the CLI's own default) and can be disabled (`enabled: false`). `runtime.execution_backend`:
@@ -352,6 +352,22 @@ class GitHubRepairConfig:
     poll_interval_seconds: int = 60    # the Worker service's repair step at most this often (10..3600)
 
 
+# `github.revision` (W4.6.2, Issue #67: an operator's revision of an approved GitHub Issue's Draft PR after its AI
+# review, revision.py). Off by default. A revision runs through the repair step (repair.py) with that step's poll
+# interval and its attempts' launch budget (`github.repair.max_launches_per_attempt`), whether or not
+# `github.repair.enabled` (the AUTOMATIC repair) is on. Only an operator's command starts one; nothing here can merge.
+MAX_REVISIONS = 10  # the ceiling: a configuration can lower it, never raise it
+
+
+@dataclass(frozen=True)
+class GitHubRevisionConfig:
+    """W4.6.2: operator-requested revisions of a published Draft PR (revision.py). Off until an operator enables it."""
+
+    enabled: bool = False
+    max_revisions: int = 3             # revisions per feature that re-opened its task (1..10); a request cancelled or
+    #                                    refused before that is not counted
+
+
 @dataclass(frozen=True)
 class GitHubConfig:  # pylint: disable=too-many-instance-attributes
     """The GitHub Issues adapter (Phase 4). No credentials: `gh` uses its existing login."""
@@ -380,6 +396,7 @@ class GitHubConfig:  # pylint: disable=too-many-instance-attributes
     planning: GitHubPlanningConfig = field(default_factory=GitHubPlanningConfig)
     review: GitHubReviewConfig = field(default_factory=GitHubReviewConfig)
     repair: GitHubRepairConfig = field(default_factory=GitHubRepairConfig)  # W4.8.1
+    revision: GitHubRevisionConfig = field(default_factory=GitHubRevisionConfig)  # W4.6.2
     integration: GitHubIntegrationConfig = field(default_factory=GitHubIntegrationConfig)  # W4.7, integration_config.py
 
     @property
@@ -574,6 +591,7 @@ def validate(config: ProjectConfig) -> None:
     validate_planning(config)
     validate_review(config)
     validate_repair(config)
+    validate_revision(config)
     _validate_worker(config.worker)
     if not config.allowed_state_filesystems or any(fs.startswith("fuse") for fs in config.allowed_state_filesystems):
         raise ConfigError("allowed_state_filesystems must be non-empty and must not include FUSE filesystems")
@@ -840,6 +858,16 @@ def validate_repair(config: Any) -> None:
     for key, (low, high) in bounds.items():
         if not low <= getattr(repair, key) <= high:
             raise ConfigError(f"{where}.{key} must be {low}..{high}")
+
+
+def validate_revision(config: Any) -> None:
+    """ConfigError unless `config.github.revision` is valid for this ProjectConfig."""
+    revision, where = config.github.revision, "github.revision"
+    if revision.enabled and not config.github.review.enabled:
+        raise ConfigError(f"{where}.enabled needs github.review.enabled (a revision is bound to the independent AI "
+                          "review of an approved GitHub Issue's Draft PR, and its new head needs a new one)")
+    if not 1 <= revision.max_revisions <= MAX_REVISIONS:
+        raise ConfigError(f"{where}.max_revisions must be 1..{MAX_REVISIONS}")
 
 
 def _validate_project(project: GitHubProjectConfig) -> None:  # pylint: disable=too-many-branches
@@ -1169,7 +1197,7 @@ def _github_from_mapping(data: Mapping[str, Any]) -> GitHubConfig:
     values: dict[str, Any] = {}
     nested = {"project": _project_from_mapping, "intake": _intake_from_mapping, "publish": _publish_from_mapping,
               "planning": planning_from_mapping, "review": review_from_mapping, "repair": repair_from_mapping,
-              "integration": integration_from_mapping}
+              "revision": revision_from_mapping, "integration": integration_from_mapping}
     for key in known & set(data):
         default, raw = getattr(defaults, key), data[key]
         if key in nested:
@@ -1286,6 +1314,19 @@ def repair_from_mapping(data: Mapping[str, Any]) -> GitHubRepairConfig:
             raise ConfigError(f"github.repair.{key} must be an integer")
         values[key] = raw
     return GitHubRepairConfig(**values)
+
+
+def revision_from_mapping(data: Mapping[str, Any]) -> GitHubRevisionConfig:
+    """`github.revision` from YAML: strict, like `github.repair`; absent → off."""
+    unknown = set(data) - set(GitHubRevisionConfig.__dataclass_fields__)  # pylint: disable=no-member
+    if unknown:
+        raise ConfigError(f"unknown github.revision keys: {sorted(unknown)} (tokens and API keys never belong here)")
+    if not isinstance(data.get("enabled", False), bool):
+        raise ConfigError("github.revision.enabled must be true or false")
+    limit = data.get("max_revisions", 1)
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ConfigError("github.revision.max_revisions must be an integer")
+    return GitHubRevisionConfig(**data)
 
 
 def _project_from_mapping(data: Mapping[str, Any]) -> GitHubProjectConfig:

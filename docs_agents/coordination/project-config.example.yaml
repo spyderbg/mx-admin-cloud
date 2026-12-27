@@ -397,3 +397,10 @@ github:
     max_launches_per_attempt: 2          # agent launches per attempt (1..2), counted before each starts, never
     #                                      refunded; a 2nd only after a retryable outcome; not max_launches_per_task
     poll_interval_seconds: 60            # the Worker service's repair step at most this often (10..3600)
+  # W4.6.2 operator-requested revisions of a Draft PR (github-intake.md §15): `github revision request` binds selected
+  # review findings and operator feedback to the PR, its reviewed head and one task; the Worker's repair step (above:
+  # its poll interval and its attempts' launch budget apply, also while repair.enabled is false) then revises the SAME
+  # PR and a new AI review follows. Only an operator's command starts one. Never merges. Needs github.review.
+  revision:
+    enabled: false
+    max_revisions: 3                     # per feature (1..10): every revision that re-opened its task, ever

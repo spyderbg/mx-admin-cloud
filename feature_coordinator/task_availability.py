@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from .errors import CoordinatorError, StateDirError
-from .repair_record import agent_attempt, load_repair
+from .repair_record import agent_attempt, attempt_enabled, load_repair
 from .subscription_availability import AVAILABLE, DEFER, PROBE, Admission, admission, observation, observation_id, view
 from .subscription_deferrals import deferral, note_deferrals
 from .subscription_ledger import (
@@ -151,8 +151,8 @@ def local_refusal(coord: Any, task: Any, rec: Any, now: float) -> bool:
         return True
     attempt = agent_attempt(coord.store, load_repair(coord.store, task.feature_id))
     if attempt is not None and attempt.get("task") == task.id:
-        repair = coord.config.github.repair
-        return not repair.enabled or int(attempt.get("launches") or 0) >= repair.max_launches_per_attempt
+        return not attempt_enabled(coord.config, attempt) \
+            or int(attempt.get("launches") or 0) >= coord.config.github.repair.max_launches_per_attempt
     return ordinary_used(rec) >= coord.config.worker.max_launches_per_task
 
 
