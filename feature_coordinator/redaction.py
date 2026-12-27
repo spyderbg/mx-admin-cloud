@@ -4,6 +4,9 @@ redacted, terminal control sequences removed, whitespace collapsed, length bound
 `sanitize` (Phase 4) and `redact_secrets` (W4) with their regular expressions, moved verbatim from
 `github_api.py` (F4, Issue #110). A standard-library-only leaf: it imports nothing from the package, so any
 module can use it without depending on the GitHub adapter.
+
+`credentials` (W4.7) is the opposite tool: it reports the credentials a file's content holds. Redaction may hide too
+much, a finding must be right, so it knows only formats that identify themselves (no NAME=value assignments).
 """
 
 from __future__ import annotations
@@ -20,6 +23,19 @@ _CONTROL_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f-\x9
 _SECRET_RE = re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9_\-]{16,}|\bAIza[A-Za-z0-9_\-]{30,}")
 _ASSIGNMENT_RE = re.compile(r"(?i)\b([A-Z0-9_]*(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTHORIZATION|CREDENTIALS?)"
                             r"[\"']?\s*[:=]\s*[\"']?)(?!\[redacted\])(?:(?:bearer|basic|token)\s+)?[^\s\"',;}]{4,}")
+
+# Credentials in a file's content: complete GitHub tokens, provider keys (`sk-…`: with a digit and a capital, so
+# `sk-some-long-css-class` is none; Google; AWS key IDs) and unencrypted private keys with their first key material.
+_CREDENTIAL_RE = re.compile(
+    rb"\bgh[pousr]_[A-Za-z0-9]{36,}|\bgithub_pat_[A-Za-z0-9_]{36,}"
+    rb"|\bsk-(?=[A-Za-z0-9_\-]*[0-9])(?=[A-Za-z0-9_\-]*[A-Z])[A-Za-z0-9_\-]{20,}"
+    rb"|\bAIza[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])|\bAKIA[0-9A-Z]{16}\b"
+    rb"|-----BEGIN (?:[A-Z]{2,10} ){0,2}PRIVATE KEY-----(?:\\[rn]|\s)*[A-Za-z0-9+/=]{16,120}")
+
+
+def credentials(content: bytes) -> frozenset[bytes]:
+    """The credentials *content* holds (to compare two versions of a file; never log, print or record them)."""
+    return frozenset(_CREDENTIAL_RE.findall(content))
 
 
 def redact_secrets(text: str) -> str:

@@ -32,7 +32,7 @@ from feature_coordinator.config import config_from_mapping, default_config, load
 from feature_coordinator.demo import DEMO_AUTHOR
 from feature_coordinator.errors import (ConfigError, GitConfigExecutionError, GitHubUnavailableError,
                                         RemoteUnavailableError)
-from feature_coordinator.integration import IntakeRequest, IntegrationJobs, JobState, abort_job
+from feature_coordinator.integration import IntakeRequest, IntegrationJobs, JobState, abort_job, transition_job
 from feature_coordinator.integration_schema import IntegrationError
 from feature_coordinator.integration_config import GitHubIntegrationConfig
 from feature_coordinator.integration_intake import IntegrationIntake, ReadOnlyGit
@@ -342,6 +342,59 @@ def test_a_terminal_job_is_returned_and_only_an_explicit_supersede_starts_a_new_
         rig.intake(req(repo, source, issue=99), supersede=first)
     with pytest.raises(IntegrationError, match="unknown integration job"):
         rig.intake(req(repo, source), supersede="int-20000101-0001")
+
+
+def ended(rig: Rig, job_id: str, *states: JobState) -> None:
+    """Put *job_id* through *states* (the last one terminal), as its stages would record it."""
+    for state in states:
+        with rig.store.transaction():
+            job = rig.jobs.load(job_id)
+            transition_job(job, state, "test", actor="operator")
+            rig.jobs.save(job)
+
+
+@pytest.mark.parametrize("states", [
+    (JobState.INSPECTING, JobState.NEEDS_REPAIR, JobState.ABORTED), (JobState.INSPECTING, JobState.STALE)])
+def test_a_repaired_or_stale_job_is_replaced_by_a_linked_job_for_the_new_commit(rig: Rig, repo: Path, source: str,
+                                                                               states: tuple[JobState, ...]):
+    first = rig.intake(req(repo, source)).job["job_id"]
+    with pytest.raises(IntegrationError, match="different inputs"):        # nothing needed a repair yet
+        rig.intake(req(repo, commit_on(repo, "integration/early", "early"), source_ref="integration/early"),
+                   supersede=first)
+    ended(rig, first, *states[:-1])
+    fixed = commit_on(repo, BRANCH, "fixed")
+    elsewhere = commit_on(repo, "integration/repair", "repaired elsewhere")   # a repair may be on its own branch
+    with pytest.raises(IntegrationError, match="still open" if len(states) == 3 else "different inputs"):
+        rig.intake(req(repo, elsewhere, source_ref="integration/repair"), supersede=first)
+    ended(rig, first, states[-1])
+    old = rig.jobs.load(first).to_dict()
+    with pytest.raises(IntegrationError, match="different inputs"):        # not a repair: the same commit
+        rig.intake(req(repo, source, issue=99), supersede=first)
+    new = rig.intake(req(repo, fixed), supersede=first)
+    assert new.outcome == "accepted" and new.created and new.job["supersedes"] == first
+    assert new.job["approvals"] == new.job["evidence"] == [] and new.job["candidate"] is None
+    again = rig.intake(req(repo, fixed), supersede=first)
+    assert again.outcome == "existing" and again.job["job_id"] == new.job["job_id"] and len(rig.jobs.list()) == 2
+    with pytest.raises(IntegrationError, match="already replaces it"):     # one open replacement at a time
+        rig.intake(req(repo, elsewhere, source_ref="integration/repair"), supersede=first)
+    assert rig.jobs.load(first).to_dict() == old                           # the old record is final
+    abort_job(rig.jobs, new.job["job_id"], "the other branch is better", actor="operator", apply=True)
+    ended_again = rig.intake(req(repo, fixed), supersede=first)            # never reopened, never silently repeated
+    assert ended_again.outcome == "existing" and not ended_again.ok
+    other = rig.intake(req(repo, elsewhere, source_ref="integration/repair"), supersede=first)
+    assert other.outcome == "accepted" and other.job["supersedes"] == first
+    # the old request itself still follows its own rule: a job for ANOTHER commit is not its new attempt
+    if states[-1] is JobState.ABORTED:
+        repeated = rig.intake(req(repo, source), supersede=first, apply=False)
+        assert repeated.job is None or repeated.job["job_id"] not in (new.job["job_id"], other.job["job_id"])
+
+
+def test_a_stale_job_is_replaced_after_its_base_moved(rig: Rig, repo: Path, source: str):
+    first = rig.intake(req(repo, source)).job["job_id"]
+    ended(rig, first, JobState.STALE)
+    commit_on(repo, "dev", "the base moved")
+    new = rig.intake(req(repo, source, base_sha=head(repo)), supersede=first)
+    assert new.outcome == "accepted" and new.job["supersedes"] == first
 
 
 def test_an_active_job_on_the_same_branch_sha_or_pr_blocks_another_request(rig: Rig, repo: Path, source: str):

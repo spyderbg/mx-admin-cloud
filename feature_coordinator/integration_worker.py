@@ -102,6 +102,7 @@ from .integration_slot import (
 from .locks import FileLock, ProcessIdentity
 from .model import FeatureState, utc_now
 from .redaction import sanitize
+from .repair_record import launchable, repairing_features
 from .review_process import stop_attempt
 from .supervisor import tagged_processes
 
@@ -123,18 +124,22 @@ def iso(seconds: float) -> str:
 
 def feature_work_pending(store: Any, config: Any, now: float) -> str:
     """Why an integration stage must not start now ('' : the checkout is idle for Feature Jobs): an agent holds a claim,
-    a feature task is ready to start, or a Draft PR reviewer process runs. Anything unreadable counts as busy."""
+    a feature task is ready to start — of the active feature, or of a published one whose repair or revision agent is
+    due (as WorkerService._active_feature) —, or a Draft PR reviewer process runs. Anything unreadable counts as
+    busy."""
     try:
         if store.list_claims():
             return "an agent holds a claim on the checkout"
+        repairing = repairing_features(store, config)
         for feature in store.list_features():
-            if feature.state is not FeatureState.ACTIVE:
+            if feature.state is not FeatureState.ACTIVE and feature.id not in repairing:
                 continue
             tasks = store.load_tasks(feature)
             schedules = {task_id: load_scheduling(store, task) for task_id, task in tasks.items()}
-            ready = eligible_tasks(config, tasks, schedules, now)
+            ready = [task for task in eligible_tasks(config, tasks, schedules, now) if launchable(store, task)]
             if ready:
-                return f"task {ready[0].id} of the active feature {feature.id} is ready to start (Feature Jobs first)"
+                kind = "active" if feature.state is FeatureState.ACTIVE else "published"
+                return f"task {ready[0].id} of the {kind} feature {feature.id} is ready to start (Feature Jobs first)"
         if config.github.review.enabled:
             from .review_worker import review_view  # pylint: disable=import-outside-toplevel
             for row in review_view(store):

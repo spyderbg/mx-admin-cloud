@@ -60,7 +60,7 @@ from .integration_schema import SHA_RE, check_job_id, clean_text, parse_record_t
 from .integration_intake import LOCAL_GIT_ARGS, LOCAL_GIT_ENV
 from .integration_isolation import PRIVATE_CONFIG
 from .integration_objects import HistoryRefused, HistoryUnverifiable, _CommitReader, object_sha
-from .integration_paths import EXEC, GITLINK, LINK, MAX_SYMLINK_TARGET, TREE, PathChange, TreeReader, \
+from .integration_paths import EXEC, GITLINK, LINK, MAX_BLOB, MAX_SYMLINK_TARGET, TREE, PathChange, TreeReader, \
     candidate_changes
 from .paths import is_git_dir_name
 
@@ -73,7 +73,6 @@ ISOLATION_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "
 _UNSET_ENV = frozenset({"GIT_SHALLOW_FILE", "GIT_REPLACE_REF_BASE", "GIT_QUARANTINE_PATH"})
 UNBORN_HEAD = "ref: refs/heads/isolated\n"
 WORKSPACE_GIT_CONFIG = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
-MAX_BLOB = 512 << 20                # a larger file refuses the workspace (never truncated)
 MAX_WORKSPACE_ENTRIES = 200_000
 WORKSPACE_TIMEOUT = 1800.0          # reading every object of the candidate tree
 

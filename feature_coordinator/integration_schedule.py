@@ -152,8 +152,8 @@ def next_step(job: IntegrationJob, config: ProjectConfig) -> Step:  # pylint: di
                                                  "the verification is repeated (nothing is sent to GitHub)", True)
     return operator("repair", _attention(job) if job.attention else "the candidate needs a repair",
                     f"repair the source in a new commit, `integration abort --job {job_id} --reason TEXT --apply`, "
-                    "then a NEW `integration intake` for the new SHA (its own approval and evidence; nothing "
-                    "transfers)",
+                    f"then a NEW `integration intake … --supersede {job_id}` for the new SHA (its own approval and "
+                    "evidence; nothing transfers)",
                     urgent=True)
 
 

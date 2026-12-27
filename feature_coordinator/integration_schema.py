@@ -90,7 +90,11 @@ PATH_CLASSES = ("owned", "approval-required", "unowned", "protected")
 PATH_CHANGES = ("added", "deleted", "modified", "mode", "type")
 
 
-PATH_FLAGS = ("symlink", "gitlink", "executable", "git-control", "renamed", "history-only", "empty-tree")
+PATH_FLAGS = ("symlink", "gitlink", "executable", "git-control", "renamed", "history-only", "empty-tree", "credential",
+              "dependency")
+
+
+AUTHORIZED_FLAGS = frozenset({"symlink", "git-control", "credential"})   # each needs a per-path authorization
 
 
 PATH_AUTHORIZATION = ("not-needed", "authorized", "required", "refused")
@@ -322,8 +326,7 @@ def _check_paths(paths: list[dict[str, Any]]) -> None:
         _expect(bool(entry["changes"]), f"{where}: changes must not be empty")
         _expect(entry["authorization"] in PATH_AUTHORIZATION,
                 f"{where}: authorization must be one of {list(PATH_AUTHORIZATION)}")
-        needs = entry["class"] in ("approval-required", "unowned") or bool({"symlink", "git-control"}
-                                                                              & set(entry["flags"]))
+        needs = entry["class"] in ("approval-required", "unowned") or bool(AUTHORIZED_FLAGS & set(entry["flags"]))
         must_refuse = entry["class"] == "protected" or bool({"gitlink", "empty-tree"} & set(entry["flags"]))
         status = entry["authorization"]
         _expect(status == "refused" if must_refuse else (status != "not-needed" or not needs),

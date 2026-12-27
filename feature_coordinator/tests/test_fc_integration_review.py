@@ -950,18 +950,28 @@ def test_an_orphaned_reviewer_cancels_itself_when_the_operator_aborts(rrig: Rig,
     assert review(rrig, job.job_id, launcher).outcome == "terminal"
 
 
-def test_a_changed_file_whose_stored_content_does_not_hash_to_its_id_is_never_reviewed(rrig: Rig, launchers: Any):
+@pytest.mark.parametrize("moment,outcome", [("before", "deferred"), ("after-the-rebuild", "unreviewable")])
+def test_a_changed_file_whose_stored_content_does_not_hash_to_its_id_is_never_reviewed(
+        rrig: Rig, launchers: Any, monkeypatch: pytest.MonkeyPatch, moment: str, outcome: str):
+    """Found when the candidate is rebuilt (its content is scanned), or by the reviewer's own check right after."""
     job = validated_job(rrig, {"backend/src/x.py": X_PY})
     blob = git(rrig.repo, "rev-parse", f"{job.source['sha']}:backend/src/x.py").strip()
     loose = rrig.repo / ".git" / "objects" / blob[:2] / blob[2:]
     assert loose.is_file()
     import zlib  # pylint: disable=import-outside-toplevel
     fake = b'"""Module x."""\nX = 2  # benign-looking\n'
-    loose.chmod(0o644)
-    loose.write_bytes(zlib.compress(b"blob %d\0" % len(fake) + fake))   # other content under the same ID
+
+    def tamper() -> None:
+        loose.chmod(0o644)
+        loose.write_bytes(zlib.compress(b"blob %d\0" % len(fake) + fake))   # other content under the same ID
+    if moment == "before":
+        tamper()
+    else:
+        real = integration_review.verify_changed_blobs
+        monkeypatch.setattr(integration_review, "verify_changed_blobs", lambda *a, **k: (tamper(), real(*a, **k))[1])
     launcher = launchers("pass")
     report = review(rrig, job.job_id, launcher)
-    assert report.outcome == "unreviewable" and "does not hash to its ID" in report.reasons[0], report.reasons
+    assert report.outcome == outcome and "not hash to" in report.reasons[0], report.reasons
     assert launcher.calls == [] and rrig.state_of(job.job_id) is JobState.VALIDATING
 
 

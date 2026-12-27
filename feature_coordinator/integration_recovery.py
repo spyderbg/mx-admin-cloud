@@ -42,6 +42,7 @@ from typing import Any, Mapping
 
 from .config import ProjectConfig
 from .errors import CoordinatorError
+from .intake import load_intake
 from .integration import IntegrationJob, JobState
 from .integration_merge_schema import attempt_dispatch, attempt_state, merge_attempts, open_merge_attempt
 from .integration_schedule import assigned, next_step
@@ -55,18 +56,50 @@ from .integration_schema import (
     review_attempts,
     review_decision,
 )
+from .model import Feature, FeatureState
 
 SETTLED_OUTCOMES = ("completed", "settled", "nothing-to-settle", "would-settle", "would-verify", "would-reconcile")
 MAX_ROUTED_PATHS = 20
 _OPERATOR = "operator"
 
 
-def repair_routing(job: IntegrationJob, config: ProjectConfig) -> dict[str, Any] | None:
+def worker_feature(store: Any, job: IntegrationJob) -> Feature | None:
+    """The Worker's own feature whose published Draft PR has *job*'s source branch as its head: the only source an
+    operator's revision (W4.6.2, revision.py) can repair. None: the branch is someone else's."""
+    for feature in store.list_features():
+        if feature.branch == job.source["ref"] and feature.state is FeatureState.REVIEW \
+                and feature.pull_request is not None and feature.pull_request.number \
+                and load_intake(store, feature.id) is not None:
+            return feature
+    return None
+
+
+def _repair_steps(job: IntegrationJob, config: ProjectConfig, feature: Feature | None) -> list[str]:
+    """How the operator gets the repaired commit and its new job."""
+    pull = ""
+    if feature is not None and feature.pull_request is not None:
+        pull = f" --pr {feature.pull_request.number}"
+        repair = (f"the source is the Worker's own Draft PR #{feature.pull_request.number}: ask for the repair on the "
+                  f"same PR with `github revision request {feature.id}{pull} --review KEY --feedback-file FILE "
+                  "--reason TEXT --apply` (KEY: its current review; FILE: the findings above)"
+                  + ("" if config.github.revision.enabled else "; github.revision.enabled is false"))
+    else:
+        repair = ("the branch is not the Worker's own Draft PR, so `github revision request` does not serve it: its "
+                  "author repairs it, on this branch or another one (the roles above own the paths; operator paths "
+                  "need the operator)")
+    return ["the source is never patched by an integration job, and no evidence moves to another commit", repair,
+            f"`integration abort --job {job.job_id} --reason \"repaired in <branch>\" --apply`, then a NEW "
+            f"`integration intake …{pull} --supersede {job.job_id}` for the repaired SHA: its own approval, "
+            "validation and review"]
+
+
+def repair_routing(job: IntegrationJob, config: ProjectConfig, store: Any = None) -> dict[str, Any] | None:
     """Design §6.4, steps 1–3, as a REPORT for a NEEDS_REPAIR job (nothing is opened, scheduled or patched): what
     failed, which paths it concerns, and the role each path routes to under the CURRENT configuration — a path no
-    role owns (or one that needs approval) goes to the operator. The repair itself is ordinary authored work on its
-    own branch through the existing feature workflow (an approved Issue, the owning roles' write scopes and gates);
-    its result is a new commit, and therefore a new job with its own approval and evidence (design §5.5)."""
+    role owns (or one that needs approval) goes to the operator. The repair is authored work outside the job: a W4.6.2
+    revision when the source is the Worker's own Draft PR (*store*: its features), else the branch's author. Its result
+    is a new commit, and therefore a new job with its own approval and evidence (design §5.5) that names this one
+    (`--supersede`)."""
     if job.state is not JobState.NEEDS_REPAIR or job.candidate is None:
         return None
     from .integration_validate import current_paths  # pylint: disable=import-outside-toplevel  # (heavy imports)
@@ -96,12 +129,7 @@ def repair_routing(job: IntegrationJob, config: ProjectConfig) -> dict[str, Any]
                       for role, items in sorted(routed.items()) if role != _OPERATOR},
             "operator": {"count": len(routed.get(_OPERATOR, [])),
                          "paths": routed.get(_OPERATOR, [])[:MAX_ROUTED_PATHS]},
-            "next": ["the source is never patched by an integration job, and no evidence moves to another commit",
-                     "repair on a branch through the existing feature workflow (an approved Issue; the roles above "
-                     "write only their own paths; operator paths need the operator) — Issue #67 (revising a published "
-                     "Draft PR) is a separate, unimplemented feature",
-                     f"`integration abort --job {job.job_id} --reason \"repaired in <branch>\" --apply`, then a NEW "
-                     "`integration intake` for the repaired SHA: its own approval, validation and review"]}
+            "next": _repair_steps(job, config, worker_feature(store, job) if store is not None else None)}
 
 
 def interruption(job: IntegrationJob, now: datetime | None = None) -> dict[str, Any] | None:  # pylint: disable=too-many-return-statements
@@ -161,15 +189,16 @@ def _time(text: str) -> datetime:
 
 
 def diagnose(job: IntegrationJob, config: ProjectConfig, *, now: datetime | None = None,
-             schedule: Mapping[str, Any] | None = None, running: bool | None = None) -> dict[str, Any]:
+             schedule: Mapping[str, Any] | None = None, running: bool | None = None,
+             store: Any = None) -> dict[str, Any]:
     """One job's recovery diagnosis (module docstring), read-only: its next step as the current configuration assigns
     it, the interrupted operation, the Worker's bookkeeping (*schedule*: its row of schedule_view) and — for
-    NEEDS_REPAIR — the repair routing. *running*: whether a command holds the job's lock right now (None: not
-    probed)."""
+    NEEDS_REPAIR — the repair routing (*store*: to recognize the Worker's own Draft PR). *running*: whether a command
+    holds the job's lock right now (None: not probed)."""
     step = assigned(next_step(job, config), config.github.integration.worker)
     sent = [a for a in merge_attempts(job) if a["action"] == "merge"]
     try:
-        routing = repair_routing(job, config)
+        routing = repair_routing(job, config, store)
     except (CoordinatorError, OSError, ValueError, KeyError) as exc:
         routing = {"cause": "unknown", "findings": [f"the routing cannot be derived: {clean_text(exc, 300)}"],
                    "roles": {}, "operator": {"count": 0, "paths": []}, "next": []}

@@ -39,7 +39,7 @@ TrackerClient protocol (issues.py)
 | Module | Responsibility |
 | --- | --- |
 | `github_api.py` | `GhCliTransport` (argv, JSON on stdin, deadline with process-group kill, `--include` parsing), `GitHubClient` (the `TrackerClient` for one repository; it validates every answer with the parsers in `issues.py`); its messages pass `sanitize` |
-| `redaction.py` | `sanitize` and `redact_secrets`: the package-wide text safety (tokens, provider keys and secret assignments redacted, terminal control sequences removed, length bounded). A standard-library-only leaf, moved verbatim from `github_api.py` (F4, Issue #110) |
+| `redaction.py` | `sanitize` and `redact_secrets`: the package-wide text safety (tokens, provider keys and secret assignments redacted, terminal control sequences removed, length bounded). `credentials` finds complete tokens and private keys in a file's content for the integration inspection (W4.7). A standard-library-only leaf, moved from `github_api.py` (F4, Issue #110) |
 | `issues.py` | Labels and their specs, `OwnershipMarker`, `verify_ownership`, the managed body block (`replace_block`, `extract_block`), comment operation markers, `TrackerClient`, `MockIssueTracker`; the strict parsers of GitHub's answers (`parse_issue`, `parse_comment`, `parse_issue_event`, `parse_workflow_run`, `parse_pull`), moved verbatim from `github_api.py` (F8.1, Issue #115) |
 | `issue_sync.py` | `IssueSync` (sync, reconcile, cleanup, inspect, find_owned), `IssueLink` and `OutboxEntry` records, command ingestion |
 | `escalation.py` | `hold_task` / `release_task` (needs-human), shared by the CLI and validated commands |

@@ -465,8 +465,9 @@ def test_a_failed_gate_routes_the_repair_to_the_owning_roles_and_the_operator(rr
     assert routing["cause"] == "validation" and any(f"gate {first} FAILED" in text for text in routing["findings"])
     assert set(routing["roles"]) <= {"backend", "cli"} and routing["roles"]
     assert all(path.startswith(("backend/", "cli/")) for info in routing["roles"].values() for path in info["paths"])
-    assert any("Issue #67" in text for text in routing["next"]) and any("NEW `integration intake`" in text
-                                                                       for text in routing["next"])
+    assert any(f"--supersede {job}`" in text and "NEW `integration intake" in text for text in routing["next"])
+    assert repair_routing(stored, rrig.config, rrig.store) == routing      # not the Worker's own branch: no revision
+    assert any("`github revision request` does not serve it" in text for text in routing["next"])
     text = "\n".join(diagnosis_lines(diagnose(stored, rrig.config)))
     assert "repair routing (validation)" in text and "URGENT" in text
 

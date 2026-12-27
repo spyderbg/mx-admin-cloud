@@ -26,10 +26,10 @@ Order:
      paths in `attention`; the source is never patched.
   5. the candidate's paths: base tree → candidate tree, classified through PathPolicy with the effective approval's
      per-path authorizations (integration_paths.classify_paths, M2's rules). Refused (protected, gitlink, escaping
-     symlink, ...) → REFUSED; approval-required / unowned / symlink / git-control paths not authorized → the job stays
-     INSPECTING with `attention` (sign a new approval naming them, inspect again, validate again). On a resumed run the
-     same problem is final: CANDIDATE_BUILT → REFUSED, VALIDATING → FAILED (approvals are only recorded before
-     CANDIDATE_BUILT).
+     symlink, ...) → REFUSED; approval-required / unowned / symlink / git-control / credential paths not authorized →
+     the job stays INSPECTING with `attention` (sign a new approval naming them, inspect again, validate again). On a
+     resumed run the same problem is final: CANDIDATE_BUILT → REFUSED, VALIDATING → FAILED (approvals are only recorded
+     before CANDIDATE_BUILT).
   6. INSPECTING → CANDIDATE_BUILT with the `candidate` and a `built` candidate evidence entry, decided like an M2
      inspection decision: the job is still INSPECTING with a current passed inspection under the same effective
      approval, re-verified just before the coordinator transaction and, inside it, its time window checked with a
@@ -448,7 +448,8 @@ class IntegrationValidator:  # pylint: disable=too-many-instance-attributes
     def _authorization_reasons(classified: ClassifiedPaths) -> list[str]:
         shown = ", ".join(classified.required[:MAX_LISTED])
         return [f"the candidate changes {len(classified.required)} path(s) that need an explicit per-path "
-                f"authorization in the signed record (approval-required, unowned, symlink or git-control): {shown}"]
+                "authorization in the signed record (approval-required, unowned, symlink, git-control or credential): "
+                f"{shown}"]
 
     # -- apply -------------------------------------------------------------------------------------
 

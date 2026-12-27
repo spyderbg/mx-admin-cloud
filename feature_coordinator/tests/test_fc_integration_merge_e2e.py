@@ -296,3 +296,23 @@ def test_the_crash_recovery_flow_ends_in_the_same_verified_state_as_an_uninterru
     assert_merged_into_dev(rrig, github_origin, job_id, checkout_dev=checkout_dev)
     assert len(fake.merge_requests) == 1 and len(fake.created) == 1
     assert [h["to"] for h in rrig.jobs.load(job_id).history] == HISTORY
+
+
+def test_end_to_end_with_an_authorized_test_credential_and_a_dependency_change(rrig: Rig, launchers: Any,
+                                                                               github_origin: Path):
+    """The write boundary derives the same flags from the verified objects again, and needs the same authorization."""
+    fake, path = github_for(rrig, github_origin), "backend/src/settings.py"
+    sha = change_on(rrig.repo, BRANCH, {path: "TOKEN = '" + "gh" + "p_" + "Ab1" * 12 + "'\n",
+                                        "backend/requirements.txt": "fastapi\n"})
+    checkout_dev = head(rrig.repo)
+    job_id = rrig.approved(request_for(rrig.repo, sha), paths=[path]).job_id
+    assert rrig.inspect(job_id).outcome == "passed"
+    assert rrig.validate(job_id, gates=FakeGates()).outcome == "validated"
+    assert review(rrig, job_id, launchers("pass")).outcome == "reviewed"
+    flags = {entry["path"]: entry["flags"] for entry in rrig.jobs.load(job_id).candidate["paths"]}
+    assert flags == {path: ["credential"], "backend/requirements.txt": ["dependency"]}
+    assert approve_merge(rrig, job_id)["outcome"] == "recorded"
+    report = merge(rrig, job_id)
+    assert report.outcome == "completed", (report.outcome, report.reasons)
+    assert_merged_into_dev(rrig, github_origin, job_id, checkout_dev=checkout_dev)
+    assert len(fake.prs) == 1

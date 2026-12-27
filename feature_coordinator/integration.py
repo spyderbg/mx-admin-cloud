@@ -47,8 +47,8 @@ Rules enforced here:
   * MERGED needs the actual merge commit (`merge_result`) and COMPLETED a verified one; M1 never records either.
 
 The design's `NEEDS_REPAIR → INTAKE` is a NEW job linked to the old one (§6.4), not an in-place transition: an
-in-place edge would reopen a job with different SHAs. It is therefore not an edge of this table (see the open
-question in integration-jobs.md).
+in-place edge would reopen a job with different SHAs. It is therefore not an edge of this table: the operator aborts the
+old job and the new one names it in `supersedes` (integration_intake._check_replacement).
 """
 
 from __future__ import annotations
@@ -302,7 +302,8 @@ class IntegrationJob:  # pylint: disable=too-many-instance-attributes
     request_key: str                       # IntakeRequest.key — immutable
     state: JobState = JobState.INTAKE
     pr: dict[str, Any] | None = None       # {number} (immutable) + what intake observed: head/base, url, ids
-    supersedes: str | None = None          # the terminal job with the same request this one replaces — immutable
+    supersedes: str | None = None          # the terminal job this one replaces (the same request, or the new commit
+    #                                        after a repair or STALE); history only, nothing transfers — immutable
     provenance: dict[str, Any] | None = None   # {authors, committers, commits, origin} — recorded at intake
     candidate: dict[str, Any] | None = None    # M3: {evidence, head_sha, tree_sha, worktree, …} — set once, immutable
     merge_result: dict[str, Any] | None = None  # M5: {commit_sha, parents, tree_sha, verified}

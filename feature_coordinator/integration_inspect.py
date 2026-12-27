@@ -47,7 +47,7 @@ Order:
        deferred   a read could not complete (remote or GitHub unavailable, an incomplete PR listing, the intake PR not
                   found (404: an access problem), an object missing, attribution unavailable, the checkout's object
                   store contradicting what intake proved) — the job STAYS in INSPECTING with `deferred`; repeat;
-       needs-authorization  approval-required, unowned, symlink or git-control paths without a per-path
+       needs-authorization  approval-required, unowned, symlink, git-control or credential paths without a per-path
                   authorization, or commits whose provenance is not verified while the record does not accept that —
                   the job stays in INSPECTING with `attention` listing what to authorize; record a new approval and
                   run inspect again;
@@ -156,7 +156,7 @@ class InspectionResult:  # pylint: disable=too-many-instance-attributes
         if self.paths is not None and self.paths.required:
             shown = ", ".join(self.paths.required[:MAX_LISTED])
             needed.append(f"{len(self.paths.required)} path(s) need an explicit per-path authorization in the signed "
-                          f"record (approval-required, unowned, symlink or git-control): {shown}")
+                          f"record (approval-required, unowned, symlink, git-control or credential): {shown}")
         if self.provenance is not None and self.provenance.needs_acceptance \
                 and not approval["accept_unverified_provenance"]:
             needed.append(f"{len(self.provenance.levels) - self.provenance.count('verified')} commit(s) have "
@@ -569,6 +569,13 @@ class IntegrationInspector:  # pylint: disable=too-many-instance-attributes
             result.note("paths", "pass" if not classified.required else "attention",
                         f"{len(classified.entries)} changed path(s): {len(classified.authorized)} authorized, "
                         f"{len(classified.required)} need authorization")
+        # named also when the operator authorized the path before for another reason
+        for flag, meaning in (("credential", "the history adds what looks like a credential (never shown): remove it "
+                                             "from the history and revoke it, or authorize the path as a test value"),
+                              ("dependency", "the gates run with the packages this checkout has installed")):
+            found = classified.flagged(flag)
+            if found:
+                result.note(flag, "attention", f"{len(found)} path(s): {', '.join(found[:5])} — {meaning}")
 
     # -- the decision ------------------------------------------------------------------------------
 
