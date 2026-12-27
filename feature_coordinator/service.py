@@ -402,6 +402,7 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
         self._uncertain: dict[str, set[int]] = {}  # processes that survived SIGKILL: not signalled again
         self._polled_at: dict[str, float] = {}  # W4.3.1/W4.3.3: the last GitHub polls (service clock)
         self._poll_errors: dict[str, str] = {}
+        self._review_warnings: list[str] = []  # Issue #55: what the last review step warned of (logged once)
         self._publication: tuple[str, str] | None = None  # W4.3.3: what a published feature waits for
         self._waits: dict[str, Any] = {}  # W4.6.1 R2: each GitHub step's idle state (combined: _publication)
         self._intake_watch_at = 0.0           # W4.3.1: the last re-read of a running task's approved Issue
@@ -617,7 +618,10 @@ class WorkerService:  # pylint: disable=too-many-instance-attributes,too-few-pub
                 self._event(f"worker-{name}-deferred", error=scrub(error, 500))
             self._poll_errors[name] = error
             for line in lines:
-                self._log(f"{name}: {line}")
+                if name != "review" or line not in self._review_warnings:
+                    self._log(f"{name}: {line}")
+            if name == "review":  # Issue #55: a warning that still stands at the next step is not logged again
+                self._review_warnings = [x for x in lines if x.startswith(("deferred: ", "NEEDS ATTENTION: "))]
         self._publication = idle_state(self._waits)
         kind, why = execution_owner(self.store)  # again: the step above may have started or settled a stage
         if kind:  # a stage runs (BUSY), or it cannot be known whether one does (NEEDS_ATTENTION): nothing beside it

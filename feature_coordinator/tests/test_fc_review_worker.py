@@ -771,6 +771,116 @@ def test_status_health_waiting_and_attention_report_the_reviews(wrig: PubRig, la
     assert health_report(wrig.store, wrig.config, time.time())["healthy"] is True
 
 
+# -- a problem that stands is reported once (Issue #55) --------------------------------------------------------------
+
+def warnings_of(out: list[str]) -> list[str]:
+    """The service's log lines about a review step's problems."""
+    return [line for line in out if ": review: deferred: " in line or ": review: NEEDS ATTENTION: " in line]
+
+
+def test_an_outage_is_logged_once_and_a_changed_or_returning_one_again(wrig: PubRig, launcher: Launcher,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(review_worker, "reviewer_available", lambda _config: "")
+    _number, _task_id, feature_id, pr = draft_open(wrig)
+    outage = ["502"] * 6 + ["503"] * 4 + [""] + ["502"] * 5  # one answer for each step; then GitHub is back
+    steps: list[str] = []
+    original = review_worker.WorkerReviewRunner.run_held
+
+    def run_held(self: Any, feature: str, report: Any, **kwargs: Any) -> None:
+        steps.append(outage.pop(0) if outage else "up")
+        if steps[-1] == "":
+            return  # a step without a problem in between
+        if steps[-1] != "up":
+            raise GitHubUnavailableError(f"GitHub returned {steps[-1]}")
+        original(self, feature, report, **kwargs)
+    monkeypatch.setattr(review_worker.WorkerReviewRunner, "run_held", run_held)
+    out: list[str] = []
+
+    def until(_svc: WorkerService) -> bool:
+        record = load_review(wrig.store, feature_id)
+        entry = record.entry(record.current) if record else None
+        return bool(entry and (entry.get("comment") or {}).get("status") == "posted")
+    assert service(wrig, launcher, Clock(), until=until, out=out).run() == 0
+    assert len(steps) > 16 and not outage
+    assert [line.rsplit(" ", 1)[1] for line in warnings_of(out)] == ["502", "503", "502"]
+    assert current(wrig, feature_id)["outcome"] == "PASS" and len(pr_comments(wrig, pr)) == 1  # and it went on
+    assert sum("runs in reviewer process" in line for line in out) == 1  # progress is always logged
+
+
+def test_a_held_review_lock_is_logged_once(wrig: PubRig, launcher: Launcher) -> None:
+    draft_open(wrig)
+    out: list[str] = []
+    lock = wrig.store.locks.review().acquire()
+    try:
+        assert service(wrig, launcher, Clock(), until=lambda _svc: False, out=out, max_cycles=20).run() == 0
+    finally:
+        lock.release()
+    assert sum(": publish: " in line for line in out) >= 5  # several steps ran
+    assert len(warnings_of(out)) == 1 and "github-review.lock is held" in warnings_of(out)[0] and not launcher.calls
+
+
+def test_a_reviewer_process_that_cannot_be_started_is_an_unavailable_reviewer(wrig: PubRig,
+                                                                              launcher: Launcher) -> None:
+    _number, _task_id, feature_id, pr = draft_open(wrig)
+
+    def broken(_tail: list[str], _log: str, _env: Any) -> Any:
+        raise FileNotFoundError(2, "No such file or directory")
+    first = step(wrig, broken, clock=lambda: 1000.0).poll()  # type: ignore[arg-type]
+    entry = current(wrig, feature_id)
+    assert (entry["status"], entry["attempts"], entry["running"]) == ("pending", 0, None)  # given back
+    assert entry["attempt_log"][0]["status"] == "not-started" and entry["unavailable_since"]["epoch"] == 1000.0
+    assert len(first.deferred) == 1 and "could not be started" in first.deferred[0]
+    assert "waits for the reviewer" in first.service_state()[1]  # type: ignore[index]
+    again = step(wrig, broken, clock=lambda: 2000.0).poll()  # type: ignore[arg-type]
+    assert not again.lines() and kinds(wrig).count("review-deferred") == 1  # tried again, not reported again
+    final = step(wrig, broken, clock=lambda: 1000.0 + 3600).poll()  # type: ignore[arg-type]
+    entry = current(wrig, feature_id)
+    assert (entry["outcome"], entry["attempts"]) == ("ERROR", 0) and "could not be started" in entry["reason"]
+    assert final.service_state()[0] == "NEEDS_ATTENTION" and len(pr_comments(wrig, pr)) == 1  # type: ignore[index]
+    assert not step(wrig, launcher, clock=lambda: 9000.0).poll().lines() and not launcher.calls  # an operator decides
+
+
+def test_a_reviewer_process_starts_as_soon_as_it_can_again(wrig: PubRig, launcher: Launcher) -> None:
+    _number, _task_id, feature_id, pr = draft_open(wrig)
+
+    def broken(_tail: list[str], _log: str, _env: Any) -> Any:
+        raise FileNotFoundError(2, "No such file or directory")
+    step(wrig, broken).poll()  # type: ignore[arg-type]
+    assert step(wrig, launcher).poll().started == [feature_id] and current(wrig, feature_id)["attempts"] == 1
+    launcher.wait()
+    step(wrig, launcher).poll()
+    entry = current(wrig, feature_id)
+    assert entry["outcome"] == "PASS" and entry["unavailable_since"] is None and len(pr_comments(wrig, pr)) == 1
+
+
+def test_a_reviewer_that_cannot_be_stopped_is_reported_once_and_never_as_stopped(
+        wrig: PubRig, launcher: Launcher, monkeypatch: pytest.MonkeyPatch) -> None:
+    _number, _task_id, feature_id, _pr = draft_open(wrig)
+    launcher.modes = ["hang"]
+    step(wrig, launcher).poll()
+    running_until(wrig, feature_id, fake_started)
+    tries: list[int] = []
+
+    def late() -> float:
+        return time.time() + 10_000
+
+    def unstoppable(running: dict[str, Any], _grace: float) -> list[int]:
+        tries.append(running["pid"])
+        return [running["pid"]]
+    with monkeypatch.context() as patch:
+        patch.setattr(review_worker, "stop_attempt", unstoppable)
+        reports = [step(wrig, launcher, wall=late).poll() for _ in range(3)]
+    assert len(tries) == 3 and len(launcher.calls) == 1  # every step tries again; no second reviewer
+    assert all(not r.events and len(r.attention) == 1 and "could not be stopped" in r.attention[0]
+               and r.service_state()[0] == "NEEDS_ATTENTION" for r in reports)  # type: ignore[index]
+    assert len({r.attention[0] for r in reports}) == 1  # the same words, so the service logs them once
+    assert kinds(wrig).count("review-process-stopped") == 1 and kinds(wrig).count("review-process-stopping") == 1
+    done = step(wrig, launcher, wall=late).poll()  # now it can be stopped: recorded, and the attempt is used
+    assert any("stopped the reviewer process" in line for line in done.lines()) and not done.attention
+    assert [e["survivors"] for e in wrig.store.events() if e["kind"] == "review-process-stopped"] == [tries[:1], []]
+    assert current(wrig, feature_id)["attempt_log"][0]["status"] == "timeout"
+
+
 # -- the reviewer process itself -------------------------------------------------------------------------------------
 
 def request_dir(state: Path, *, tag: str = "review-abc") -> Path:
