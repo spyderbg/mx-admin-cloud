@@ -14,6 +14,7 @@ import dataclasses
 import json
 import os
 import subprocess
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,7 @@ from feature_coordinator.integration_paths import matching_prefix, path_class
 from feature_coordinator.paths import PathPolicy
 from feature_coordinator.issues import MockIssueTracker
 from feature_coordinator.locks import FileLock
+from feature_coordinator.redaction import credentials
 from feature_coordinator.store import StateStore
 
 from fc_helpers import git, run_py
@@ -209,6 +211,134 @@ def test_unverified_provenance_needs_an_explicit_acceptance_that_stays_distinct(
     assert rig.inspect(job.job_id).outcome == "passed"
     provenance = rig.jobs.load(job.job_id).evidence[-1]["provenance"]
     assert provenance["accepted"] is True and provenance["verified"] == 0  # accepted, never "verified"
+
+
+# -- credentials in the content, dependency declarations (design §4, §6.3) ------------------------------------
+
+GITHUB_TOKEN = "gh" + "p_" + "Ab1" * 12              # built here: no complete token stands in this file
+PRIVATE_KEY = "-----BEGIN " + "RSA PRIVATE KEY-----\n" + "MIIEow" * 10 + "\n"
+
+
+@pytest.mark.parametrize("text", [
+    GITHUB_TOKEN, "github" + "_pat_" + "a1B2_" * 10, "sk" + "-ant-" + "aB3-" * 8, "sk" + "-" + "aB3d" * 8,
+    "AI" + "za" + "aB3_x" * 7, "AK" + "IA" + "ABCD" * 4, PRIVATE_KEY,
+    '{"private_key": "' + PRIVATE_KEY.replace("\n", "\\n") + '"}'],
+    ids=["github", "github-fine-grained", "anthropic", "openai", "google", "aws", "private-key", "private-key-in-json"])
+def test_a_complete_credential_is_recognized(text: str):
+    assert len(credentials(f"value = {text!s};\n".encode())) == 1
+
+
+@pytest.mark.parametrize("text", [
+    "api_key = settings.api_key", "PASSWORD=changeme-please", "token refreshed_successfully_today", "ghp_short",
+    ".sk-folding-cube-animation-delay-long-name { }", "disk-A1b2C3d4E5f6G7h8I9j0K1l2",
+    "-----BEGIN " + "PRIVATE KEY-----", "-----BEGIN PUBLIC KEY-----\n" + "MIIEow" * 10],
+    ids=["code", "assignment", "words", "short", "css-class", "inside-a-word", "header-only", "public-key"])
+def test_ordinary_text_is_no_credential(text: str):
+    assert not credentials(text.encode())
+
+
+def pem(*lines: str, kind: str = "OPENSSH ", newline: str = "\n") -> str:
+    """A synthetic private key with these key lines."""
+    name = kind + "PRIVATE KEY-----"
+    return newline.join(["-----BEGIN " + name, *lines, "-----END " + name, ""])
+
+
+KEY_LINES = ("b3Blbn" + "Aa0" * 21, "Bb1" * 23, "Cc2" * 5 + "==")      # every OpenSSH key of one type starts alike
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\\n"], ids=["lf", "crlf", "escaped"])
+def test_two_private_keys_are_compared_by_their_complete_key_material(newline: str):
+    first, middle, last = KEY_LINES
+    held = credentials(pem(*KEY_LINES, newline=newline).encode())
+    assert len(held) == 1
+    for other in ((first, middle.replace("Bb1", "Zz9", 1), last), (first, middle, last.replace("Cc2", "Zz9", 1)),
+                  (first, middle)):                                     # only the middle, the short last line, a cut
+        assert credentials(pem(*other, newline=newline).encode()) - held, other
+    # the same key in another layout is the same key
+    for text in (pem(*KEY_LINES), pem("".join(KEY_LINES)), "  " + pem(*KEY_LINES, newline="\n  "),
+                 pem(*KEY_LINES, newline="\\n")):
+        assert credentials(text.encode()) == held
+
+
+def test_a_credential_after_an_unterminated_key_is_still_found():
+    text = pem(*KEY_LINES).split("-----END", maxsplit=1)[0] + "AK" + "IA" + "ABCD" * 4 + "\n"
+    assert len(credentials(text.encode())) == 2
+
+
+def test_the_scan_of_repeated_prefixes_takes_linear_time():
+    """200 KB took about a minute when each `sk-` looked ahead to the end of its run."""
+    begin = "-----BEGIN " + "PRIVATE KEY-----"
+    for text in ("sk-" * 70_000, "a-sk-b_" * 30_000, begin * 7_000, begin + "\n " * 100_000, begin + "\\n" * 100_000,
+                 pem("Ab1x" * 50_000).split("-----END", maxsplit=1)[0], "AI" + "za-" * 60_000):
+        started = time.process_time()
+        credentials(text.encode())
+        assert time.process_time() - started < 2, text[:40]
+    assert len(credentials(("sk-" * 70_000 + "A1").encode())) == 1       # one token, found as before
+
+
+def test_a_private_key_replaced_by_another_needs_an_authorization(rig: Rig, seeded: Path):
+    path, (first, middle, last) = "backend/src/keys.txt", KEY_LINES
+    git(seeded, "checkout", "-q", "dev")
+    change_on(seeded, "dev", {path: pem(first, middle, last)})
+    job = job_with(rig, {path: pem(first + middle, last, newline="\r\n") + "# only another layout\n"})
+    assert rig.inspect(job.job_id).outcome == "passed" and paths_of(rig, job.job_id)[path]["flags"] == []
+    abort_job(rig.jobs, job.job_id, "next", actor="operator", apply=True)
+    tip = change_on(rig.repo, BRANCH, {path: pem(first, middle.replace("Bb1", "Zz9"), last)})
+    job = rig.approved(request_for(rig.repo, tip))
+    assert rig.inspect(job.job_id).outcome == "needs-authorization"
+    assert paths_of(rig, job.job_id)[path]["flags"] == ["credential"]
+
+
+def test_a_new_credential_needs_an_explicit_authorization_and_is_never_shown(rig: Rig):
+    path = "backend/src/settings.py"
+    job = job_with(rig, {path: f"TOKEN = '{GITHUB_TOKEN}'\n", "backend/src/x.py": "X = 1\n"})
+    report = rig.inspect(job.job_id)
+    assert report.outcome == "needs-authorization" and "credential" in report.reasons[0] and path in report.reasons[0]
+    entry = paths_of(rig, job.job_id)[path]
+    assert (entry["class"], entry["flags"], entry["authorization"]) == ("owned", ["credential"], "required")
+    [note] = [c for c in report.checks if c["check"] == "credential"]
+    assert note["status"] == "attention" and path in note["detail"]
+    assert rig.validate(job.job_id, apply=False).outcome != "would-validate"   # no gate and no reviewer sees it before
+    assert rig.approve(job.job_id, paths=[path])["outcome"] == "recorded"       # the operator: a test value
+    report = rig.inspect(job.job_id)
+    assert report.outcome == "passed" and paths_of(rig, job.job_id)[path]["authorization"] == "authorized"
+    assert [c["status"] for c in report.checks if c["check"] == "credential"] == ["attention"]   # still named
+    everything = json.dumps([report.to_dict(), rig.jobs.load(job.job_id).to_dict(), rig.store.events()])
+    assert GITHUB_TOKEN not in everything
+
+
+def test_a_credential_that_only_the_history_holds_is_found(rig: Rig):
+    path = "backend/src/settings.py"
+    change_on(rig.repo, BRANCH, {path: PRIVATE_KEY}, message="oops")
+    tip = change_on(rig.repo, BRANCH, {path: "KEY = None\n"}, message="remove it again")
+    job = rig.approved(request_for(rig.repo, tip))
+    assert rig.inspect(job.job_id).outcome == "needs-authorization"
+    assert paths_of(rig, job.job_id)[path]["flags"] == ["credential"]
+
+
+def test_a_credential_the_base_already_holds_is_not_the_sources(rig: Rig, seeded: Path):
+    path = "backend/src/settings.py"
+    git(seeded, "checkout", "-q", "dev")
+    change_on(seeded, "dev", {path: f"TOKEN = '{GITHUB_TOKEN}'\n"})
+    job = job_with(rig, {path: f"TOKEN = '{GITHUB_TOKEN}'\nLEVEL = 1\n"})
+    assert rig.inspect(job.job_id).outcome == "passed" and paths_of(rig, job.job_id)[path]["flags"] == []
+    abort_job(rig.jobs, job.job_id, "next", actor="operator", apply=True)
+    other = GITHUB_TOKEN.replace("Ab1", "Zz9")                                  # another one in its place is new
+    tip = change_on(rig.repo, BRANCH, {path: f"TOKEN = '{other}'\n"})
+    job = rig.approved(request_for(rig.repo, tip))
+    assert rig.inspect(job.job_id).outcome == "needs-authorization"
+
+
+def test_changed_dependency_declarations_are_named_and_need_no_authorization(rig: Rig):
+    job = job_with(rig, {"backend/requirements.txt": "fastapi\n", "frontend/package-lock.json": "{}\n",
+                         "backend/src/requirements.py": "X = 1\n"})
+    report = rig.inspect(job.job_id)
+    assert report.outcome == "passed"
+    assert {p: e["flags"] for p, e in paths_of(rig, job.job_id).items()} == {
+        "backend/requirements.txt": ["dependency"], "frontend/package-lock.json": ["dependency"],
+        "backend/src/requirements.py": []}
+    [note] = [c for c in report.checks if c["check"] == "dependency"]
+    assert note["status"] == "attention" and "2 path(s)" in note["detail"] and "installed" in note["detail"]
 
 
 # -- refused: protected paths and special entries -------------------------------------------------------------

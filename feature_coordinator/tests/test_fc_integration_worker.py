@@ -316,8 +316,8 @@ def test_a_failed_gate_or_requested_changes_is_never_retried_or_repaired_by_the_
     clock.advance(86400)
     assert not poll(rrig, runner, clock).started
     row = view_of(rrig, failed, clock)
-    assert (row["who"], row["phase"], row["urgent"]) == (BY_OPERATOR, "repair", True) and "NEW `integration intake`" \
-        in row["action"]
+    assert (row["who"], row["phase"], row["urgent"]) == (BY_OPERATOR, "repair", True)
+    assert f"NEW `integration intake … --supersede {failed}`" in row["action"]
     assert len(rrig.jobs.list()) == 1                                              # no job was created for it
 
 

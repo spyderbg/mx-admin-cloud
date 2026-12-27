@@ -668,7 +668,7 @@ def cmd_recover(args: argparse.Namespace, config: ProjectConfig) -> int:
                                    tracker=tracker).settle(args.job, apply=True, actor=actor)
     selected = [jobs.load(args.job)] if args.job else [job for job in jobs.list() if not job.terminal]
     rows = {row["job"]: row for row in schedule_view(store, config, time.time())}
-    found = [diagnose(job, config, now=now_utc(), schedule=rows.get(job.job_id),
+    found = [diagnose(job, config, now=now_utc(), schedule=rows.get(job.job_id), store=store,
                       running=job_lock_busy(store, job.job_id) if args.job else None) for job in selected]
     lines: list[str] = []
     if report is not None:
@@ -814,7 +814,8 @@ def register(sub: Any) -> None:  # pylint: disable=too-many-statements
     intake.add_argument("--issue", required=True, type=int, help="the GitHub Issue that justifies the job")
     intake.add_argument("--pr", type=int, default=None, help="an existing PR of exactly this head and base")
     intake.add_argument("--supersede", default=None, metavar="JOB",
-                        help="start a new attempt for a TERMINAL job with exactly these inputs")
+                        help="replace a TERMINAL job: a new attempt with exactly its inputs, or the new commit after a "
+                             "job that needed a repair or became STALE (a link only: nothing transfers)")
     intake.add_argument("--actor", default="operator", help="who asks (recorded in the history)")
     intake.add_argument("--apply", action="store_true", help="record the job (default: dry run, reads only)")
     intake.add_argument("--json", action="store_true")

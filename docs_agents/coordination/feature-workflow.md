@@ -58,7 +58,7 @@ Phase 2 delivered the design and a skeleton with mock runners, a mock issue trac
 | `netns_channel.py`ᵂ, `sandbox_bootstrap.py`ᵂ | The handshake that puts the broker endpoint inside a runner sandbox's own network namespace and verifies the isolation (W1, D-21) |
 | `isolation_check.py`ᵂ | Network and credential isolation self-test; `feature.py worker-check` eligibility (W1) |
 | `github_api.py`⁴ | The real GitHub adapter: `gh api --include` transport, retries, rate limits, pacing, pagination, response validation, sanitized errors |
-| `redaction.py` | Package-wide text safety: `sanitize` (GitHub tokens redacted, terminal control sequences removed, whitespace collapsed, length bounded) and `redact_secrets` (provider keys, secret assignments). A standard-library-only leaf, moved verbatim from `github_api.py` (F4, Issue #110) |
+| `redaction.py` | Package-wide text safety: `sanitize` (GitHub tokens redacted, terminal control sequences removed, whitespace collapsed, length bounded) and `redact_secrets` (provider keys, secret assignments). `credentials` finds complete tokens and private keys in a file's content for the integration inspection (W4.7). A standard-library-only leaf, moved from `github_api.py` (F4, Issue #110) |
 | `issue_sync.py`⁴ | Local state ⇄ Issues: create/adopt, managed block, labels, open/closed, progress comments, outbox, validated commands, reconciliation, test cleanup |
 | `escalation.py`⁴ | Human holds (`needs-human`) and releases |
 | `live_test.py`⁴, `github_commands.py`⁴ | The Phase 4 acceptance scenario; the `github`, `hold` and `release` commands |

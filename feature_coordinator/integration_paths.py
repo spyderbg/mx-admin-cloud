@@ -22,7 +22,16 @@ records its kinds of change (added, deleted, modified, mode, type) and flags: `s
 changed; its target is read and checked), `gitlink` (a submodule entry is added or changed), `executable` (it becomes
 executable), `git-control` (`.gitattributes` / `.gitmodules`: they change how Git checks out, diffs and merges the
 tree), `renamed` (an exact rename: the same blob and mode deleted at one path and added at another in one commit;
-both paths are classified anyway), `history-only` (identical in the source tip and the base tip) and `empty-tree`.
+both paths are classified anyway), `history-only` (identical in the source tip and the base tip), `empty-tree`,
+`credential` and `dependency`.
+
+Content (design §4 and §6.3, "secret scan" and "dependency change flags"). `credential`: some change of the range gives
+the file a credential its previous version did not hold (redaction.credentials: complete tokens, provider keys and
+private keys, never `NAME=value` guesses). As with protected paths, one that a later commit removes counts: the merge
+brings it into the base's history. It is not refused, because a finding can be a test value: the operator authorizes
+the path or the source is cleaned. Only the path is ever reported, never the text. `dependency`: the path declares or
+locks dependencies (DEPENDENCY_FILE_RE). It needs no authorization; it tells the operator that the gates run with the
+packages the checkout has installed (integration-jobs.md §27). CI files are the configuration's approval-required paths.
 
 Directory entries. A changed directory is represented by the files below it (each of which carries the directory in
 its path, so the directory's name is checked and classified with them), except an EMPTY tree object, which has none:
@@ -45,14 +54,15 @@ is protected (approval-required) when the path itself OR ANY OF ITS ANCESTOR DIR
 no pattern matches the full path — a protected name used as a directory cannot launder the files below it. Only the
 configured patterns are consulted, so an ordinary directory is restricted only when it carries a protected name. The
 classification is LEXICAL (patterns only): the live checkout's files and symlinks are never consulted. Approval-
-required and unowned paths, added or changed symlinks and git-control files need an explicit per-path authorization
-in the operator's signed record (design §6.2); a gitlink, a symlink whose target is absolute, leaves the repository,
-enters `.git`, is or contains a protected path, a symlink kept in the source tip that does not resolve to a regular file
-of that tree (a directory could expose `**/.env`; a chain, a dangling link or a submodule cannot be judged) — and,
-the same rule for the source HISTORY (Codex F7a, independent review), a symlink that does not resolve to a regular file
-in the tree of every range commit in which it exists (a history-only symlink to a directory, through a directory
-symlink, along a chain or to nothing would escape the lexical target check) —, a malformed name, and more than
-MAX_CHANGED_PATHS paths refuse the job (split the source; never truncated, §6.3).
+required and unowned paths, added or changed symlinks, git-control files and files with a new credential need an
+explicit per-path authorization in the operator's signed record (design §6.2); a gitlink, a symlink whose target is
+absolute, leaves the repository, enters `.git`, is or contains a protected path, a symlink kept in the source tip
+that does not resolve to a regular file of that tree (a directory could expose `**/.env`; a chain, a dangling link
+or a submodule cannot be judged) — and, the same rule for the source HISTORY (Codex F7a, independent review), a
+symlink that does not resolve to a regular file in the tree of every range commit in which it exists (a history-only
+symlink to a directory, through a directory symlink, along a chain or to nothing would escape the lexical target
+check) —, a malformed name, and more than MAX_CHANGED_PATHS paths refuse the job (split the source; never truncated,
+§6.3).
 """
 
 from __future__ import annotations
@@ -64,17 +74,22 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 from .config import ProjectConfig
-from .integration_schema import MAX_PATH_TEXT, IntegrationError
+from .integration_schema import AUTHORIZED_FLAGS, MAX_PATH_TEXT, IntegrationError
 from .integration_objects import CommitObject, HistoryRefused, HistoryUnverifiable, _CommitReader
 from .paths import HFS_IGNORABLE, PathPolicy, is_git_dir_name, matching_prefix, protected_prefix
+from .redaction import credentials
 
 MAX_TREE_OBJECT = 16 << 20       # a larger tree is refused (source side) or unverifiable (base side)
 MAX_SYMLINK_TARGET = 4096        # a larger symlink blob is refused
+MAX_BLOB = 512 << 20             # a larger file refuses the job (never read in part)
 MAX_CHANGED_PATHS = 2000         # more changed paths refuse the job (design §6.3: refuse, never truncate)
 MAX_MERGE_DIFF_PATHS = 50_000    # per-parent diffs of a merge commit (only their intersection counts)
 MAX_TREES_READ = 200_000         # tree objects read for one inspection
 TREE, FILE, EXEC, LINK, GITLINK = "40000", "100644", "100755", "120000", "160000"
 GIT_CONTROL_NAMES = frozenset({".gitattributes", ".gitmodules"})
+DEPENDENCY_FILE_RE = re.compile(  # a file that declares or locks dependencies (Python, Node)
+    r"(?:requirements|constraints)[^/]*\.(?:txt|in)|pyproject\.toml|setup\.(?:py|cfg)|Pipfile(?:\.lock)?|poetry\.lock"
+    r"|uv\.lock|package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml")
 INVALID_TARGET = chr(0xFFFD)     # stands for a symlink target that is not UTF-8 (always refused)
 _HFS_IGNORABLE = HFS_IGNORABLE   # shared with the Worker's PathPolicy (paths.py)
 
@@ -171,6 +186,7 @@ class TreeReader:
         self.reader = reader
         self.budget = budget
         self._trees: dict[str, dict[bytes, Entry]] = {}
+        self._credentials: dict[str, frozenset[bytes]] = {}
 
     def tree(self, sha: str, *, strict: bool) -> dict[bytes, Entry]:
         """The parsed tree *sha*."""
@@ -184,6 +200,15 @@ class TreeReader:
     def blob(self, sha: str, *, limit: int) -> bytes:
         """The raw blob *sha* (a symlink target), at most *limit* bytes (else HistoryRefused)."""
         return self.reader.read_object(sha, "blob", limit=limit, strict=True)
+
+    def credentials(self, entry: Entry | None, *, strict: bool) -> frozenset[bytes]:
+        """The credentials the file *entry* holds (none: absent, or not a regular file). *strict*: as for tree()."""
+        if entry is None or entry.kind != "file":
+            return frozenset()
+        if entry.sha not in self._credentials:
+            self._credentials[entry.sha] = credentials(
+                self.reader.read_object(entry.sha, "blob", limit=MAX_BLOB, strict=strict))
+        return self._credentials[entry.sha]
 
     def lookup(self, root: str, path: bytes) -> Entry | None:
         """The entry at *path* in the tree *root* (None: absent)."""
@@ -261,8 +286,9 @@ def commit_changes(trees: TreeReader, commit: CommitObject, parent_trees: list[s
     return {path: diffs[0][path] for path in sorted(common)}
 
 
-def _aggregate(union: dict[bytes, PathChange], changes: dict[bytes, tuple[Entry | None, Entry | None]]) -> None:
-    """Add one commit's changes to the union (kinds of change, flags, symlink targets, exact renames)."""
+def _aggregate(trees: TreeReader, union: dict[bytes, PathChange],
+               changes: dict[bytes, tuple[Entry | None, Entry | None]]) -> None:
+    """Add one commit's changes to the union (kinds of change, flags, symlink targets, exact renames, credentials)."""
     deleted = {(b.sha, b.mode): path for path, (b, a) in changes.items() if a is None and b is not None}
     added = {path: (a.sha, a.mode) for path, (b, a) in changes.items() if b is None and a is not None}
     renamed = {path for path, key in added.items() if key in deleted}
@@ -282,6 +308,8 @@ def _aggregate(union: dict[bytes, PathChange], changes: dict[bytes, tuple[Entry 
             item.flags.add("empty-tree")
         if path in renamed:
             item.flags.add("renamed")
+        if trees.credentials(after, strict=True) - trees.credentials(before, strict=False):
+            item.flags.add("credential")
 
 
 def changed_paths(reader: _CommitReader, commits: Iterable[CommitObject], *, source_tree: str, base_tree: str,
@@ -302,10 +330,10 @@ def changed_paths(reader: _CommitReader, commits: Iterable[CommitObject], *, sou
             if parent not in known:
                 known[parent] = reader.read(parent, strict=False)
             parent_trees.append(known[parent].tree)
-        _aggregate(union, commit_changes(trees, commit, parent_trees))
+        _aggregate(trees, union, commit_changes(trees, commit, parent_trees))
         _check_count(union)
     for merge_base_tree in merge_base_trees:
-        _aggregate(union, trees.diff(merge_base_tree, source_tree, limit=MAX_CHANGED_PATHS))
+        _aggregate(trees, union, trees.diff(merge_base_tree, source_tree, limit=MAX_CHANGED_PATHS))
         _check_count(union)
     for raw_path, item in union.items():   # every commit in which a path the range sets to a symlink is one
         if "symlink" in item.flags:
@@ -324,7 +352,7 @@ def candidate_changes(reader: _CommitReader, *, base_tree: str, candidate_tree: 
     classified on its own, never only through the source history (M2 stays authoritative for that history)."""
     trees = TreeReader(reader)
     union: dict[bytes, PathChange] = {}
-    _aggregate(union, trees.diff(base_tree, candidate_tree, limit=MAX_CHANGED_PATHS))
+    _aggregate(trees, union, trees.diff(base_tree, candidate_tree, limit=MAX_CHANGED_PATHS))
     _check_count(union)
     return _finish(trees, union, tip_tree=candidate_tree, base_tree=base_tree)
 
@@ -344,6 +372,8 @@ def _finish(trees: TreeReader, union: dict[bytes, PathChange], *, tip_tree: str,
             raise HistoryRefused(f"the source changes a path longer than {MAX_PATH_TEXT} characters ({path[:80]}...)")
         if posixpath.basename(path) in GIT_CONTROL_NAMES:
             item.flags.add("git-control")
+        if DEPENDENCY_FILE_RE.fullmatch(posixpath.basename(path)):
+            item.flags.add("dependency")
         if trees.lookup(tip_tree, raw_path) == trees.lookup(base_tree, raw_path):
             item.flags.add("history-only")
         tip = trees.lookup(tip_tree, raw_path)
@@ -447,6 +477,10 @@ class ClassifiedPaths:
     authorized: list[str]          # paths authorized by the operator's record
     unused: list[str]              # authorized paths the source does not change (reported, harmless)
 
+    def flagged(self, flag: str) -> list[str]:
+        """The changed paths that carry *flag*, authorized or not."""
+        return [entry["path"] for entry in self.entries if flag in entry["flags"]]
+
 
 def classify_paths(changes: dict[str, PathChange], policy: PathPolicy, config: ProjectConfig,
                    approved: Iterable[str]) -> ClassifiedPaths:
@@ -474,7 +508,7 @@ def classify_paths(changes: dict[str, PathChange], policy: PathPolicy, config: P
             problem = problem or tip_target_problem(path, kind, "a commit of the source history")
         if problem and not reasons:
             reasons.append(problem)
-        needs = cls in ("approval-required", "unowned") or bool(item.flags & {"symlink", "git-control"})
+        needs = cls in ("approval-required", "unowned") or bool(item.flags & AUTHORIZED_FLAGS)
         if reasons:
             status = "refused"
             refusals.extend(reasons)

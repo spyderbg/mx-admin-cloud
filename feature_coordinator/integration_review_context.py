@@ -47,9 +47,9 @@ from typing import Any, Callable, Mapping, Sequence
 from .config import ProjectConfig
 from .errors import CoordinatorError, GitOperationError
 from .gitsafe import SAFE_CONFIG_ARGS
-from .integration_candidate import ISOLATION_ARGS, MAX_BLOB, CandidateGit
+from .integration_candidate import ISOLATION_ARGS, CandidateGit
 from .integration_intake import LOCAL_GIT_ARGS
-from .integration_paths import EXEC, FILE, LINK, TreeReader
+from .integration_paths import EXEC, FILE, LINK, MAX_BLOB, TreeReader
 from .integration_schema import clean_text
 from .redaction import sanitize
 from .review_context import (
@@ -324,7 +324,7 @@ def _authorization(approval: Mapping[str, Any], paths: Sequence[Mapping[str, Any
     authorized = [entry["path"] for entry in paths if entry["authorization"] == "authorized"]
     head = (f"Operator authorization: the signed approval {approval['id']} by `{approval['operator']}` authorizes this "
             f"job; it explicitly authorizes {len(authorized)} path(s) of the candidate (approval-required, unowned, "
-            "symlink or git-control paths, listed with `authorization authorized` below).")
+            "symlink, git-control or credential paths, listed with `authorization authorized` below).")
     return [head]
 
 

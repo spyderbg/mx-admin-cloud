@@ -26,9 +26,9 @@ or PR state is ever read as an approval):
   * Scope: `stage` is `inspect` (version 1) or, since M5, `merge` (version 2, integration_merge_record.py: it binds the
     candidate, the validation and review evidence, the PR identity and the merge operation); `paths` are exact
     repository paths (no globs) authorized one
-    by one for the approval-required / unowned / symlink / git-control rules of the inspection (a protected path can
-    never be authorized: the record is refused); `accept_unverified_provenance` is the operator's explicit acceptance
-    of commits whose identity GitHub cannot verify (it never turns them into verified provenance).
+    by one for the approval-required / unowned / symlink / git-control / credential rules of the inspection (a protected
+    path can never be authorized: the record is refused); `accept_unverified_provenance` is the operator's explicit
+    acceptance of commits whose identity GitHub cannot verify (it never turns them into verified provenance).
 
 The merge stage (M5) uses exactly this mechanism — same namespace, allowed-signers file, operators, ordering and
 replacement rules per stage — for a job in AWAITING_MERGE_APPROVAL whose M3 validation and M4 review are current

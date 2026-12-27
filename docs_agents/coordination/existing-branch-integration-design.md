@@ -1,6 +1,6 @@
 # Integration Job — Worker Integration of Existing Branches and PRs into `dev` (W4.7 design)
 
-> Owner role: **coordination**. Status: **DESIGN ONLY (Issue #64)**. Nothing here is implemented; no runtime code, test, CI or configuration changes accompany it.
+> Owner role: **coordination**. Status: **approved design (Issue #64)**, written before any code. It is implemented by Issue #65; what was built, decided differently or left out is in [integration-jobs.md](integration-jobs.md) (summary: §72).
 > Related: [agent-ownership.md](agent-ownership.md) (role write scopes) · [feature-workflow.md](feature-workflow.md) (feature runtime) · [task-lifecycle.md](task-lifecycle.md) · [github-integration.md](github-integration.md) · [github-intake.md](github-intake.md) · [worker-security.md](worker-security.md) · [operations.md](operations.md)
 
 ## 1. Context and motivation
