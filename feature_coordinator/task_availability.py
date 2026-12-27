@@ -181,7 +181,7 @@ def candidates(coord: Any, tasks: Sequence[Any], schedules: Mapping[str, Any],  
         return list(tasks), None
     try:
         complete_clears(store, now=now)
-        recover_probes(store, now=now, settled=settled_hook(store))  # every component's (B4: a reviewer's result)
+        recover_probes(store, now=now, settled=settled_hook(store, config))  # every component's (B4: a reviewer's)
         record = load(store)
     except StateDirError as exc:
         rest = [t for t in tasks if t not in shared]
@@ -392,16 +392,19 @@ def _review_settled(store: Any, holder: str) -> bool | None:
                    for raw in raws for entry in raw.get("entries") or [])
 
 
-def settled_hook(store: Any) -> Callable[[Mapping[str, Any]], bool | None]:
+def settled_hook(store: Any, config: Any = None) -> Callable[[Mapping[str, Any]], bool | None]:
     """For subscription_ledger.recover_probes, every component's: has the holder's component settled the reservation's
-    launch? (a task launch: `launch_settled`; a Worker reviewer attempt: its result collected; else None)."""
+    launch? (a task launch: `launch_settled`; a Worker reviewer attempt: its result collected; else None). *config*:
+    while `github.review` is disabled nobody collects a reviewer's result, so its processes alone decide — waiting for
+    the collection would hold every component back for ever."""
     tasks = launch_settled(store)
+    collects = config is None or config.github.review.enabled
 
     def hook(probe: Mapping[str, Any]) -> bool | None:
         holder = str(probe.get("holder") or "")
         if holder.startswith("task:"):
             return tasks(probe)
-        return _review_settled(store, holder) if holder.startswith("review:") else None
+        return _review_settled(store, holder) if holder.startswith("review:") and collects else None
     return hook
 
 

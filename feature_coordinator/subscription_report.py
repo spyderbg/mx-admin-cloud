@@ -65,24 +65,25 @@ ACTIONS = {
 
 # -- the view ------------------------------------------------------------------------------------------------------
 
-def _probe(probe: Mapping[str, Any], store: Any) -> tuple[str, str]:
+def _probe(probe: Mapping[str, Any], store: Any, config: Any) -> tuple[str, str]:
     """(kind, why) of a reservation, read-only (/proc and the components' records)."""
     plain, why = probe_status(probe)  # processes (or a reserving process still starting it) alone
     if plain == "unknown":
         return "probe-ownership-unknown", why
     if plain == "active":
         return "probing", why
-    judged, why = probe_status(probe, settled=settled_hook(store))
+    judged, why = probe_status(probe, settled=settled_hook(store, config))
     return ("probe-unsettled", why) if judged == "active" else ("probe-abandoned", why)
 
 
-def _scope_row(scope_id: str, scope: Mapping[str, Any], rebuilt: float, now: float, store: Any) -> dict[str, Any]:
+def _scope_row(scope_id: str, scope: Mapping[str, Any], rebuilt: float, now: float, store: Any,  # pylint: disable=too-many-arguments
+               config: Any) -> dict[str, Any]:
     seen = view(scope, now, rebuilt)
     shown, source, probe = redacted(scope_id), seen.source or {}, seen.probe or {}
     kind = KINDS.get(seen.state, seen.state.lower())
     probe_row = None
     if probe:
-        probe_kind, why = _probe(probe, store)
+        probe_kind, why = _probe(probe, store, config)
         probe_row = {"holder": probe.get("holder"), "component": probe.get("component"),
                      "subject": probe.get("subject"), "granted_at": probe.get("granted_at"),
                      "started": bool(probe.get("started")), "status": probe_kind, "why": scrub(why, 200)}
@@ -146,7 +147,7 @@ def shared_view(store: Any, config: Any, now: float) -> dict[str, Any]:
         out["deferred"] = sorted((e for e in entries.values() if _current(e, store, {}, False)),
                                  key=lambda e: (str(e.get("component")), str(e.get("subject"))))
         return out
-    rows = [_scope_row(s, v, record.rebuilt_epoch, now, store) for s, v in sorted(record.scopes.items())]
+    rows = [_scope_row(s, v, record.rebuilt_epoch, now, store, config) for s, v in sorted(record.scopes.items())]
     out["scopes"] = rows
     for row in rows if not inactive else []:
         if row["kind"] == "probe-ownership-unknown":

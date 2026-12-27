@@ -45,6 +45,7 @@ from feature_coordinator.subscription_availability import (
 )
 from feature_coordinator.subscription_ledger import clear, load, observe, probe_status
 from feature_coordinator.subscription_limit import SubscriptionLimit
+from feature_coordinator.subscription_report import shared_view
 from feature_coordinator.subscription_runs import ADMITTED_EVENT, SETTLED_EVENT, run_limit
 from feature_coordinator.subscription_scope import account_identity, directory
 from feature_coordinator.supervisor import RUN_TAG_ENV, Supervision
@@ -706,6 +707,59 @@ def test_a_worker_probe_stays_reserved_until_its_result_is_judged(b4: B4Rig, wla
     planning_deferred(b4)                                              # PROBING: no second probe
     step.poll()
     assert b4.entry()["outcome"] == "PASS" and state(b4.store, b4.scope(), time.time()) == AVAILABLE
+
+
+@pytest.mark.parametrize("target", ["planning", "task"])
+@pytest.mark.parametrize("mode", ["hang", "pass"])
+def test_a_review_switched_off_while_it_probes_holds_nobody_back_for_ever(  # pylint: disable=too-many-arguments
+        b4: B4Rig, wlauncher: Launcher, monkeypatch: pytest.MonkeyPatch, mode: str, target: str) -> None:
+    """The Worker stops to apply `github.review.enabled: false` while its reviewer holds the probe: no review step will
+    ever collect that result, so once the reviewer's processes are gone the next covered launch probes."""
+    for module in (task_availability, component_availability):
+        monkeypatch.setattr(module, "CLOCK", time.time)
+    now = time.time()
+    observe(b4.store, b4.scope(), observation(
+        SubscriptionLimit("You've hit your 5-hour limit", "five_hour", None, "", ("x",)), now - 3600,
+        interval_seconds=900, obs_id=observation_id("task", "old", "1"), component="task", subject="t",
+        recorded_by="test"), now=now)                                  # expired: one probe due
+    wlauncher.modes = [mode]
+    worker_rig(b4, wlauncher).poll()
+    on, review = b4.config, b4.config.github.review
+    off = dataclasses.replace(on, github=dataclasses.replace(on.github, review=dataclasses.replace(review,
+                                                                                                  enabled=False)))
+    deadline = time.monotonic() + 30
+    while not load(b4.store).scopes[b4.scope()]["probe"] and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if mode == "hang":                                                 # it still runs: nobody else may probe
+        assert precheck(b4.store, off, "planning", lambda: b4.planner(CLI()), time.time()) is not None
+        assert shared_view(b4.store, off, time.time())["scopes"][0]["kind"] == "probing"
+    review_worker.stop_reviews(b4.coord, lambda _line: None)           # the Worker's graceful stop
+    wlauncher.wait()
+    assert b4.entry()["status"] == "running"                           # its result is not collected …
+    assert shared_view(b4.store, on, time.time())["scopes"][0]["kind"] == "probe-unsettled"
+    assert shared_view(b4.store, off, time.time())["scopes"][0]["kind"] == "probe-abandoned"  # … and never will be
+    b4.config = b4.coord.config = off
+    b4.now.at = time.time()
+    if target == "planning":
+        cli, number = CLI(PLAN_OK), b4.request_plan()
+        b4.plan(cli)
+        assert cli.requests == 1 and b4.plan_record(number).status == "published"
+        assert b4.state() == AVAILABLE                                 # it was the single probe
+    else:
+        b4._park(b4.feature, FeatureState.BLOCKED)
+        b4.coord.runners["backend"] = NativeCliRunner(off.provider_for("backend"), off)  # type: ignore[arg-type]
+        b4.coord.activate(b4.coord.plan(FeatureSpec("w4", "W4", (TaskSpec("api", "backend", "API"),))).id)
+        steer(b4.agent, API_WRITE)
+        task = b4.store.load_task("w4.api")
+        assert task_availability.candidates(b4.coord, [task], {}, time.time()) == ([task], None)  # selected again
+        assert b4.state() == PROBE_DUE                                 # released, never as a success
+    b4.coord.config = on                                               # switched on again: the old result is collected
+    b4._park(b4.feature, FeatureState.REVIEW)
+    before = b4.state()
+    step = ReviewStep(b4.coord, start=None, preflight=lambda: "", clock=time.time, wall=time.time)
+    step.runner.reviewer = b4.reviewer(CLI())
+    step._watch_all(review_worker.ReviewStepReport())
+    assert not b4.entry()["running"] and b4.state() == before          # … and changes nothing in the shared record
 
 
 def test_a_worker_reviewer_on_another_cooling_account_gives_its_attempt_back(b4: B4Rig, wlauncher: Launcher,

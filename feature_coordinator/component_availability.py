@@ -97,7 +97,7 @@ def precheck(store: Any, config: Any, component: str, source: Callable[[], Any],
     try:
         _retry_pending(store, now)
         complete_clears(store, now=now)
-        recover_probes(store, now=now, settled=settled_hook(store))
+        recover_probes(store, now=now, settled=settled_hook(store, config))
         scope = scope_for(store, identity, create=False)
         record = load(store)
     except CoordinatorError as exc:

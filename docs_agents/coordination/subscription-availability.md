@@ -152,7 +152,7 @@ A repair agent is a task launch **[S]**: it passes the same task gates. A deferr
 2. `start_probe` records the process that starts the CLI and its tags **before** it starts. It refuses when the holder lost the reservation or the scope is cooling again.
 3. Only the current holder settles it: a limit (`observe(..., holder=)`, a new cooldown), a success (`release(success)`, a recovery of exactly the authorized generation; a newer observation stays) or an inconclusive end.
 4. Cancellation, timeouts, malformed output, unrelated failures and abandoned probes are never a recovery.
-5. `recover_probes` keeps a reservation while its probe process or any process carrying its tags lives, or while its component has not judged its result yet. It releases it, never as a success, once all are gone. An unreadable process identity keeps it reserved (fail closed: `probe-ownership-unknown`, §8).
+5. `recover_probes` keeps a reservation while its probe process or any process carrying its tags lives, or while its component has not judged its result yet. It releases it, never as a success, once all are gone. While `github.review.enabled` is false no review step collects the Worker reviewer's result, so only its processes count then: switching the review off (after a stop, or a crash) never leaves its probe holding back the other components. An unreadable process identity keeps it reserved (fail closed: `probe-ownership-unknown`, §8).
 
 There is no lease time: a probe never expires by the clock alone.
 
