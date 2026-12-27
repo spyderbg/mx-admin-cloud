@@ -6,7 +6,8 @@ redacted, terminal control sequences removed, whitespace collapsed, length bound
 module can use it without depending on the GitHub adapter.
 
 `credentials` (W4.7) is the opposite tool: it reports the credentials a file's content holds. Redaction may hide too
-much, a finding must be right, so it knows only formats that identify themselves (no NAME=value assignments).
+much, a finding must be right, so it knows only formats that identify themselves (no NAME=value assignments). Every
+one of them (`CREDENTIAL_FORMATS`) is also redacted from the reviewer's prompt (review_context.clean).
 """
 
 from __future__ import annotations
@@ -26,11 +27,12 @@ _ASSIGNMENT_RE = re.compile(r"(?i)\b([A-Z0-9_]*(?:API[_-]?KEY|TOKEN|SECRET|PASSW
 
 # Credentials in a file's content: complete GitHub tokens, provider keys (`sk-…`: with a digit and a capital, so
 # `sk-some-long-css-class` is none; Google; AWS key IDs) and unencrypted private keys with their first key material.
-_CREDENTIAL_RE = re.compile(
-    rb"\bgh[pousr]_[A-Za-z0-9]{36,}|\bgithub_pat_[A-Za-z0-9_]{36,}"
-    rb"|\bsk-(?=[A-Za-z0-9_\-]*[0-9])(?=[A-Za-z0-9_\-]*[A-Z])[A-Za-z0-9_\-]{20,}"
-    rb"|\bAIza[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])|\bAKIA[0-9A-Z]{16}\b"
-    rb"|-----BEGIN (?:[A-Z]{2,10} ){0,2}PRIVATE KEY-----(?:\\[rn]|\s)*[A-Za-z0-9+/=]{16,120}")
+CREDENTIAL_FORMATS = (
+    r"\bgh[pousr]_[A-Za-z0-9]{36,}|\bgithub_pat_[A-Za-z0-9_]{36,}"
+    r"|\bsk-(?=[A-Za-z0-9_\-]*[0-9])(?=[A-Za-z0-9_\-]*[A-Z])[A-Za-z0-9_\-]{20,}"
+    r"|\bAIza[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])|\bAKIA[0-9A-Z]{16}\b"
+    r"|-----BEGIN (?:[A-Z]{2,10} ){0,2}PRIVATE KEY-----(?:\\[rn]|\s)*[A-Za-z0-9+/=]{16,120}")
+_CREDENTIAL_RE = re.compile(CREDENTIAL_FORMATS.encode("ascii"))
 
 
 def credentials(content: bytes) -> frozenset[bytes]:

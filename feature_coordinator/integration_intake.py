@@ -35,7 +35,8 @@ Order (design §3, §4 INTAKE):
      repeat the same command once the cause is fixed.
 
 A terminal job is returned as it is. A new attempt with identical inputs needs `--supersede <that job>` (the new job
-records it); repeating that command returns the same new job. There is no force option.
+records it); repeating that command returns the same new job. With `--supersede` only a job that names exactly that job
+is returned: another job of the same request is refused, unchanged (_lookup). There is no force option.
 """
 
 from __future__ import annotations
@@ -651,23 +652,32 @@ class IntegrationIntake:
         return report
 
     def _lookup(self, request: IntakeRequest, supersede: str | None) -> IntegrationJob | None:
-        """The job this request maps to without creating one (dry run; also the first step of _claim)."""
+        """The job this request maps to without creating one (dry run; also the first step of _claim). With *supersede*
+        that is a job which names it; IntegrationError when the request has another job, whose link never changes."""
         same = self.jobs.find(key=request.key)
-        if supersede is not None:
-            target = self.jobs.load(supersede)
-            if target.request_key == request.key:
-                if not target.terminal:
-                    return target
-                successors = self.jobs.find(key=request.key, supersedes=supersede)
-                if successors:
-                    return successors[-1]
-                active = [job for job in same if not job.terminal]
-                return active[-1] if active else None
+        existing = next((job for job in reversed(same) if not job.terminal), same[-1] if same else None)
+        if supersede is None:
+            return existing
+        target = self.jobs.load(supersede)
+        linked = [job for job in same if job.supersedes == supersede]
+        if linked:
+            return linked[-1]
+        if target.request_key != request.key:
             self._check_replacement(target, request)
-        active = [job for job in same if not job.terminal]
-        if active:
-            return active[-1]
-        return same[-1] if same else None
+        elif not target.terminal:
+            raise self._still_open(target)
+        if existing is None or existing.job_id == supersede:
+            return None
+        way_out = (f"for a new attempt pass --supersede {existing.job_id}" if existing.terminal else
+                   "repeat the command without --supersede to use that job, or abort it first and supersede it")
+        raise IntegrationError(f"--supersede {supersede}: {existing.job_id} ({existing.state.value}) already exists "
+                               f"for exactly this request and replaces {existing.supersedes or 'no job'}; {way_out}. "
+                               "Nothing was recorded or changed")
+
+    @staticmethod
+    def _still_open(job: IntegrationJob) -> IntegrationError:
+        return IntegrationError(f"--supersede {job.job_id}: that job is still open ({job.state.value}); end it first "
+                                f"(`integration abort --job {job.job_id} --reason ... --apply`). Nothing was recorded")
 
     def _check_replacement(self, old: IntegrationJob, request: IntakeRequest) -> None:
         """IntegrationError unless a job with *request* may name *old*, which has other inputs, as the job it replaces
@@ -682,11 +692,8 @@ class IntegrationIntake:
             raise IntegrationError(f"{name}: that job has different inputs; only a job with exactly this request, or "
                                    "one that needed a repair or became STALE and gets a new commit, can be superseded")
         if not old.terminal:
-            raise IntegrationError(f"{name}: that job is still open ({old.state.value}); end it first "
-                                   f"(`integration abort --job {old.job_id} --reason ... --apply`). Nothing was "
-                                   "recorded")
-        others = [job.job_id for job in self.jobs.find(supersedes=old.job_id)
-                  if not job.terminal and job.request_key != request.key]
+            raise self._still_open(old)
+        others = [job.job_id for job in self.jobs.find(supersedes=old.job_id) if not job.terminal]
         if others:
             raise IntegrationError(f"{name}: {others[-1]} already replaces it and is still open. Nothing was recorded")
 

@@ -397,6 +397,37 @@ def test_a_stale_job_is_replaced_after_its_base_moved(rig: Rig, repo: Path, sour
     assert new.outcome == "accepted" and new.job["supersedes"] == first
 
 
+def test_an_explicit_supersede_is_never_answered_with_a_job_that_is_not_linked_so(rig: Rig, repo: Path, source: str):
+    first = rig.intake(req(repo, source)).job["job_id"]
+    with pytest.raises(IntegrationError, match=f"--supersede {first}: that job is still open"):   # it is this request
+        rig.intake(req(repo, source), supersede=first)
+    ended(rig, first, JobState.INSPECTING, JobState.NEEDS_REPAIR, JobState.ABORTED)
+    fixed = commit_on(repo, BRANCH, "fixed")
+    with pytest.raises(SimulatedCrash):                                    # recorded without a link, still in INTAKE
+        rig.intake(req(repo, fixed), faults=("after-create",))
+    [unlinked] = [job.job_id for job in rig.jobs.list() if job.job_id != first]
+
+    def refused(message: str) -> None:
+        """Neither the dry run nor --apply returns, resumes or changes a job."""
+        before = ([job.to_dict() for job in rig.jobs.list()], rig.store.events())
+        for apply in (False, True):
+            with pytest.raises(IntegrationError, match=message):
+                rig.intake(req(repo, fixed), supersede=first, apply=apply)
+        assert ([job.to_dict() for job in rig.jobs.list()], rig.store.events()) == before
+    refused(rf"{unlinked} \(INTAKE\) already exists for exactly this request and replaces no job")
+    assert rig.intake(req(repo, fixed)).outcome == "accepted"              # without the option it is still resumed …
+    again = rig.intake(req(repo, fixed))
+    assert again.outcome == "existing" and again.job["job_id"] == unlinked   # … and returned
+    refused(rf"{unlinked} \(AWAITING_APPROVAL\) .* replaces no job")
+    abort_job(rig.jobs, unlinked, "it lacks the link", actor="operator", apply=True)
+    refused(rf"{unlinked} \(ABORTED\) .* pass --supersede {unlinked}")
+    new = rig.intake(req(repo, fixed), supersede=unlinked)
+    assert new.outcome == "accepted" and new.job["supersedes"] == unlinked
+    repeat = rig.intake(req(repo, fixed), supersede=unlinked)              # the requested link matches: idempotent
+    assert repeat.outcome == "existing" and repeat.job["job_id"] == new.job["job_id"]
+    refused(rf"{new.job['job_id']} \(AWAITING_APPROVAL\) .* replaces {unlinked}")
+
+
 def test_an_active_job_on_the_same_branch_sha_or_pr_blocks_another_request(rig: Rig, repo: Path, source: str):
     first = rig.intake(req(repo, source)).job["job_id"]
     newer = commit_on(repo, BRANCH, "third")

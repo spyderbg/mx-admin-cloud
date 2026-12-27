@@ -24,6 +24,7 @@ from feature_coordinator.launchers import RunnerProbe
 from feature_coordinator.model import Feature, Task
 from feature_coordinator.native_backend import SubscriptionCheck
 from feature_coordinator.providers import ProviderKind
+from feature_coordinator.redaction import credentials
 from feature_coordinator.review_context import (
     build_context,
     changed_files,
@@ -565,6 +566,46 @@ def test_the_prompt_is_built_from_the_base_conventions_and_sanitized_data(tmp_pa
 def test_a_token_split_by_control_characters_is_still_redacted() -> None:
     text, count = clean("token ghp_" + "A" * 8 + "\x07\x1b[0m" + "A" * 28 + " end")
     assert count == 1 and "ghp_" not in text and text == "token [redacted] end"
+
+
+KEY_LINE = "MIIE" + "aB3x" * 15                              # synthetic: one line of 64 characters
+
+
+@pytest.mark.parametrize("secret", [
+    "gh" + "p_" + "Ab1" * 12, "github" + "_pat_" + "a1B2_" * 10, "sk" + "-ant-" + "aB3-" * 8, "sk" + "-" + "aB3d" * 8,
+    "AI" + "za" + "aB3_x" * 7, "AK" + "IA" + "ABCD" * 4,
+    "-----BEGIN " + "PRIVATE KEY-----\\n" + KEY_LINE + "\\n-----END " + "PRIVATE KEY-----"],
+    ids=["github", "github-fine-grained", "anthropic", "openai", "google", "aws", "private-key"])
+def test_every_credential_the_scanner_recognizes_is_redacted(secret: str) -> None:
+    """What `redaction.credentials` finds in a file never reaches a prompt, also next to other characters: a control
+    character that ended the word in the file is removed before the redaction."""
+    for line in (f"KEY = '{secret}'", f"id\x00{secret}", f"é{secret}", f"{secret}\x00tail"):
+        assert credentials(line.encode()), line
+        text, count = clean(f"+{line}\n+after = 1")
+        assert count == 1 and "[redacted]" in text and text.endswith("\n+after = 1"), line
+        assert secret not in text and KEY_LINE not in text and secret[:20] not in text, line
+
+
+@pytest.mark.parametrize("gap", [0, 5], ids=["next-to-the-key", "further-down"])
+def test_a_private_key_whose_header_is_outside_the_hunk_is_redacted(tmp_path: Path, gap: int) -> None:
+    """Git shows key lines without their BEGIN line: as context lines and in the hunk header (`@@ … @@ <line>`)."""
+    root, _base, _head = history(tmp_path)
+    ordinary = "x" * 64
+    before = ('KEY = """-----BEGIN ' + f"PRIVATE KEY-----\n{KEY_LINE}\n{KEY_LINE[::-1]}\n-----END "
+              + 'PRIVATE KEY-----\n"""\n' + "\n" * gap + "[1]\n")
+    shas = []
+    for text in (before, before.replace("[1]", f"[2]\n{ordinary}")):
+        (root / "keys.py").write_text(text, encoding="utf-8")
+        git(root, "add", "keys.py")
+        git(root, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit",
+            "-q", "-m", "keys")
+        shas.append(git(root, "rev-parse", "HEAD").strip())
+    raw = git(root, "diff", "--unified=3", *shas)
+    assert "BEGIN" not in raw and (KEY_LINE in raw or KEY_LINE[::-1] in raw)      # what the reviewer was shown before
+    text, count = clean(raw)
+    assert count and KEY_LINE not in text and KEY_LINE[::-1] not in text
+    assert re.search(r"(?m)^@@ -\d+,\d+ \+\d+,\d+ @@", text) and f"\n+{ordinary}\n" in text and "\n+[2]\n" in text
+    assert len(text.splitlines()) == len(raw.splitlines())                       # the line numbers still count
 
 
 def test_every_section_of_the_prompt_is_sanitized(tmp_path: Path) -> None:

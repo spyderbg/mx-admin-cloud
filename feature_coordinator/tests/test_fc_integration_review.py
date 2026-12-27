@@ -484,6 +484,34 @@ def test_a_missing_or_expired_approval_refuses_also_for_a_dry_run(rrig: Rig, lau
     assert launcher.calls == [] and rrig.state_of(job.job_id) is JobState.VALIDATING
 
 
+def test_an_authorized_credential_reaches_neither_the_reviewer_nor_a_record(rrig: Rig, launchers: Any):
+    """An ordinary source file with a Google key that the operator authorized is reviewed without the key; so is a
+    change below a private key that the base already holds."""
+    google = "AI" + "za" + "aB3_x" * 7                         # synthetic, built here
+    line = "MC4C" + "Ab1x" * 15
+    held = 'KEY = """-----BEGIN ' + f"PRIVATE KEY-----\n{line}\n-----END " + 'PRIVATE KEY-----\n"""\n\n\n\n'
+    path, keys = "backend/src/maps.py", "backend/src/keys.py"
+    change_on(rrig.repo, "dev", {keys: held + "LEVEL = [1]\n"})
+    change_on(rrig.repo, BRANCH, {keys: held + "LEVEL = [2]\n"}, message=f"the key is {google}")
+    edits: dict[str, str | None] = {path: f'"""Maps."""\nMAPS_KEY = "{google}"\nZOOM = 3\n'}
+    job = validated_job(rrig, edits, paths=[path])
+    assert {e["path"]: (e["flags"], e["authorization"]) for e in job.paths} == {
+        path: (["credential"], "authorized"), keys: ([], "not-needed")}
+    report = review(rrig, job.job_id, launchers("pass"))
+    assert report.outcome == "reviewed", (report.outcome, report.reasons)
+    prompt = seen_prompt(rrig, job.job_id)
+    assert 'MAPS_KEY = "[redacted]"' in prompt and "+ZOOM = 3" in prompt and "the key is [redacted]" in prompt
+    assert "+LEVEL = [2]" in prompt
+    decision = of_kind(rrig, job.job_id, "review")[-1]
+    assert any("credential-like string(s) were withheld" in note for note in decision["coordinator_notes"])
+    # the prompt, the job record, the events, the run directory and every log: all of the state but the Git objects
+    files = [f for f in rrig.state.rglob("*") if f.is_file() and "integration-candidates" not in f.parts]
+    assert {"seen-prompt.txt", f"{job.job_id}.json"} <= {f.name for f in files}
+    for name, secret in (("google", google), ("private key", line)):
+        assert secret not in prompt and secret not in json.dumps(report.to_dict()), name
+        assert not [str(f) for f in files if secret.encode() in f.read_bytes()], name
+
+
 def test_a_diff_above_the_limit_is_never_truncated_and_never_sent(rrig: Rig, launchers: Any):
     big = "".join(f"VALUE_{n} = {n}\n" for n in range(400))
     job = validated_job(rrig, {"backend/src/big.py": big})

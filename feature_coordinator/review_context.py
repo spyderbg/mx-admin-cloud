@@ -13,9 +13,10 @@ The reviewer has no tools (reviewer.py), so this prompt is ALL it sees:
     the reviewer's instructions (its edit of them shows in the diff instead).
 
 Everything taken from the repository or the Issue is untrusted DATA: control characters are removed, strings that
-look like credentials (GitHub, Anthropic, OpenAI, AWS, Slack tokens, private keys, bearer tokens) are replaced with
-`[redacted]`, the content of files matching `runtime.secret_patterns` or the protected paths is withheld (the file
-is listed, its diff is not), and each block is fenced with a random nonce the data cannot predict. `clean()` runs
+look like credentials (GitHub, Anthropic, OpenAI, Google, AWS, Slack tokens, private keys, bearer tokens, and every
+other format `redaction.credentials` finds in a file) are replaced with `[redacted]`, the content of files matching
+`runtime.secret_patterns` or the protected paths is withheld (the file is listed, its diff is not), and each block
+is fenced with a random nonce the data cannot predict. `clean()` runs
 over EVERY part of the finished prompt (each line or fenced block on its own) — the Issue, the plan with its task
 titles, instructions and acceptance criteria, the gates, the commits, the conventions, the file list, the diff —
 so no section, including one added later, can bypass it. Every such measure becomes a coordinator note on the
@@ -54,7 +55,7 @@ from .intake import IntakeRecord
 from .model import Feature, Task
 from .paths import matching_prefix, protected_prefix, secret_prefix
 from .providers import ProviderKind
-from .redaction import sanitize
+from .redaction import CREDENTIAL_FORMATS, sanitize
 from .review_guard import WITHHELD, SecretGuard
 from .review_result import FileFacts, review_schema
 
@@ -63,10 +64,15 @@ MAX_CONVENTIONS = 8000      # characters of conventions in one prompt
 MAX_FILES = 300             # changed files in one reviewable diff
 MAX_COMMITS = 60
 _STATUS = re.compile(r"[ADMTUXB]|[RC]\d{1,3}")   # the complete grammar of a --name-status entry
+# First a line that is nothing but key material (its diff marker or hunk header, group 1, stays): Git shows lines of a
+# private key without the BEGIN line, as context or as the "function" of a hunk header. The other formats are looser
+# than the scanner's: a hunk header can cut one off, and removed control characters can join one to a word.
 _CREDENTIALS = re.compile(
-    r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}"
-    r"|AKIA[0-9A-Z]{16}|xox[abposr]-[A-Za-z0-9-]{10,}|(?i:bearer)\s+[A-Za-z0-9_.\-]{20,}"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)")
+    r"(?m:^)(@@ [-+0-9, ]+ @@ |[ +\-]?[ \t]*)(?=[A-Za-z0-9+/=]{40})(?=[a-zA-Z+/=]*[0-9])(?=[a-z0-9+/=]*[A-Z])"
+    r"(?=[A-Z0-9+/=]*[a-z])[A-Za-z0-9+/=]+[ \t\r]*(?m:$)"
+    r"|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}"
+    r"|AIza[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|xox[abposr]-[A-Za-z0-9-]{10,}|(?i:bearer)\s+[A-Za-z0-9_.\-]{20,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)|" + CREDENTIAL_FORMATS)
 _CONTROL = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
@@ -183,7 +189,7 @@ def file_facts(root: Root, base: str, head: str, status: str, path: str) -> File
 def clean(text: str) -> tuple[str, int]:
     """(text without control characters and with credential-like strings redacted, number of redactions).
     Control characters go first: a token split by one would otherwise be joined again after the redaction."""
-    return _CREDENTIALS.subn("[redacted]", _CONTROL.sub("", text))
+    return _CREDENTIALS.subn(r"\1[redacted]", _CONTROL.sub("", text))
 
 
 def withheld(config: ProjectConfig, path: str) -> bool:
