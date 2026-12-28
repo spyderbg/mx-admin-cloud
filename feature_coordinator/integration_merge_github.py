@@ -25,7 +25,7 @@ merge: nothing is written; the verification: pending), it never reads a missing 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 from urllib.parse import quote, urlencode
 
@@ -149,6 +149,7 @@ class CheckObservation:
     status: str
     source: str       # check-run | status
     ident: int
+    conclusion: str = field(default="", compare=False)   # a completed check run's own conclusion (W4.6.3)
 
 
 def _run_status(run: Mapping[str, Any]) -> str:
@@ -206,7 +207,8 @@ def check_observations(client: Any, repository: str, sha: str, *, max_pages: int
             ident = _identity(run, "check-run", sha, "name", "check runs")
             if run.get("status") not in RUN_STATUSES:
                 raise GitHubResponseError(f"the check runs of {sha[:12]}: run {ident} lacks its status")
-            _remember(seen, CheckObservation(run["name"], _run_status(run), "check-run", ident), sha)
+            _remember(seen, CheckObservation(run["name"], _run_status(run), "check-run", ident,
+                                             str(run.get("conclusion") or "")), sha)
         read += len(runs)
         if read >= total:
             break

@@ -498,6 +498,14 @@ def _diff(root: Root, base: str, head: str, paths: Sequence[str]) -> str:
                 *(f":(literal){p}" for p in paths)).decode("utf-8", errors="replace")
 
 
+def undisplayed(root: Root, base: str, head: str) -> list[str]:
+    """The changed files Git shows no line diff of: binary by content, or hidden by a `.gitattributes` rule (`-diff`,
+    `binary`), which file_facts cannot see. Read by the automatic merge (automerge.py)."""
+    raw = _git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", "-z", base, head).decode(
+        "utf-8", errors="replace")
+    return [entry.split("\t", 2)[2] for entry in raw.split("\0") if entry.startswith("-\t-\t")]
+
+
 def _shown_diff(config: ProjectConfig, root: Root, base: str, head: str,  # pylint: disable=too-many-arguments
                 entries: Sequence[ChangedFile], guard: ContentGuard,
                 ctx: ReviewContext) -> tuple[list[str], dict[str, str], str]:

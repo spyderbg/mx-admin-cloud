@@ -139,8 +139,9 @@ def allowed_signers_problem(path_text: str, repo_root: Path | None) -> str | Non
 class SshSignatureVerifier:  # pylint: disable=too-few-public-methods
     """`ssh-keygen -Y verify` of an authorization record against the trusted allowed-signers file."""
 
-    def __init__(self, allowed_signers: str, *, repo_root: Path | None, scratch: Path | None = None,
-                 executable: str = "ssh-keygen", timeout: float = 30.0) -> None:
+    def __init__(self, allowed_signers: str, *, repo_root: Path | None, scratch: Path | None = None,  # pylint: disable=too-many-arguments
+                 executable: str = "ssh-keygen", timeout: float = 30.0, namespace: str = APPROVAL_NAMESPACE) -> None:
+        self.namespace = namespace   # W4.6.3 (automerge.py) has its own: no signature serves both purposes
         self.allowed_signers = allowed_signers
         self.repo_root = repo_root
         self.scratch = scratch
@@ -183,7 +184,7 @@ class SshSignatureVerifier:  # pylint: disable=too-few-public-methods
             sig_path.write_text(signature, encoding="ascii")
             signers_path.write_bytes(content)
             proc = subprocess.run([self.executable, "-Y", "verify", "-f", str(signers_path), "-I", principal, "-n",
-                                   APPROVAL_NAMESPACE, "-s", str(sig_path)], input=record, capture_output=True,
+                                   self.namespace, "-s", str(sig_path)], input=record, capture_output=True,
                                   timeout=self.timeout, check=False,
                                   env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"})
         except (OSError, subprocess.SubprocessError, UnicodeEncodeError) as exc:
@@ -192,9 +193,10 @@ class SshSignatureVerifier:  # pylint: disable=too-few-public-methods
             shutil.rmtree(workdir, ignore_errors=True)
         output = proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace")
         match = _GOOD_RE.search(output)
-        if proc.returncode != 0 or match is None or match.group("ns") != APPROVAL_NAMESPACE \
+        if proc.returncode != 0 or match is None or match.group("ns") != self.namespace \
                 or match.group("principal") != principal:
-            raise ApprovalRefused(f"the signature does not verify for operator {principal} in the integration "
+            where = "integration" if self.namespace == APPROVAL_NAMESPACE else self.namespace
+            raise ApprovalRefused(f"the signature does not verify for operator {principal} in the {where} "
                                   f"namespace with the allowed-signers file: {clean_text(output, 240)}")
         self.last_signers_digest = hashlib.sha256(content).hexdigest()
         return match.group("key")

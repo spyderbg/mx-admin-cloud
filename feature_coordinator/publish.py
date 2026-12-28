@@ -5,8 +5,12 @@
     → the verified merge completes the feature → the approved Issue is closed → its Project #2 card Done.
 
 Only for a feature made from an approved Issue (it has an intake record) and only while
-`github.publish.enabled` is true: nothing else is integrated, pushed or opened automatically. The Worker
-never merges, never marks a PR ready, never pushes a protected branch and never forces a push.
+`github.publish.enabled` is true: nothing else is integrated, pushed or opened automatically. This
+module never merges, never marks a PR ready, never pushes a protected branch and never forces a push. With
+`github.merge.enabled` (W4.6.3, off by default) automerge.py merges instead of the person, once all its conditions hold;
+this module then runs every task's gates at the integrated head too (a merge needs them there), and before it completes
+a merge the Worker asked for it checks that the merge commit is exactly the reviewed head on the reviewed base. A
+person's merge is detected, verified and completed as always.
 
 `PullRequestPublisher.poll()` is one bounded pass over the intake features, idempotent and restartable:
 each step first reads what is already true (the local records, the remote branch, the PRs on GitHub) and
@@ -65,6 +69,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Iterable, Mapping, NoReturn, Sequence
 
+from .automerge_record import load_merge, merge_problem, requested_merge
 from .errors import (
     CoordinatorError,
     EvidenceError,
@@ -82,6 +87,7 @@ from .errors import (
     ScopeViolationError,
     SimulatedCrash,
 )
+from .gates import DEFAULT_INTEGRATION_GATES
 from .intake import IntakeRecord, issue_problem, known_problem, load_intake, verify_intake_issue
 from .issue_sync import OutboxEntry
 from .issues import PullRequest, escape_markdown_comment
@@ -107,6 +113,17 @@ def github_repository_of(url: str, hostname: str) -> str | None:
 def pr_marker(coordinator: str, feature_id: str, op: str) -> str:
     """The marker the coordinator appends to the PRs it creates (audit only: identity is always checked)."""
     return f"<!-- feature-coordinator:pr v1 coordinator={coordinator} feature={feature_id} op={op} -->"
+
+
+def revalidation_gates(feature: Feature, record: IntakeRecord, tasks: Mapping[str, Task]) -> tuple[str, ...]:
+    """The gates a new head must pass — at least what validated the original candidate: the integration gates
+    publication uses (the approved plan's, else the default), the gates of the recorded integration evidence, and
+    every task's required gates (the new commits were never verified by a task). W4.6.3: also what a head needs before
+    it may be merged automatically (automerge.py)."""
+    planned = tuple(record.integration_gates) if record.planned and record.integration_gates \
+        else DEFAULT_INTEGRATION_GATES
+    previous = tuple(g.gate for g in feature.integration_evidence.gates) if feature.integration_evidence else ()
+    return tuple(dict.fromkeys((*planned, *previous, *(g for t in tasks.values() for g in t.required_gates))))
 
 
 class _Stopped(Exception):
@@ -287,6 +304,8 @@ class PullRequestPublisher:  # pylint: disable=too-few-public-methods
         try:
             # W4.5: a planned feature is integrated with the approved plan's gates; a legacy one exactly as before
             planned = {"gates": tuple(record.integration_gates)} if record.planned and record.integration_gates else {}
+            if self.config.github.merge.enabled:  # W4.6.3: every required gate at the exact head that may be merged
+                planned = {"gates": revalidation_gates(feature, record, tasks)}
             feature = self.coord.integrate(feature.id, **planned)
         except (EvidenceError, PullRequestPolicyError) as exc:  # gates failed, approval withdrawn, unclean checkout
             self._stop(feature, report, f"integration refused: {exc}", sticky=False)
@@ -495,8 +514,8 @@ class PullRequestPublisher:  # pylint: disable=too-few-public-methods
                 kind = "Draft pull request opened" if origin == "created" else "Pull request found and recorded"
                 self._queue(record.anchor_id, f"pr-{feature.id}", (
                     f"**{kind}**: #{pr.number} ({pr.url}) — `{feature.branch}` → `{feature.base_branch}` at the "
-                    f"verified `{pr.head_sha[:12]}`. The Worker never merges: a person reviews it, marks it ready and "
-                    f"merges it. Merging completes {_work(record)}; the coordinator then closes this Issue and "
+                    f"verified `{pr.head_sha[:12]}`. {merge_rule(self.config)} Merging completes "
+                    f"{_work(record)}; the coordinator then closes this Issue and "
                     "moves its Project card to Done. Closing the pull request without merging completes nothing."))
         self.coord.sync_issues(feature.id)  # posts the PR link (outside every lock)
 
@@ -602,8 +621,9 @@ class PullRequestPublisher:  # pylint: disable=too-few-public-methods
                         self.store.append_event("pull-request-ready" if not pr.draft else "pull-request-draft",
                                                 feature=feature.id, pr=pr.number)
             what = "Draft PR" if pr.draft else "PR (ready for review)"
-            report.waiting.append(f"{feature.id}: {what} #{pr.number} waits for a person to review and merge it "
-                                  f"({pr.url})")
+            who = "a person to review and merge it" if not self.config.github.merge.enabled else \
+                "the automatic merge, or a person to merge it"  # W4.6.3
+            report.waiting.append(f"{feature.id}: {what} #{pr.number} waits for {who} ({pr.url})")
             self._status(report, feature, "draft" if pr.draft else "open", f"{what} #{pr.number}")
             return
         if not pr.merged:
@@ -632,14 +652,41 @@ class PullRequestPublisher:  # pylint: disable=too-few-public-methods
             self._stop(feature, report, f"PR #{pr.number}'s merge commit {merge[:12]} does not contain the verified "
                                         f"head {cand.head_sha[:12]} (a squash or rebase merge?): not completed "
                                         "automatically")
+        automatic = self._automatic(feature, pr.number, cand.head_sha, merge, report)
         evidence = {"number": pr.number, "url": pr.url, "merge_commit_sha": merge, "merged_at": pr.merged_at,
                     "merged_by": pr.merged_by, "head_sha": pr.head_sha, "base": pr.base, "base_tip": tip,
-                    "verified_at": utc_now()}
+                    "verified_at": utc_now(), **automatic}
         self._fault(f"crash-before-done:{feature.id}")
         self.coord.complete(feature.id, merged_sha=merge, merge=evidence)
         report.completed[feature.id] = merge
         self._fault(f"crash-after-done:{feature.id}")
         self._finish(self.store.load_feature(feature.id), load_intake(self.store, feature.id) or record, report, apply)
+
+    def _automatic(self, feature: Feature, number: int, head: str, merge: str,  # pylint: disable=too-many-arguments
+                   report: PublishReport) -> dict[str, Any]:
+        """W4.6.3: the authorization a merge the Worker itself asked for was made under ({} for a person's merge). Such
+        a merge must be exactly what was reviewed (merge_problem); otherwise it is reported ONCE for an operator, whose
+        `publish reset` accepts the merged result (the record keeps the finding)."""
+        request = requested_merge(self.store, feature.id, number, head, merge)
+        if request is None:
+            return {}
+        problem = merge_problem(self.git, request, merge)
+        if problem and (record := load_merge(self.store, feature.id)) is not None and record.mismatch is None:
+            reason = sanitize(f"PR #{number} was merged automatically, but {problem}. Inspect {feature.base_branch}; "
+                              "resetting publication accepts the merged result", 600)
+            record.mismatch, record.updated_at = {"reason": reason, "merge": merge, "at": utc_now()}, utc_now()
+            with self.store.transaction():  # the finding and the stop in ONE write: only an operator's reset accepts it
+                fresh = self.store.load_feature(feature.id)
+                assert fresh.pull_request is not None
+                fresh.pull_request.attention = {"reason": reason, "since": utc_now()}
+                self.store.save_feature(fresh)
+                self.store.save_record("merge", record)
+                self.store.append_event("automatic-merge-mismatch", feature=feature.id, pr=number, merge=merge,
+                                        reason=reason)
+            self._fault(f"crash-after-mismatch:{feature.id}")
+            self._stop(feature, report, reason, sticky=False)
+        return {"automatic": {"op": request["op"], "review": request["review"],
+                              "authorization": request["authorization"], "mismatch": problem or None}}
 
     # -- done: completion comment, close the approved Issue, Project #2 Done -----------------------------
 
@@ -714,6 +761,11 @@ class PullRequestPublisher:  # pylint: disable=too-few-public-methods
         if not merge:
             return f"**Completed.** Merged as `{(feature.merged_sha or '')[:12]}`. {done}"
         by = f" by `{merge['merged_by']}`" if merge.get("merged_by") else ""
+        automatic = merge.get("automatic")
+        if automatic:  # W4.6.3 (the account is shared: `merged_by` does not tell the Worker from a person)
+            signed = automatic["authorization"]
+            by += (f" (automatically by the Worker, authorized by `{signed['operator']}` in a signed record, sha256 "
+                   f"`{signed['sha256']}`, after AI review `{automatic['review']}`)")
         return (f"**Completed.** Pull request #{merge.get('number')} ({merge.get('url')}) was merged into "
                 f"`{merge.get('base')}`{by} at {merge.get('merged_at')}; its merge commit "
                 f"`{str(merge.get('merge_commit_sha'))[:12]}` contains the verified head "
@@ -729,6 +781,15 @@ def _work(record: IntakeRecord) -> str:
     if not record.planned:
         return f"task `{record.task_id}`"
     return "tasks " + ", ".join(f"`{t}`" for t in record.all_task_ids)
+
+
+def merge_rule(config: Any) -> str:
+    """Who merges the Draft PR, for the texts the coordinator writes (W4.6.3: only with github.merge.enabled the
+    Worker may)."""
+    if not config.github.merge.enabled:
+        return "The Worker never merges: a person reviews it, marks it ready and merges it."
+    return ("The Worker marks it ready and merges it by itself only after a passing AI review of this exact head and "
+            "with the operator's signed authorization for this Issue; otherwise a person merges it.")
 
 
 def _task_rows(record: IntakeRecord, tasks: Mapping[str, Task]) -> list[str]:
@@ -752,7 +813,7 @@ def _cell(text: str, limit: int = 200) -> str:
 
 
 def intake_pr_body(feature: Feature, tasks: Mapping[str, Task], evidence: Evidence, changed: Sequence[str],  # pylint: disable=too-many-arguments
-                   record: IntakeRecord) -> str:
+                   record: IntakeRecord, rule: str = "") -> str:
     """The Draft PR of an approved GitHub Issue: the Issue, feature and task, the approved task summary,
     changed files, validation and integration results. No closing keyword: the coordinator closes the Issue
     itself, and only after the verified merge."""
@@ -775,8 +836,9 @@ def intake_pr_body(feature: Feature, tasks: Mapping[str, Task], evidence: Eviden
              *[f"- `{g.gate}`: {'pass' if g.passed else 'FAIL'} ({g.status}, exit {g.exit_code})"
                for g in evidence.gates],
              "", "## Review",
-             "Opened as a **Draft** by the feature coordinator (W4.3.3). The Worker never merges and never marks it "
-             "ready: a person reviews it, marks it ready and merges it with a merge commit. The verified merge "
+             "Opened as a **Draft** by the feature coordinator (W4.3.3). "
+             + (rule or "The Worker never merges and never marks it ready: a person reviews it, marks it ready and "
+                "merges it with a merge commit.") + " The verified merge "
              f"completes feature `{feature.id}`; the coordinator then closes the approved Issue and moves its Project "
              "card to Done. Closing this pull request without merging completes nothing.", "",
              "Remote CI: pending / not configured (branch protection is unavailable on the current plan)."]

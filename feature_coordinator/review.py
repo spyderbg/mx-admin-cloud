@@ -957,7 +957,8 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
         entry = self._now(feature_id, key)
         if entry["status"] != "complete":
             return
-        self._post(feature_id, key, "comment", f"review-{key}", render_comment(entry), report)
+        self._post(feature_id, key, "comment", f"review-{key}", render_comment(
+            entry, automatic=self.config.github.merge.enabled), report)
 
     def _notice(self, feature_id: str, key: str, report: ReviewReport) -> None:
         """The invalidation notice: only when the review's comment was (or may have been) posted."""

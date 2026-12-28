@@ -95,7 +95,7 @@ from .intake import issue_problem, known_problem, load_intake
 from .integration_slot import execution_owner
 from .issue_sync import IssueSync, SyncReport, enqueue_comment
 from .project_sync import BoardReport, ProjectSync
-from .publish import intake_pr_body
+from .publish import intake_pr_body, merge_rule
 from .issues import PullRequest, TrackerClient
 from .model import (
     Evidence,
@@ -963,7 +963,8 @@ class FeatureCoordinator:  # pylint: disable=too-many-instance-attributes
         if record is not None:  # W4.3.3: the Draft PR of an approved GitHub Issue (publish.py)
             return PullRequestCandidate(head=feature.branch, base=feature.base_branch,
                                         title=f"{feature.title} (#{record.issue_number})"[:256],
-                                        body=intake_pr_body(feature, tasks, evidence, changed, record),
+                                        body=intake_pr_body(feature, tasks, evidence, changed, record, merge_rule(
+                                            self.config) if self.config.github.merge.enabled else ""),  # W4.6.3
                                         head_sha=evidence.head_sha)
         def issue(number: int | None) -> str:
             return f"#{number}" if number else "(Issue not synchronized yet)"

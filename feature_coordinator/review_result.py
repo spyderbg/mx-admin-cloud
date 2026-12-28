@@ -173,12 +173,14 @@ def _location(finding: Mapping[str, Any]) -> str:
     return where
 
 
-def render_comment(entry: Mapping[str, Any]) -> str:
-    """The review comment for one completed entry (without its marker)."""
+def render_comment(entry: Mapping[str, Any], *, automatic: bool = False) -> str:
+    """The review comment for one completed entry (without its marker). *automatic*: github.merge is enabled (W4.6.3),
+    so the texts do not say that only a person merges."""
     binding, outcome = entry["binding"], entry["outcome"]
     reviewer = binding["reviewer"]
-    lines = [f"**Independent AI review: {outcome}** — advisory; it does not approve or merge anything, and the "
-             "Worker never merges.", "",
+    who = "and the Worker never merges" if not automatic else \
+        "and the Worker merges only with the operator's signed authorization"
+    lines = [f"**Independent AI review: {outcome}** — advisory; it does not approve or merge anything, {who}.", "",
              "| Field | Value |", "| --- | --- |",
              f"| Pull request | #{binding['pr']} `{binding['head_branch']}` → `{binding['base_branch']}` |",
              f"| Reviewed head | `{binding['head_sha']}` |",
@@ -207,7 +209,8 @@ def render_comment(entry: Mapping[str, Any]) -> str:
     if notes:
         lines += ["**Limitations.**", *(f"- {safe(n, LIMITS['limitation'])}" for n in notes), ""]
     lines.append("Findings are the reviewer's opinion on this exact head; the task and integration gates remain "
-                 "authoritative, and a person decides whether to merge.")
+                 "authoritative, and " + ("a person decides whether to merge." if not automatic else
+                                          "a merge also needs the operator's signed authorization."))
     text = "\n".join(lines)
     return text if len(text) <= MAX_COMMENT else text[:MAX_COMMENT - 80] + "\n\n… (truncated; see `github review show`)"
 

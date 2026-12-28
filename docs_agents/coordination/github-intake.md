@@ -53,7 +53,7 @@ Each step is recorded locally before the next one, so an interrupted poll resume
 3. **Acknowledge.** One comment (with an operation marker) is posted on the Issue. It says who approved it, the digest, the task, the gates and the branch.
 4. **Activate.** If no other feature is active on the checkout, the oldest planned intake feature is activated: its branch is created from `dev` and the task becomes **Ready**. Otherwise it waits in **Backlog**, because the checkout runs one feature at a time.
 5. **Run.** The Worker service runs the Ready task as any other: claim, agent, checkpoint, gates, verification.
-6. **Publish (W4.3.3, only with `github.publish.enabled`; §10).** Once every task is verified: integration, push of the feature branch, ONE Draft PR to `dev`. A person reviews and merges it; the verified merge completes the feature, closes this Issue and moves its card to Done. Nothing ever merges automatically. With publication off, integration and the PR stay manual, as before.
+6. **Publish (W4.3.3, only with `github.publish.enabled`; §10).** Once every task is verified: integration, push of the feature branch, ONE Draft PR to `dev`. A person reviews and merges it; the verified merge completes the feature, closes this Issue and moves its card to Done. Nothing merges automatically unless the operator enabled the automatic merge and signed an authorization for this Issue (§16, off by default). With publication off, integration and the PR stay manual, as before.
 
 ## 4. Project #2
 
@@ -291,7 +291,7 @@ Fixed, not configurable: Draft PRs only, the feature's base branch as the target
 
 - **Supervised live verification only.** Real adoption (PR #27), automatic integration/push/Draft PR creation (PR #30) and merged-Issue closure (#25, #29) succeeded in W4.3. W4.4 reran 4 transient API/network and 11 publisher recovery test cases, **offline with simulated GitHub failures**, not against a live outage. No unattended 24/7 soak was performed.
 - **Merge commits only.** A squash or rebase merge stops for an operator. There is no command for a manual completion yet, so such a feature stays in review; the operator closes the Issue by hand.
-- **The next feature starts from the local `dev`.** The coordinator fetches `dev` into FETCH_HEAD and the remote-tracking ref only, and never updates the local `dev` branch. Update it before the next feature is activated, or the next branch starts from an older base.
+- **The next feature starts from the local `dev`** unless the automatic merge is enabled (§16.4: then from the `dev` on GitHub). The coordinator fetches `dev` into FETCH_HEAD and the remote-tracking ref only, and never updates the local `dev` branch. Update it before the next feature is activated, or the next branch starts from an older base.
 - **Detection delay:** a merge is seen at the next pass (up to `poll_interval_seconds`; the service may be idle longer between cycles).
 - **One shared GitHub identity.** The coordinator pushes, opens the PR and closes the Issue as the same `spyderbg` login an agent can reach under `native-cli`. An agent could therefore also push to the feature branch or edit or merge the PR. A changed head stops completion, and a merge is accepted only with the verified head on `dev`, but nothing stops a merge itself. This is part of the accepted risk in §9.
 - **No CI.** Remote CI is not configured; the PR states it.
@@ -702,9 +702,9 @@ See [project-config.example.yaml](project-config.example.yaml): `enabled` (false
 
 ### 13.6 Limitations
 
-- No Codex reviewer, no fallback provider (R4). No CI validation, no automatic merge (W4.6.2, W4.6.3). New features still branch from local `dev` (B1 not implemented).
+- No Codex reviewer, no fallback provider (R4). No CI validation. The automatic merge that uses this review is a step of its own, off by default (§16).
 - The reviewer sees the diff and the prompt only, not the rest of the repository. Prompt injection through the diff or the Issue can still bias its verdict; the outcome is advisory and the gates stay authoritative.
-- The shared `spyderbg` identity and `runtime.native_hardening` off: an implementing agent with shell access could reach the GitHub login or the state directory and forge a comment or a local record. Nothing acts on a review automatically in R1; this blocks any later use of reviews as merge evidence.
+- The shared `spyderbg` identity and `runtime.native_hardening` off: an implementing agent with shell access could reach the GitHub login or the state directory and forge a comment or a local record. The automatic merge (§16) therefore also needs the operator's signature, and is accepted for supervised trials only (§16.6).
 - The re-check after the reviewer narrows the race to the seconds between it and the comment; nothing pins the PR head on GitHub. Evidence describes the head at that moment, so any later consumer must re-check at its own time (above).
 - The credential patterns are heuristics. They can miss an unusual secret format and can over-redact (for example, a long hyphenated word containing `sk-`). Over-redaction only adds a coordinator note.
 - The post-run checks of the `init` event were first written for `tools: []`. The first live runs (Claude Code 2.1.319, PR #58 and PR #60) offered `["StructuredOutput"]` and were refused; since Issue #59 that delivery alone is accepted (§13.2), checked against the recorded shape of those runs. A future CLI that changes the protocol (another tool name, a second tool, the answer elsewhere) is refused or has no answer, never accepted. A review uses the operator's Claude subscription quota (bounded by attempts and the timeout).
@@ -1230,3 +1230,92 @@ Interruptions are handled as in §14.6: every step reads what is true first, a p
 - **Integration jobs (W4.7) are not affected.** They never follow a moving PR head ([integration-jobs.md §66](integration-jobs.md#66-repair-routing-design-64-and-issue-67)).
 - The limitations of §13.6 and §14.8 on untrusted text, the shared identity and native hardening apply unchanged.
 - **Not tested live.** No live GitHub or real-agent test has been run for this feature.
+
+## 16. Automatic merge into `dev` (W4.6.3, Issue #53)
+
+> Status: **implemented and tested offline only** (disposable repositories with a bare `origin`, mock pull requests behind the real GitHub client, real SSH signatures, recorded gates, fake reviewers, the real Worker service loop). Not activated: `github.merge.enabled` defaults **false**. Accepted for **supervised trials only** (§16.6). Code: `feature_coordinator/automerge.py` (conditions, authorization, the step), `automerge_record.py`, `automerge_commands.py`, two narrow writes in `github_api.py`. Tests: `feature_coordinator/tests/test_fc_automerge.py`.
+
+With this switched on, the Worker merges the Draft PR of an approved Issue by itself once **every** condition below holds. It adds no second review, gate or completion: it reads what publication (§10), review (§13), repair (§14) and revision (§15) recorded, sends one merge request, and publication verifies and completes the merge (§10.4). If any condition does not hold, the PR waits for a person, exactly as without this feature. A person can merge at any time.
+
+```text
+Draft PR at head H, reviewed, authorized
+  → all conditions, read now  → marked ready for review (GitHub merges no draft)
+  → all conditions again      → the request recorded  → the PR, `dev`, the authorization and the pause read once more
+  → ONE merge request: a merge commit, pinned to H
+  → publication: the merge verified, its tree and parents compared with what was reviewed → feature done, Issue closed
+```
+
+### 16.1 The conditions
+
+`github merge status FEATURE` checks all of them now and changes nothing. The Worker checks them in this order and stops at the first that does not hold.
+
+| Condition | What must hold |
+| --- | --- |
+| `state` | The feature is in review, its recorded PR goes into `dev` (fixed in the code), every task is verified, no claim, launch, hold, repair or revision is open, and publication is not stopped. No repair or revision of this head ended without a new head: somebody wanted a change that was not made |
+| `worker` | The Worker is not paused or being stopped |
+| `review` | The current AI review is complete, posted and bound to exactly this head: PASS, or PASS_WITH_NOTES without a blocking finding. The reviewer is another provider, or a Claude model of another family, than every agent that worked on the feature, by the configuration and by the Worker's own launch records. A model that is not known counts as the same |
+| `gates` | Every integration gate and every task's required gates passed in the coordinator's sandbox at exactly this head. While the automatic merge is enabled, publication runs all of them at integration. A missing, failed or older result blocks |
+| `authorization` | The operator's signed record for this Issue is valid (§16.2) |
+| `paths` | No changed path is protected, approval-required (even with a grant) or outside the feature's roles |
+| `content` | The reviewer saw everything. Its input, built again, has no coordinator note (withheld, redacted, binary), and Git shows a line diff of every changed file (a `.gitattributes` rule can hide one) |
+| `comments` | Nobody but the coordinator commented on or reviewed the PR on GitHub. **A comment on the PR is the simplest way to stop its automatic merge** |
+| `candidate` | The PR, read again, is still the verified open candidate, and the review's whole binding is unchanged: head, merge base, approved text and plan, reviewer |
+| `github` | GitHub reports the PR as mergeable (`clean`). Every check in `required_checks` succeeded (skipped or neutral does not count), and no other check on the head failed or still runs |
+| `base` | `dev` on GitHub is still the commit the feature started from, so the merge has exactly the tree that was tested and reviewed. If `dev` moved, a person merges |
+
+The reviewer's own `limitations` ("I only saw the diff") are notes, not a reason to hold: a reviewer without tools almost always lists some. Content the **coordinator** withheld is a reason.
+
+### 16.2 The authorization
+
+One signed record per Issue, valid for at most seven days. It names the repository, `dev`, the Issue, and the digests of the approved text and plan, so it does not fit a changed Issue or a new plan. It can be signed as soon as the Issue is approved, before a PR exists. Nothing on GitHub (comment, label, review) is ever read as an authorization.
+
+1. Once, set who may sign, with the settings of the integration jobs ([integration-jobs.md](integration-jobs.md)): `github.integration.operators` and `github.integration.allowed_signers`. The integration jobs themselves can stay off. If a line of the allowed-signers file restricts `namespaces=`, add `mx-admin-cloud-feature-merge@feature-coordinator`.
+2. `github merge status issue-N` prints the record. Check it, set the times, and save it as `issue-N.json` in the `github.merge.authorizations` directory (outside every checkout).
+3. Sign it, on a machine that holds the key: `ssh-keygen -Y sign -f KEY -n mx-admin-cloud-feature-merge@feature-coordinator issue-N.json`. Put `issue-N.json.sig` next to it.
+
+**Keep the signing key off the Worker host**, or at least where no agent can read it. Otherwise an agent could sign.
+
+**To revoke**, delete the record; or remove the operator or their key. Every check reads all of them again, the last time directly before the merge request. The record is never copied into the coordinator's state.
+
+### 16.3 Interruptions
+
+Each request is recorded in `state/merge/<feature>.json` before it is sent. After an interruption the PR is read first:
+
+| Interrupted | What happens next |
+| --- | --- |
+| Before or after the PR was marked ready, or before the merge request | Every condition is checked again, then one request |
+| After the merge request, its answer lost | The PR is merged: publication completes it, nothing is sent again. Or it is still open: every condition is checked again first |
+
+GitHub merges a PR once, and only at the pinned head, so a repeated request cannot merge twice or merge something else. After three merge requests for a head the Worker stops and asks for an operator. If somebody turns the PR back into a draft after the Worker marked it ready, the Worker leaves it alone.
+
+### 16.4 Features one after another
+
+While the automatic merge is enabled, a feature starts from the `dev` that is on GitHub at its activation. Otherwise it starts from the checkout's local `dev`, as before; the coordinator never moves that branch, so without this rule every feature after an automatic merge would start from an outdated base and be held.
+
+### 16.5 Configuration (`github.merge`)
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Needs `github.review.enabled` (and with it intake and publication), `base_branch: dev`, and the two signing settings |
+| `authorizations` | `""` | Absolute directory of the signed records |
+| `required_checks` | `[]` | GitHub checks that must have succeeded on the head, for example `GitGuardian Security Checks`. Empty: no CI result is claimed |
+| `poll_interval_seconds` | `60` | How often the Worker checks (10..3600) |
+
+There is no key for the target branch, the merge method, or skipping a condition, and no command that merges. Set `github.review.independence: require` as well: a review by the implementer's own model is then refused at once instead of being useless for the merge. To stop automatic merges at once, pause the Worker; the switch itself is read when the service starts. An upgrade or rollback needs nothing else, except that an earlier build refuses the unknown key `github.merge`.
+
+Before signing an Issue for a role, check that its `role_gates` include tests. A role without a test gate is merged on lint, build and documentation checks alone.
+
+### 16.6 What this does not guarantee
+
+- **`dev` can move at the last moment.** GitHub's merge request names the head commit but not the base commit. Between the last check and GitHub's merge (about a second) a push to `dev` cannot be excluded. The merge then combines two states nobody tested together. It is detected, not prevented: publication compares the merge commit with the reviewed head and base, stops for an operator, and completes only after `github publish reset`. Only a branch rule on GitHub (required status checks with "branch must be up to date") prevents it.
+- **The same holds for the PR's target.** A PR that somebody retargets in that moment, for example to `main`, is merged into the new target. Publication detects that too and stops, but only afterwards.
+- **The signature binds the Worker, not an agent.** The Worker, the agents and the operator share one GitHub login and one OS user (§9). An agent that reaches that login can merge a PR without this feature, today already, and can write the coordinator's records. This feature gives **no** independent credential isolation and does not claim any.
+- **A deleted record can be put back** by anyone who can write the directory, until it expires. Removing the key revokes for good.
+- **The gates are the Worker's own.** There is no independent CI result; `required_checks` only adds what GitHub reports.
+- **Not tested live.** No live GitHub or real-agent test has been run for this feature.
+
+**Prerequisites for unattended automatic merging** (operator decision of 2026-12-28; none is met today). Until all are, every automatic merge is a supervised trial of a single, individually authorized Issue:
+
+1. a separate GitHub identity for the Worker (D-26);
+2. its credential isolated from the agents, and the signing key off the Worker host (W1, D-20, D-21);
+3. a branch rule on `dev` on GitHub: changes only through a PR, required status checks with an up-to-date branch, and no bypass for the Worker or the agents.
