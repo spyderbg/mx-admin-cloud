@@ -54,6 +54,7 @@ from feature_coordinator.workflow import TaskSpec
 from fc_helpers import child_env
 from test_fc_autonomy import state_is
 from test_fc_publish import github_origin, remote  # pylint: disable=unused-import
+from test_fc_review import review_config
 from test_fc_review_worker import Launcher
 from test_fc_shared_components import (  # pylint: disable=unused-import
     CLI, PLAN_OK, B4Rig, b4, extend, extend_at, identity, limited, review_deferred, short_wait, task_limit, wlauncher,
@@ -150,10 +151,12 @@ def test_every_shared_state_is_reported_with_its_meaning_and_action(store: State
                                                                      healthy: bool,
                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
     scope = scene(store, kind, monkeypatch)
-    shared = shared_view(store, enabled(), time.time())
+    shared = shared_view(store, enabled(review_config()), time.time())
     assert len(shared["scopes"]) == 1
     row = shared["scopes"][0]
     assert row["shown"] == redacted(scope) and row["kind"] == kind and next_launch in row["next_launch"]
+    off = shared_view(store, enabled(), time.time())["scopes"][0]       # with the review off nobody collects its result
+    assert off["kind"] == ("probe-abandoned" if kind == "probe-unsettled" else kind)
     assert shared["healthy"] is healthy and bool(shared["attention"]) is not healthy
     assert "reset-retries" not in row["action"]                         # a shared wait never resets a local budget
     assert ("subscription clear" in row["action"]) is (kind == "probe-ownership-unknown")  # only where nothing else can
