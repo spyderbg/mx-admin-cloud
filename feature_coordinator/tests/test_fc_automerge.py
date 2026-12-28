@@ -36,13 +36,14 @@ from feature_coordinator.issue_sync import SimulatedCrash
 from feature_coordinator.issues import MockIssueTracker
 from feature_coordinator.model import FeatureState, TaskState
 from feature_coordinator.repair_record import RepairRecord
+from feature_coordinator.review import load_review
 
 from fc_helpers import git
 from fc_integration_rig import OperatorKey
 from test_fc_github_client import Scripted, client_for
 from test_fc_intake import BODY, EDIT, OPERATOR, outside
 from test_fc_publish import REPOSITORY, PubRig, github_origin, remote, remote_sha  # pylint: disable=unused-import
-from test_fc_review import CHANGED, FakeReviewer, finding, ok, review, review_config
+from test_fc_review import CHANGED, FakeReviewer, current, finding, ok, review, review_config
 
 GUARDIAN = "GitGuardian Security Checks"
 
@@ -261,7 +262,7 @@ def test_a_reviewed_and_authorized_pr_is_merged_once_and_completed(rig: PubRig, 
     assert "contract-check" in names and "cli-lint" in names  # integration AND task gates at this head
     held = step(rig)
     assert "review: there is no current" in held.waiting[0] and not hub.sent and not held.lines()
-    assert review(rig, feature_id, FakeReviewer(ok("pass_with_notes", finding("minor"), limitations=("No tools.",)))).ok
+    assert review(rig, feature_id, FakeReviewer(ok("pass_with_notes", finding("minor"), finding("info")))).ok
     done = step(rig)
     assert len(done.events) == 2 and not (done.waiting or done.attention or done.deferred), done
     assert hub.merges() == [{"merge_method": "merge", "sha": head}] and [m for m, _r, _b in hub.sent] == ["POST", "PUT"]
@@ -407,6 +408,37 @@ def test_only_a_passing_review_counts(rig: PubRig, hub: GitHubSide, operator: Op
     assert f"review: {reason}" in step(rig).waiting[0] and not hub.sent
 
 
+def _stored(rig: PubRig, feature_id: str, **change: Any) -> None:
+    """The current review entry with *change* (None: the key is missing), as an earlier version may have left it."""
+    with rig.store.transaction():
+        record = load_review(rig.store, feature_id)
+        assert record is not None and record.current is not None
+        entry = record.entry(record.current)
+        assert entry is not None
+        for key, value in change.items():
+            entry[key] = value
+            if value is None:
+                del entry[key]
+        rig.store.save_record("review", record)
+
+
+@pytest.mark.parametrize("text", ["The migration order could not be judged.", "Only the supplied diff was reviewed.",
+                                  "none"])
+def test_any_limitation_the_reviewer_reports_blocks(rig: PubRig, hub: GitHubSide, operator: OperatorKey,
+                                                    text: str) -> None:
+    """Whatever it says: the prompt tells the reviewer what is no limitation, no text is judged afterwards."""
+    number, feature_id, _pr = opened(rig)
+    assert review(rig, feature_id, FakeReviewer(ok("pass", limitations=(text,)))).outcome == "PASS_WITH_NOTES"
+    sign(rig, operator, number)
+    waiting = step(rig).waiting[0]
+    assert "review: the AI review is incomplete: it reports 1 limitation(s)" in waiting and text not in waiting
+    assert not hub.sent
+    _stored(rig, feature_id, limitations=None)  # not recorded is not the same as none
+    assert "review: the AI review is incomplete" in step(rig).waiting[0] and not hub.sent
+    _stored(rig, feature_id, limitations=[])  # the control: nothing else held it
+    assert len(step(rig).events) == 2 and len(hub.merges()) == 1
+
+
 @pytest.mark.parametrize("ran", ["opus", "claude-opus-5-6", "opusplan", "CLI default"])
 def test_a_reviewer_of_the_implementers_model_family_does_not_count(rig: PubRig, hub: GitHubSide, operator: OperatorKey,
                                                                     ran: str) -> None:
@@ -442,6 +474,40 @@ def test_a_diff_hidden_by_gitattributes_is_never_merged(rig: PubRig, hub: GitHub
     ready(rig, operator, EDIT, hidden)
     waiting = step(rig).waiting[0]
     assert f"no content of these files was shown: ['{CHANGED}']" in waiting and not hub.sent
+
+
+def test_a_diff_that_shows_something_else_than_the_reviewed_one_is_never_merged(
+        rig: PubRig, hub: GitHubSide, operator: OperatorKey) -> None:
+    """The PR head does not move, but what Git shows of it does: here a setting of the checkout."""
+    _number, feature_id, pr = ready(rig, operator)
+    entry, head = current(rig, feature_id), rig.candidate(feature_id).head_sha
+    git(rig.repo, "config", "diff.noprefix", "true")
+    waiting = step(rig).waiting[0]
+    given = f"the diff it was given (sha256 {entry['diff_sha256'][:12]}) is not the one this head shows now"
+    assert f"content: the reviewer did not see everything: {given}" in waiting and not hub.sent, waiting
+    assert (rig.tracker.get_pull_request(pr).head_sha, entry["binding"]["head_sha"]) == (head, head)
+    git(rig.repo, "config", "--unset", "diff.noprefix")
+    _stored(rig, feature_id, diff_sha256="")
+    assert "(sha256 not recorded) is not the one" in step(rig).waiting[0] and not hub.sent
+    _stored(rig, feature_id, diff_sha256=None)
+    assert "(sha256 not recorded) is not the one" in step(rig).waiting[0] and not hub.sent
+    _stored(rig, feature_id, diff_sha256=entry["diff_sha256"])  # the control: the same diff as reviewed
+    assert len(step(rig).events) == 2 and len(hub.merges()) == 1
+
+
+def test_a_diff_hidden_at_the_review_and_shown_now_is_never_merged(rig: PubRig, hub: GitHubSide,
+                                                                   operator: OperatorKey) -> None:
+    number, feature_id, _pr = opened(rig)
+    attributes = rig.repo / ".git" / "info" / "attributes"
+    attributes.parent.mkdir(exist_ok=True)
+    attributes.write_text("*.py -diff\n", encoding="utf-8")
+    assert review(rig, feature_id, FakeReviewer(ok("pass"))).outcome == "PASS_WITH_NOTES"
+    sign(rig, operator, number)
+    attributes.unlink()  # built again now, the input shows the whole change
+    assert "because a Git attribute hides it" in step(rig).waiting[0] and not hub.sent
+    _stored(rig, feature_id, coordinator_notes=[])  # a review recorded before hidden files were reported
+    waiting = step(rig).waiting[0]
+    assert "is not the one this head shows now" in waiting and "hides" not in waiting and not hub.sent
 
 
 def test_an_approval_required_path_needs_a_person(rig: PubRig, hub: GitHubSide, operator: OperatorKey) -> None:
@@ -513,7 +579,9 @@ def test_the_authorizations_stay_outside_the_checkout(rig: PubRig, operator: Ope
 
 # -- the last moment -------------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("change", ["revoked", "replaced", "dev", "head", "retargeted", "draft", "paused"])
+@pytest.mark.parametrize("change", ["revoked", "replaced", "dev", "head", "retargeted", "draft", "paused",
+                                    "issue-edited", "issue-closed", "comment", "github-review", "check-failed",
+                                    "check-rerun", "check-gone", "check-unreadable"])
 def test_a_change_after_the_checks_and_before_the_request_sends_no_merge(  # pylint: disable=too-many-locals
         rig: PubRig, hub: GitHubSide, operator: OperatorKey, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         change: str) -> None:
@@ -526,7 +594,17 @@ def test_a_change_after_the_checks_and_before_the_request_sends_no_merge(  # pyl
         "head": (lambda: rig.tracker.update_pull_request(pr, head_sha="c" * 40), "its head is cccccccccccc"),
         "retargeted": (lambda: rig.tracker.update_pull_request(pr, base="main"), "it targets 'main'"),
         "draft": (lambda: rig.tracker.update_pull_request(pr, draft=True), "it is a draft"),
-        "paused": (lambda: write_control(rig.store, pause=True), "worker: the Worker is paused")}
+        "paused": (lambda: write_control(rig.store, pause=True), "worker: the Worker is paused"),
+        "issue-edited": (lambda: outside(rig, number, body="Something else"),
+                         "approval: the Issue's approval no longer holds: the Issue's title or body changed"),
+        "issue-closed": (lambda: outside(rig, number, state="closed"), "was closed on GitHub"),
+        "comment": (lambda: rig.tracker.add_comment_as(pr, "wait, please", OPERATOR), "comments: someone commented"),
+        "github-review": (lambda: hub.reviewers.append(OPERATOR), "comments: someone commented"),
+        "check-failed": (lambda: hub.checks.append((GUARDIAN, "completed", "failure")), f"github: checks on the PR "
+                         f"head: {GUARDIAN}: fail"),
+        "check-rerun": (lambda: hub.checks.append((GUARDIAN, "in_progress", None)), f"{GUARDIAN}: pending"),
+        "check-gone": (hub.checks.clear, f"{GUARDIAN}: pending"),
+        "check-unreadable": (lambda: hub.checks.append((GUARDIAN, "?", None)), "run 2 lacks its status")}
     act, reason = changes[change]
     original = GitHubClient.authorize_feature_merge
 
@@ -539,6 +617,21 @@ def test_a_change_after_the_checks_and_before_the_request_sends_no_merge(  # pyl
     assert not hub.merges() and rig.feature(feature_id).state is FeatureState.REVIEW
     assert change == "dev" or dev(rig) == before
     assert load_merge(rig.store, feature_id).requests[-1]["status"] == "refused"  # type: ignore[union-attr]
+
+
+def test_the_pr_itself_is_read_last(rig: PubRig, hub: GitHubSide, operator: OperatorKey,
+                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """The other last checks take a few requests: a PR retargeted while they run is not merged into its new base."""
+    _number, feature_id, pr = ready(rig, operator)
+    original = MergeStep._worker
+
+    def late(self: MergeStep, facts: Any) -> str:
+        record = load_merge(rig.store, feature_id)
+        if record and record.requests[-1]["action"] == "merge":  # the last check of the last round
+            rig.tracker.update_pull_request(pr, base="main")
+        return original(self, facts)
+    monkeypatch.setattr(MergeStep, "_worker", late)
+    assert automerge.LAST[-1] == "worker" and "it targets 'main'" in step(rig).deferred[0] and not hub.merges()
 
 
 def test_a_dev_that_moves_while_github_merges_is_detected_afterwards(

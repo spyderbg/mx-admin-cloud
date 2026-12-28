@@ -12,7 +12,8 @@ A merge needs ALL of these, each read again at that moment (`CONDITIONS`, in thi
                  revision of this very head ended without a new head (somebody wanted a change that never came)
   worker         the Worker is not paused or being stopped
   review         the CURRENT AI review is complete, published and bound to exactly this PR head (`review_evidence`),
-                 PASS or PASS_WITH_NOTES, without a blocking finding, by a model of another family than every
+                 PASS or PASS_WITH_NOTES, without a blocking finding and without ANY limitation the reviewer reported
+                 (its ordinary scope is not one: review_context.py), by a model of another family than every
                  implementing agent (or another provider)
   gates          every integration gate and every task's required gates passed in the coordinator's own sandbox at
                  exactly this head (`revalidation_gates`); a missing one blocks
@@ -20,7 +21,9 @@ A merge needs ALL of these, each read again at that moment (`CONDITIONS`, in thi
   paths          no changed path needs a person: protected, approval-required (whatever was granted), or not owned
                  by the feature's roles
   content        the reviewer saw everything: its input, built again now, has no coordinator note (withheld or
-                 redacted content, binary files), and Git shows a line diff of every changed file
+                 redacted content, binary files, a diff hidden by a Git attribute), and its diff is the one that was
+                 reviewed (`diff_sha256`): what Git shows of one head also depends on the checkout's attributes and
+                 configuration
   comments       nobody but the coordinator commented on or reviewed the PR on GitHub: a comment is the simplest
                  brake
   candidate      the PR, read again, is still the publisher's verified, open candidate, and the review's whole
@@ -32,8 +35,9 @@ A merge needs ALL of these, each read again at that moment (`CONDITIONS`, in thi
                  tree that was tested and reviewed. A `dev` that moved is never merged into automatically
 
 Then: a draft is marked ready (GitHub merges no draft) and ALL conditions are checked again; the request is recorded
-(write-ahead, automerge_record.py) and sent once, a merge commit pinned to the head SHA. Between the client's own last
-read of the PR and the request, `base`, `authorization` and `worker` are checked once more.
+(write-ahead, automerge_record.py) and sent once, a merge commit pinned to the head SHA. Directly before the request
+what somebody else can change at any time is read once more (`LAST`): the Issue's approval, the comments, the checks,
+`dev`, the authorization and the pause; the very last read is the client's own, of the PR.
 
 The authorization is one JSON record per Issue, `<github.merge.authorizations>/issue-<N>.json`, signed by an operator:
 
@@ -54,12 +58,13 @@ PR that is still open must meet every condition again before another request. Gi
 the pinned head, so a repeated request cannot merge twice or merge something else. At most MAX_REQUESTS merge
 requests per head; then an operator decides.
 
-What this cannot guarantee (github-intake.md §16.6). GitHub's merge request names the head but neither the base
-commit nor the base branch: a `dev` that moves, or a PR retargeted, between the last read and GitHub's merge is not
-prevented without a branch rule on GitHub; publish.py detects it afterwards and stops for an operator. And with the
-shared GitHub login the signature binds the Worker, not an agent: a process of the operator's account can reach that
-login and merge without this module. Hence supervised trials only, until the identity is separate, isolated from the
-agents, and `dev` is protected.
+What this cannot guarantee (github-intake.md §16.6). The last reads make the window between a check and GitHub's merge
+small, they do not close it: a comment, a withdrawn approval or a failing check that arrives after its last read is not
+seen. GitHub's merge request names the head but neither the base commit nor the base branch: a `dev` that moves, or a PR
+retargeted, between the last read and GitHub's merge is not prevented without a branch rule on GitHub; publish.py
+detects it afterwards and stops for an operator. And with the shared GitHub login the signature binds the Worker, not an
+agent: a process of the operator's account can reach that login and merge without this module. Hence supervised trials
+only, until the identity is separate, isolated from the agents, and `dev` is protected.
 """
 
 from __future__ import annotations
@@ -90,7 +95,7 @@ from .publish import revalidation_gates
 from .redaction import sanitize
 from .repair_record import attempt_label, load_repair
 from .review import ReviewRunner, review_evidence
-from .review_context import build_context, changed_entries, independence, undisplayed
+from .review_context import build_context, changed_entries, independence
 from .review_result import BLOCKING
 
 AUTHORIZATION_KIND = "w46-merge-authorization"
@@ -101,7 +106,8 @@ MERGEABLE_STATES = ("clean", "has_hooks")
 MAX_REQUESTS = 3  # requests of one kind per head: then an operator decides
 CONDITIONS = ("state", "worker", "review", "gates", "authorization", "paths", "content", "comments", "candidate",
               "github", "base")
-LAST = ("base", "authorization", "worker")  # once more between the client's own read of the PR and the request
+# once more, directly before the client's own last read of the PR and the request (`approval`: a part of `candidate`)
+LAST = ("approval", "comments", "github", "base", "authorization", "worker")
 _AUTHORIZATION_KEYS = frozenset({"kind", "version", "repository", "base", "issue", "spec_sha256", "approval_sha256",
                                  "operator", "issued_at", "expires_at"})
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -365,6 +371,9 @@ class MergeStep:
             return f"the AI review's outcome is {entry['outcome']}"
         if any(f.get("severity") in BLOCKING for f in entry["findings"]):
             return "the AI review has blocking findings"
+        if entry.get("limitations") != []:  # whatever they say: no text is ever judged here
+            return (f"the AI review is incomplete: it reports {len(entry.get('limitations') or [])} limitation(s) "
+                    f"(`github review show {facts.feature.id}`)")
         return self._independence(facts, entry)
 
     def _independence(self, facts: _Facts, entry: Mapping[str, Any]) -> str:
@@ -417,10 +426,13 @@ class MergeStep:
         context = build_context(self.config, self.coord.root, feature=facts.feature, record=facts.record,
                                 tasks=list(facts.tasks.values()), binding=entry["binding"])
         notes = [*entry["coordinator_notes"], *context.notes, *([context.problem] if context.problem else [])]
-        unseen = sorted({p for p, f in context.files.items() if f.lines is None} | set(undisplayed(
-            self.coord.root, entry["binding"]["merge_base"], facts.pr.head_sha)))
+        unseen = sorted(p for p, f in context.files.items() if f.lines is None)
         if unseen:
             notes.append(f"no content of these files was shown: {unseen[:10]}")
+        reviewed, now = str(entry.get("diff_sha256") or ""), context.diff_sha256
+        if not reviewed or reviewed != now:
+            notes.append(f"the diff it was given (sha256 {reviewed[:12] or 'not recorded'}) is not the one this head "
+                         f"shows now ({now[:12] or 'none'})")
         return f"the reviewer did not see everything: {'; '.join(dict.fromkeys(notes))}" if notes else ""
 
     def _comments(self, facts: _Facts) -> str:
@@ -432,6 +444,10 @@ class MergeStep:
 
     def _candidate(self, facts: _Facts) -> str:
         return "; ".join(self.reviews.recheck(facts.feature.id, facts.review))
+
+    def _approval(self, facts: _Facts) -> str:
+        withdrawn = self.reviews.withdrawn(facts.record)
+        return f"the Issue's approval no longer holds: {withdrawn}" if withdrawn else ""
 
     def _github(self, facts: _Facts) -> str:
         repository, number, head = self.config.github.repository, facts.pr.number, facts.pr.head_sha

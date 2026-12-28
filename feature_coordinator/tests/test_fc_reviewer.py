@@ -26,6 +26,7 @@ from feature_coordinator.native_backend import SubscriptionCheck
 from feature_coordinator.providers import ProviderKind
 from feature_coordinator.redaction import credentials
 from feature_coordinator.review_context import (
+    ReviewContext,
     build_context,
     changed_files,
     clean,
@@ -561,6 +562,49 @@ def test_the_prompt_is_built_from_the_base_conventions_and_sanitized_data(tmp_pa
     big = {**binding, "head_sha": git(root, "rev-parse", "HEAD").strip()}
     too_large = build_context(small, root, feature=feature, record=record, tasks=[], binding=big)
     assert "at most 1000 are reviewed (it is never truncated)" in too_large.problem and not too_large.prompt
+
+
+def _context(root: Path, base: str, head: str) -> ReviewContext:
+    record = IntakeRecord(id="issue-7", issue_number=7, issue_id=907, node_id="I_7", url="mock://issues/7",
+                          issue_author="someone", title="Export items", body="Do it.", digest="d" * 64, role="cli",
+                          gates=["cli-lint"], task_id="issue-7.cli", approved_by="spyderbg", approval_comment_id=1,
+                          approval_comment_url="mock://c/1", approved_at="2026-11-05T10:00:00Z")
+    feature = Feature(id="issue-7", slug="issue-7", title="Export", base_branch="dev", branch="feature/issue-7",
+                      base_sha=base)
+    return build_context(enabled_config(), root, feature=feature, record=record, tasks=[], binding={
+        "repository": "spyderbg/mx-admin-cloud", "pr": 9, "head_branch": "feature/issue-7", "base_branch": "dev",
+        "head_sha": head, "merge_base": base})
+
+
+def test_the_reviewer_is_told_that_its_ordinary_scope_is_no_limitation(tmp_path: Path) -> None:
+    prompt = _context(*history(tmp_path)).prompt
+    rule = next(line for line in prompt.splitlines() if line.startswith("- `limitations`"))
+    for text in ("ONLY what keeps this review incomplete", "never leave a real one out", "Having no tools",
+                 "seeing only this diff", "by itself NOT a limitation", "An empty list means"):
+        assert text in rule, text
+    assert "what you could not assess" not in prompt
+
+
+def test_a_diff_hidden_by_a_git_attribute_becomes_a_note(tmp_path: Path) -> None:
+    root, base, head = history(tmp_path)
+    shown = _context(root, base, head)
+    assert not [n for n in shown.notes if "Git attribute" in n] and shown.files["code.py"].lines == 3
+    # an attribute of either path of a rename hides it; binary, withheld and secret files keep their own notes
+    (root / ".gitattributes").write_text("code.py -diff\nold.txt binary\nlogo.png -diff\n.env -diff\n",
+                                         encoding="utf-8")
+    (root / "new.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+    git(root, "add", "-A")
+    git(root, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q",
+        "-m", "hide")
+    hidden = _context(root, base, git(root, "rev-parse", "HEAD").strip())
+    assert hidden.notes[-1] == "the diff of 2 file(s) was not shown because a Git attribute hides it: code.py, new.txt"
+    assert [n for n in hidden.notes if "binary or non-text" in n] == [
+        "1 binary or non-text file(s) were listed by name only: logo.png"]
+    assert "- code.py (A, diff hidden by a Git attribute)" in hidden.prompt
+    assert hidden.files["code.py"].lines is None and hidden.files["new.txt"].lines is None
+    review, problems = validate_output(answer("pass_with_notes", finding(path="code.py", start=1, end=1)),
+                                       head_sha=HEAD, files=hidden.files, max_findings=5)
+    assert review is None and "has no reviewable lines" in problems[0]  # no line of it was seen
 
 
 def test_a_token_split_by_control_characters_is_still_redacted() -> None:

@@ -46,10 +46,10 @@ boundary, not one this module claims to close.)
 W4.6.3 — the automatic merge of the publisher's own PR (automerge.py), two more narrow writes. Both are refused while
 `github.merge.enabled` is false. `mark_feature_pull_request_ready` sends ONE fixed GraphQL document (MARK_READY), which
 no other caller can send. `merge_feature_pull_request` sends ONE merge PUT (merge commit, pinned to the head SHA) that
-was authorized once, for exactly that PR and head (`authorize_feature_merge`), after it re-read the PR itself — open,
-not a draft, at that head, into `dev` — and asked its caller a last time whether the merge is still permitted. GitHub's
-merge request cannot name the base commit or the base branch, so a change of either between that read and the merge is
-not prevented here; publish.py detects it afterwards (automerge_record.merge_problem).
+was authorized once, for exactly that PR and head (`authorize_feature_merge`), after it asked its caller a last time
+whether the merge is still permitted and then re-read the PR itself: open, not a draft, at that head, into `dev`.
+GitHub's merge request cannot name the base commit or the base branch, so a change of either between that read and the
+merge is not prevented here; publish.py detects it afterwards (automerge_record.merge_problem).
 
 GraphQL (Phase 4 extension, GitHub Projects): `GitHubClient.graphql()` sends one query or mutation through the same
 transport and the same retry, pacing and rate-limit rules. Mutations are an ALLOWLIST of fixed documents (W4.7 M5): a
@@ -828,14 +828,17 @@ class GitHubClient:  # pylint: disable=too-many-instance-attributes,too-many-pub
 
     def merge_feature_pull_request(self, number: int, sha: str, *, permitted: Callable[[], str]) -> MergeResponse:
         """`PUT /repos/{repo}/pulls/{number}/merge` with `merge_method=merge` and `sha`: once, only as authorized, and
-        only when the PR — read here, right before the request — is open, no draft, at *sha* and into `dev`, and
-        *permitted* () then returns no objection. A refusal sends nothing. Not idempotent."""
+        only when *permitted* () returns no objection and the PR, read after it as the last thing before the request,
+        is open, no draft, at *sha* and into `dev`. A refusal sends nothing. Not idempotent."""
         granted, self._feature_merge = self._feature_merge, None
         self._feature_merging()
         if granted is None or granted != (number, sha):
             raise PullRequestPolicyError(f"the merge of PR #{number} at {sanitize(sha, 40)} is not authorized")
         from .integration_authority import integration_route  # pylint: disable=import-outside-toplevel
         route = integration_route("merge", self.settings.repository, number)
+        problem = permitted()
+        if problem:
+            raise PullRequestPolicyError(f"PR #{number} is not merged: {problem}")
         pr = self.get_pull_request(number)
         problem = next((why for bad, why in (
             (pr.number != number, f"GitHub answered with PR #{pr.number}"),
@@ -843,7 +846,7 @@ class GitHubClient:  # pylint: disable=too-many-instance-attributes,too-many-pub
             (pr.base_repo.lower() != self.settings.repository.lower(), "it targets another repository"),
             (pr.head_sha != sha, f"its head is {pr.head_sha[:12]}, not {sha[:12]}"),
             (pr.state != "open" or pr.merged, f"it is {'merged' if pr.merged else pr.state}"),
-            (pr.draft, "it is a draft")) if bad), "") or permitted()
+            (pr.draft, "it is a draft")) if bad), "")
         if problem:
             raise PullRequestPolicyError(f"PR #{number} is not merged: {problem}")
         return self._send_merge(route, number, sha)

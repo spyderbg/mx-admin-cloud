@@ -129,6 +129,21 @@ def published(rig: PubRig) -> tuple[int, str, str, int]:
 
 # -- the happy paths --------------------------------------------------------------------------------------------
 
+def test_a_diff_hidden_by_a_git_attribute_is_reported_in_every_review(rig: PubRig) -> None:
+    _number, _task_id, feature_id, pr = published(rig)
+    assert not rig.config.github.merge.enabled                          # no automatic merge involved
+    attributes = rig.repo / ".git" / "info" / "attributes"
+    attributes.parent.mkdir(exist_ok=True)
+    attributes.write_text("*.py -diff\n", encoding="utf-8")
+    fake = FakeReviewer(ok("pass"))
+    assert review(rig, feature_id, fake).outcome == "PASS_WITH_NOTES"   # the reviewer itself reported nothing
+    note = f"the diff of 1 file(s) was not shown because a Git attribute hides it: {CHANGED}"
+    assert current(rig, feature_id)["coordinator_notes"] == [note]
+    assert f"- {CHANGED} (M, diff hidden by a Git attribute)" in fake.requests[0].prompt
+    assert "COMMANDS = " not in fake.requests[0].prompt
+    assert f"- {note}" in pr_comments(rig, pr)[-1]
+
+
 def test_a_passing_review_is_bound_recorded_and_published_once(rig: PubRig) -> None:  # pylint: disable=too-many-locals
     number, task_id, feature_id, pr = published(rig)
     feature, cand, intake = rig.feature(feature_id), rig.candidate(feature_id), load_intake(rig.store, feature_id)

@@ -633,7 +633,9 @@ One review per verified head and generation: a second `run` with an unchanged bi
 
 The reviewer is the W4.5 planner's invocation: Claude Code with the operator's **subscription** (the allowlisted environment, `claude auth status` must show the claude.ai login; an API-key login makes the reviewer unavailable), **no tools** (`--tools ""`, `--permission-mode dontAsk`), no MCP server, `--restricted`, an **empty working directory** under the state directory, `--json-schema` for the answer, the existing supervisor's deadline. It receives no GitHub credential; only coordinator code posts comments.
 
-Its prompt holds: the approved Issue title and body (as recorded at approval), the approved plan or task, the tasks' path rules and the protected / approval-required paths, the task and integration gate results, the commit subjects, `CLAUDE.md` / `AGENTS.md` **as of the base commit** (a PR cannot rewrite them for the reviewer), and the diff from the merge base to the head (`git diff --no-ext-diff --no-textconv` through gitsafe). All of it is fenced as untrusted data with a random nonce. Before anything goes into the prompt the coordinator removes control characters, redacts credential-like strings, and withholds the content of files matching `runtime.secret_patterns` or the protected paths and of files that hold a private key at the base or the head; each of these becomes a coordinator note, so such a review is at best PASS_WITH_NOTES. The redaction (`review_context.clean`) runs over **every part of the finished prompt**, one line or fenced block at a time: the Issue, the approved plan (summary, acceptance criteria, task titles, instructions and acceptance criteria, gates) or the single task's title, the path rules, gate results, commit subjects, conventions, the file list and the diff. A section added later cannot bypass it. A diff over `max_diff_characters` is not reviewed (ERROR), never truncated.
+Its prompt holds: the approved Issue title and body (as recorded at approval), the approved plan or task, the tasks' path rules and the protected / approval-required paths, the task and integration gate results, the commit subjects, `CLAUDE.md` / `AGENTS.md` **as of the base commit** (a PR cannot rewrite them for the reviewer), and the diff from the merge base to the head (`git diff --no-ext-diff --no-textconv` through gitsafe). All of it is fenced as untrusted data with a random nonce. Before anything goes into the prompt the coordinator removes control characters, redacts credential-like strings, and withholds the content of files matching `runtime.secret_patterns` or the protected paths and of files that hold a private key at the base or the head; each of these becomes a coordinator note, so such a review is at best PASS_WITH_NOTES. A changed file whose diff Git does not show because of a `.gitattributes` rule (`-diff`, `binary`) is listed as "diff hidden by a Git attribute" and becomes a note too: check such a file yourself before you merge. The redaction (`review_context.clean`) runs over **every part of the finished prompt**, one line or fenced block at a time: the Issue, the approved plan (summary, acceptance criteria, task titles, instructions and acceptance criteria, gates) or the single task's title, the path rules, gate results, commit subjects, conventions, the file list and the diff. A section added later cannot bypass it. A diff over `max_diff_characters` is not reviewed (ERROR), never truncated.
+
+**What counts as a limitation.** The reviewer is told to list under `limitations` only what keeps the review incomplete: a part of the change, or a requirement, that it could not judge from its input, with what was missing. Having no tools and seeing only this diff is the normal scope of every review and not a limitation by itself. The coordinator does not interpret the texts: every limitation the reviewer lists rules out a plain PASS and blocks the automatic merge (§16.1).
 
 After the run the coordinator refuses it (ERROR, no retry) when the stream shows an operational tool or MCP server offered, any operational tool use, a tool result for any other call, a permission denial, no `init` event, an API key, another model family, or a file written into the empty working directory.
 
@@ -658,7 +660,7 @@ Calling `StructuredOutput` proves nothing about the answer: it is validated dete
 
 ### 13.3 Outcomes (deterministic)
 
-The coordinator validates the answer — exactly the expected keys and types, the bound head SHA, every finding on a **changed** file with lines inside that file at the head (null for binary or withheld files), bounded lengths and at most `max_findings` findings — and derives the outcome from the findings; the reviewer's verdict only has to agree.
+The coordinator validates the answer — exactly the expected keys and types, the bound head SHA, every finding on a **changed** file with lines inside that file at the head (null for binary, hidden or withheld files), bounded lengths and at most `max_findings` findings — and derives the outcome from the findings; the reviewer's verdict only has to agree.
 
 | Outcome | When |
 | --- | --- |
@@ -1240,7 +1242,8 @@ With this switched on, the Worker merges the Draft PR of an approved Issue by it
 ```text
 Draft PR at head H, reviewed, authorized
   → all conditions, read now  → marked ready for review (GitHub merges no draft)
-  → all conditions again      → the request recorded  → the PR, `dev`, the authorization and the pause read once more
+  → all conditions again      → the request recorded
+  → once more: the Issue's approval, comments, GitHub's checks, `dev`, the authorization, the pause, and last the PR
   → ONE merge request: a merge commit, pinned to H
   → publication: the merge verified, its tree and parents compared with what was reviewed → feature done, Issue closed
 ```
@@ -1253,17 +1256,19 @@ Draft PR at head H, reviewed, authorized
 | --- | --- |
 | `state` | The feature is in review, its recorded PR goes into `dev` (fixed in the code), every task is verified, no claim, launch, hold, repair or revision is open, and publication is not stopped. No repair or revision of this head ended without a new head: somebody wanted a change that was not made |
 | `worker` | The Worker is not paused or being stopped |
-| `review` | The current AI review is complete, posted and bound to exactly this head: PASS, or PASS_WITH_NOTES without a blocking finding. The reviewer is another provider, or a Claude model of another family, than every agent that worked on the feature, by the configuration and by the Worker's own launch records. A model that is not known counts as the same |
+| `review` | The current AI review is complete, posted and bound to exactly this head: PASS, or PASS_WITH_NOTES with only minor or informational findings. The reviewer reported no limitation at all (below). The reviewer is another provider, or a Claude model of another family, than every agent that worked on the feature, by the configuration and by the Worker's own launch records. A model that is not known counts as the same |
 | `gates` | Every integration gate and every task's required gates passed in the coordinator's sandbox at exactly this head. While the automatic merge is enabled, publication runs all of them at integration. A missing, failed or older result blocks |
 | `authorization` | The operator's signed record for this Issue is valid (§16.2) |
 | `paths` | No changed path is protected, approval-required (even with a grant) or outside the feature's roles |
-| `content` | The reviewer saw everything. Its input, built again, has no coordinator note (withheld, redacted, binary), and Git shows a line diff of every changed file (a `.gitattributes` rule can hide one) |
+| `content` | The reviewer saw everything. Its input, built again, has no coordinator note (withheld, redacted, binary, or a diff that a `.gitattributes` rule hides), and the SHA-256 of its diff is the one recorded with the review. What Git shows of one head also depends on the checkout's attributes and configuration. A missing or different digest blocks |
 | `comments` | Nobody but the coordinator commented on or reviewed the PR on GitHub. **A comment on the PR is the simplest way to stop its automatic merge** |
 | `candidate` | The PR, read again, is still the verified open candidate, and the review's whole binding is unchanged: head, merge base, approved text and plan, reviewer |
 | `github` | GitHub reports the PR as mergeable (`clean`). Every check in `required_checks` succeeded (skipped or neutral does not count), and no other check on the head failed or still runs |
 | `base` | `dev` on GitHub is still the commit the feature started from, so the merge has exactly the tree that was tested and reviewed. If `dev` moved, a person merges |
 
-The reviewer's own `limitations` ("I only saw the diff") are notes, not a reason to hold: a reviewer without tools almost always lists some. Content the **coordinator** withheld is a reason.
+**Limitations.** Every limitation the reviewer reports blocks, whatever its text says. The reviewer is told that having no tools and seeing only the diff is not one (§13.2). If it lists that anyway, or the review was made before this rule, a person merges, or an operator asks for a new review: `github review retry FEATURE --reason TEXT --apply`.
+
+**The last checks.** Directly before the request, what somebody else can change at any time is read once more: the Issue's approval (its text unchanged, still open), comments and reviews on the PR, GitHub's merge state and checks, `dev`, the authorization and the pause. The PR itself is read last: open, no draft, still at the reviewed head and into `dev`. If one of them does not hold or cannot be read, nothing is sent. This makes the time between a check and the merge short; it does not remove it (§16.6).
 
 ### 16.2 The authorization
 
@@ -1308,6 +1313,7 @@ Before signing an Issue for a role, check that its `role_gates` include tests. A
 ### 16.6 What this does not guarantee
 
 - **`dev` can move at the last moment.** GitHub's merge request names the head commit but not the base commit. Between the last check and GitHub's merge (about a second) a push to `dev` cannot be excluded. The merge then combines two states nobody tested together. It is detected, not prevented: publication compares the merge commit with the reviewed head and base, stops for an operator, and completes only after `github publish reset`. Only a branch rule on GitHub (required status checks with "branch must be up to date") prevents it.
+- **A person can be a moment too late.** A comment, a closed or edited Issue, or a check that fails after its last read (a few seconds before the merge) does not stop the merge any more; a person then reverts it on `dev`.
 - **The same holds for the PR's target.** A PR that somebody retargets in that moment, for example to `main`, is merged into the new target. Publication detects that too and stops, but only afterwards.
 - **The signature binds the Worker, not an agent.** The Worker, the agents and the operator share one GitHub login and one OS user (§9). An agent that reaches that login can merge a PR without this feature, today already, and can write the coordinator's records. This feature gives **no** independent credential isolation and does not claim any.
 - **A deleted record can be put back** by anyone who can write the directory, until it expires. Removing the key revokes for good.
