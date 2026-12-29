@@ -43,6 +43,14 @@ always; GraphQL mutations are an allowlist (below). The Feature Publisher's rule
 running inside the coordinator process can replace this client, the authority or the transport: a different threat
 boundary, not one this module claims to close.)
 
+W4.6.3 — the automatic merge of the publisher's own PR (automerge.py), two more narrow writes. Both are refused while
+`github.merge.enabled` is false. `mark_feature_pull_request_ready` sends ONE fixed GraphQL document (MARK_READY), which
+no other caller can send. `merge_feature_pull_request` sends ONE merge PUT (merge commit, pinned to the head SHA) that
+was authorized once, for exactly that PR and head (`authorize_feature_merge`), after it asked its caller a last time
+whether the merge is still permitted and then re-read the PR itself: open, not a draft, at that head, into `dev`.
+GitHub's merge request cannot name the base commit or the base branch, so a change of either between that read and the
+merge is not prevented here; publish.py detects it afterwards (automerge_record.merge_problem).
+
 GraphQL (Phase 4 extension, GitHub Projects): `GitHubClient.graphql()` sends one query or mutation through the same
 transport and the same retry, pacing and rate-limit rules. Mutations are an ALLOWLIST of fixed documents (W4.7 M5): a
 document that contains `mutation` anywhere is sent only when its SHA-256 is in `_ALLOWED_MUTATIONS` — the seven
@@ -67,7 +75,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Protocol
 from urllib.parse import quote, unquote, urlencode, urlparse
 
-from .config import PER_PAGE, GitHubConfig
+from .config import AUTOMATIC_MERGE_BASE, PER_PAGE, GitHubConfig
 from .errors import (
     GitHubAuthError,
     GitHubCliMissingError,
@@ -118,6 +126,8 @@ _ALLOWED_MUTATIONS = frozenset({  # W4.7 M5: SHA-256 of github_projects.MUTATION
     "b0f7a32adab7f7fef89e025b2439066cc71ec26429eb1c4cad8f215c687ebb0c",   # UPDATE_FIELD
     "748654a21b3c07a2f102a1eebb1f70d9ec78aabeb30f7a351e705cd3a708bf73",   # CREATE_VIEW
     "3413c67a05f01e7595457444a33b0a93d92ddc9b78d0b6ef3a49460289a8d88d"})  # UPDATE_VIEW
+MARK_READY = ("mutation MarkReady($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) "
+              "{ pullRequest { number isDraft } } }")  # W4.6.3: sent only by mark_feature_pull_request_ready
 GH_ENV = {"GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1", "CLICOLOR": "0",
           "GH_PAGER": "cat", "PAGER": "cat", "GH_SPINNER_DISABLED": "1"}
 
@@ -323,6 +333,8 @@ class GitHubClient:  # pylint: disable=too-many-instance-attributes,too-many-pub
         self._integration_anchors: IntegrationAnchors | None = None  # W4.7 M5: bound once, by `integration merge`
         self._integration_write: tuple[str, str] | None = None  # the ONE authorized (method, path), for one request
         self._pr_creation = False         # True only inside create_pull_request (the publisher's Draft)
+        self._feature_merge: tuple[int, str] | None = None  # W4.6.3: the ONE authorized (PR, head SHA), for one request
+        self._marking_ready = False       # True only inside mark_feature_pull_request_ready
 
     @classmethod
     def from_config(cls, settings: GitHubConfig, **kwargs: Any) -> "GitHubClient":
@@ -470,7 +482,8 @@ class GitHubClient:  # pylint: disable=too-many-instance-attributes,too-many-pub
         """The `data` of one GraphQL operation. `errors` raise like the matching HTTP status;
         RATE_LIMITED waits (bounded) and retries. A non-idempotent mutation that may have been
         applied raises GitHubUncertainWriteError, exactly like a REST create."""
-        _graphql_allowed(query)
+        if not (self._marking_ready and query == MARK_READY):
+            _graphql_allowed(query)
         body = {"query": query, "variables": dict(variables or {})}
         operation = _operation_name(query)
         attempt = 0
@@ -772,6 +785,10 @@ class GitHubClient:  # pylint: disable=too-many-instance-attributes,too-many-pub
         route = integration_route("merge", repository, number)
         self._authorize_integration("merge", job_id, attempt, {"number": number, "merge_method": "merge", "sha": sha},
                                     repository, route)
+        return self._send_merge(route, number, sha)
+
+    def _send_merge(self, route: tuple[str, str], number: int, sha: str) -> MergeResponse:
+        """The ONE merge request to *route*, already authorized by the caller: a merge commit of exactly *sha*."""
         with self._sending(route):
             data = self._call(route[0], route[1], {"merge_method": "merge", "sha": sha}, idempotent=False,
                               retry=False).data
@@ -780,6 +797,65 @@ class GitHubClient:  # pylint: disable=too-many-instance-attributes,too-many-pub
             raise GitHubResponseError(f"PUT pulls/{int(number)}/merge: the answer does not confirm a merge commit "
                                       "(the caller reads the PR to reconcile)")
         return MergeResponse(merged=True, sha=data["sha"], message=sanitize(data.get("message", ""), 200))
+
+    # -- W4.6.3: the automatic merge of the publisher's own PR (automerge.py; see the module docstring) -----------
+
+    def _feature_merging(self) -> None:
+        if not self.settings.merge.enabled:
+            raise PullRequestPolicyError("the automatic merge is disabled: github.merge.enabled is false")
+
+    def mark_feature_pull_request_ready(self, number: int, node_id: str) -> None:
+        """Mark the Draft PR *number* (GraphQL ID *node_id*) ready for review: GitHub merges no draft. Not idempotent:
+        after an ambiguous failure the caller reads the PR first."""
+        self._feature_merging()
+        self._marking_ready = True
+        try:
+            data = self.graphql(MARK_READY, {"id": node_id}, mutation=True, idempotent=False)
+        finally:
+            self._marking_ready = False
+        pull = (data.get("markPullRequestReadyForReview") or {}).get("pullRequest") or {}
+        if pull.get("number") != number or pull.get("isDraft") is not False:
+            raise GitHubResponseError(f"PR #{int(number)}: GitHub's answer does not confirm that it is ready")
+
+    def authorize_feature_merge(self, number: int, sha: str) -> None:
+        """Allow exactly ONE merge of PR *number* at head *sha* (automerge.py, after its checks)."""
+        self._feature_merging()
+        _plain(int, number=number)
+        _plain(str, sha=sha)
+        if number <= 0 or not _SHA_RE.fullmatch(sha):
+            raise PullRequestPolicyError("a merge is authorized for one PR number and one full head commit SHA")
+        self._feature_merge = (number, sha)
+
+    def merge_feature_pull_request(self, number: int, sha: str, *, permitted: Callable[[], str]) -> MergeResponse:
+        """`PUT /repos/{repo}/pulls/{number}/merge` with `merge_method=merge` and `sha`: once, only as authorized, and
+        only when *permitted* () returns no objection and the PR, read after it as the last thing before the request,
+        is open, no draft, at *sha* and into `dev`. A refusal sends nothing. Not idempotent."""
+        granted, self._feature_merge = self._feature_merge, None
+        self._feature_merging()
+        if granted is None or granted != (number, sha):
+            raise PullRequestPolicyError(f"the merge of PR #{number} at {sanitize(sha, 40)} is not authorized")
+        from .integration_authority import integration_route  # pylint: disable=import-outside-toplevel
+        route = integration_route("merge", self.settings.repository, number)
+        problem = permitted()
+        if problem:
+            raise PullRequestPolicyError(f"PR #{number} is not merged: {problem}")
+        pr = self.get_pull_request(number)
+        problem = next((why for bad, why in (
+            (pr.number != number, f"GitHub answered with PR #{pr.number}"),
+            (pr.base != AUTOMATIC_MERGE_BASE, f"it targets {pr.base!r}, not {AUTOMATIC_MERGE_BASE!r}"),
+            (pr.base_repo.lower() != self.settings.repository.lower(), "it targets another repository"),
+            (pr.head_sha != sha, f"its head is {pr.head_sha[:12]}, not {sha[:12]}"),
+            (pr.state != "open" or pr.merged, f"it is {'merged' if pr.merged else pr.state}"),
+            (pr.draft, "it is a draft")) if bad), "")
+        if problem:
+            raise PullRequestPolicyError(f"PR #{number} is not merged: {problem}")
+        return self._send_merge(route, number, sha)
+
+    def list_pull_request_reviews(self, number: int) -> list[str]:
+        """Who reviewed the PR on GitHub (`GET /pulls/{number}/reviews`: every review and inline comment), oldest
+        first."""
+        return [_login(item.get("user") if isinstance(item, dict) else None, "review")
+                for item in self._pages(f"{self.repo_path}/pulls/{int(number)}/reviews", {})]
 
     def get_pull_request(self, number: int) -> PullRequest:
         """`GET /repos/{repo}/pulls/{number}` (with `merged` and `merged_by`)."""

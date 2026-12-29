@@ -10,7 +10,9 @@
      a GitHub intake poll (intake.py): an Issue an operator approved with `/worker approve` is planned and, on a free
      checkout, activated — the approval is the operator's plan and activation (W4.5: also `worker:*` labels); W4.8.1:
      when `github.repair.enabled`, the repair step (repair.py) answers a REQUEST_CHANGES review (its single task
-     re-opened and run as below, the verified head pushed and revalidated);
+     re-opened and run as below, the verified head pushed and revalidated); W4.6.3: when `github.merge.enabled`, the
+     merge step (automerge.py) merges a Draft PR into `dev` once every condition and the operator's signed
+     authorization hold;
   2. the active feature — only one an operator planned AND activated; nothing else is started;
   3. the checkout: workspace identity/branch/base (W2), the feature's Worker lock (so `python -m feature_coordinator
      work` cannot drive it at the same time), and claims: a LIVE claim (a manual launch, or a launch of an earlier
@@ -102,9 +104,11 @@ def github_steps(config: Any, coord: Any, hooks: Mapping[str, Any],
     look like a withdrawn approval; a Draft PR opened now is reviewable at once), then W4.6.1 R2 the AI review
     (it only starts, watches and collects reviewer processes), then the W4.3.1 intake poll (W4.5: a planner run
     inside it keeps the service's heartbeat through *hooks*). W4.8.1: the repair step follows the review (a
-    REQUEST_CHANGES review collected now is answered at once; repair.py), before the intake poll. W4.7 M6: the service
+    REQUEST_CHANGES review collected now is answered at once; repair.py), before the intake poll. W4.6.3: the automatic
+    merge comes after both (automerge.py); the next publication pass verifies and completes it. W4.7 M6: the service
     appends the integration step (integration_worker.integration_steps) after these, only when
     `github.integration.worker.enabled`."""
+    from .automerge import MergeStep  # pylint: disable=import-outside-toplevel
     from .intake_poll import IntakePoller  # pylint: disable=import-outside-toplevel
     from .publish import PullRequestPublisher  # pylint: disable=import-outside-toplevel
     from .repair import RepairStep  # pylint: disable=import-outside-toplevel
@@ -114,6 +118,7 @@ def github_steps(config: Any, coord: Any, hooks: Mapping[str, Any],
             ("review", github.review, lambda: ReviewStep(coord, start=start)),
             ("repair", dataclasses.replace(github.repair, enabled=github.repair.enabled or github.revision.enabled),
              lambda: RepairStep(coord)),  # W4.6.2: it also runs the operator's revisions (their own switch)
+            ("merge", github.merge, lambda: MergeStep(coord)),
             ("intake", github.intake, lambda: IntakePoller(coord, **hooks))]
 
 

@@ -413,7 +413,7 @@ The demo uses a loopback mock endpoint (`127.0.0.1`, never contacted; the transp
    (`test_commit_refusal_fails_the_task_instead_of_stranding_it`, `test_deferred_commit_and_unexpected_errors_return_the_task_to_ready`, `test_branch_moving_after_the_gates_reruns_them`, `test_contract_request_during_a_run_supersedes_its_result` **[V]**)
 4. **Integrate** (`integrate`): a **quiescent barrier** under exclusive `project.lock`. It requires every task `verified`, no tracked or untracked changes, and passing integration gates at the final HEAD; it then renders the single PR candidate and moves the feature to `review`. A gate failure returns the feature to `active` with no candidate (`test_integration_is_a_quiescent_barrier`, `test_failing_integration_gate_returns_the_feature_to_active` **[V]**).
 5. **Open the PR** (`open_pull_request(approved=True)`). *Approval: explicit operator approval; the push and PR are live actions from Phase 4/5 only.*
-6. **Done** (`complete(merged_sha)`): only after a human-reviewed merge. The coordinator never merges.
+6. **Done** (`complete(merged_sha)`): only after a verified merge. A person merges; the one exception, off by default, is the automatic merge of an approved Issue's Draft PR under the operator's signed authorization ([github-intake §16](github-intake.md#16-automatic-merge-into-dev-w463-issue-53)).
 
 ## 14. Safety and approval model
 

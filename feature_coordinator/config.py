@@ -27,7 +27,8 @@ label-approved, multi-task execution plans (intake_plan.py). W4.3.3 adds `github
 (publish.py): such a feature is integrated, its own branch pushed, ONE Draft PR opened to its base branch, and — after
 a person merged it — completed, its Issue closed and its Project #2 card moved to Done; the Worker never merges. W4.6.1
 adds `github.review`, the advisory AI review of that Draft PR; W4.8.1 `github.repair`, its autonomous repair after
-REQUEST_CHANGES; W4.6.2 `github.revision`, an operator's revisions of it. Each is off by default.
+REQUEST_CHANGES; W4.6.2 `github.revision`, an operator's revisions of it; W4.6.3 `github.merge`, its automatic merge
+into `dev` under the operator's signed authorization (the only way the Worker ever merges). Each is off by default.
 
 W2 (functional Worker): a role names its agent (`provider`), may override its model (`model`, validated per agent
 kind; "default" = the CLI's own default) and can be disabled (`enabled: false`). `runtime.execution_backend`:
@@ -368,6 +369,26 @@ class GitHubRevisionConfig:
     #                                    refused before that is not counted
 
 
+# `github.merge` (W4.6.3, Issue #53: the Worker merges an approved GitHub Issue's Draft PR into `dev` by itself once
+# every condition of automerge.py holds, the operator's signed authorization of that Issue included). Off by default.
+# The target branch is a constant, not a setting. Who may sign: `github.integration.operators` with
+# `github.integration.allowed_signers` (integration jobs themselves can stay off).
+AUTOMATIC_MERGE_BASE = "dev"
+MAX_REQUIRED_CHECKS = 20
+
+
+@dataclass(frozen=True)
+class GitHubMergeConfig:
+    """W4.6.3: the automatic merge of a published Draft PR into `dev` (automerge.py). Off until an operator enables."""
+
+    enabled: bool = False
+    authorizations: str = ""           # absolute directory of the signed records, one per Issue: issue-<N>.json and
+    #                                    issue-<N>.json.sig, outside every checkout; deleting a record revokes it
+    required_checks: tuple[str, ...] = ()  # GitHub checks that must have succeeded on the PR head (any other check
+    #                                    GitHub reports there must not have failed or still run)
+    poll_interval_seconds: int = 60    # the Worker service's merge step at most this often (10..3600)
+
+
 @dataclass(frozen=True)
 class GitHubConfig:  # pylint: disable=too-many-instance-attributes
     """The GitHub Issues adapter (Phase 4). No credentials: `gh` uses its existing login."""
@@ -397,6 +418,7 @@ class GitHubConfig:  # pylint: disable=too-many-instance-attributes
     review: GitHubReviewConfig = field(default_factory=GitHubReviewConfig)
     repair: GitHubRepairConfig = field(default_factory=GitHubRepairConfig)  # W4.8.1
     revision: GitHubRevisionConfig = field(default_factory=GitHubRevisionConfig)  # W4.6.2
+    merge: GitHubMergeConfig = field(default_factory=GitHubMergeConfig)  # W4.6.3
     integration: GitHubIntegrationConfig = field(default_factory=GitHubIntegrationConfig)  # W4.7, integration_config.py
 
     @property
@@ -592,6 +614,7 @@ def validate(config: ProjectConfig) -> None:
     validate_review(config)
     validate_repair(config)
     validate_revision(config)
+    validate_merge(config)
     _validate_worker(config.worker)
     if not config.allowed_state_filesystems or any(fs.startswith("fuse") for fs in config.allowed_state_filesystems):
         raise ConfigError("allowed_state_filesystems must be non-empty and must not include FUSE filesystems")
@@ -868,6 +891,30 @@ def validate_revision(config: Any) -> None:
                           "review of an approved GitHub Issue's Draft PR, and its new head needs a new one)")
     if not 1 <= revision.max_revisions <= MAX_REVISIONS:
         raise ConfigError(f"{where}.max_revisions must be 1..{MAX_REVISIONS}")
+
+
+def validate_merge(config: Any) -> None:
+    """ConfigError unless `config.github.merge` is valid for this ProjectConfig."""
+    merge, where, signing = config.github.merge, "github.merge", config.github.integration
+    if merge.enabled and not config.github.review.enabled:
+        raise ConfigError(f"{where}.enabled needs github.review.enabled (only a PR whose exact head passed the "
+                          "independent AI review is merged, which needs github.intake and github.publish)")
+    if merge.enabled and config.base_branch != AUTOMATIC_MERGE_BASE:
+        raise ConfigError(f"{where}.enabled needs base_branch {AUTOMATIC_MERGE_BASE!r}: nothing is ever merged "
+                          "automatically into another branch")
+    if merge.enabled and not (signing.operators and signing.allowed_signers):
+        raise ConfigError(f"{where}.enabled needs github.integration.operators and github.integration.allowed_signers "
+                          "(who may sign a merge authorization, and with which key)")
+    path = merge.authorizations
+    if (merge.enabled or path) and not (path.startswith("/") and re.fullmatch(r"[^\x00-\x1f\x7f]{2,1000}", path)):
+        raise ConfigError(f"{where}.authorizations must be an absolute directory path")
+    names = merge.required_checks
+    if len(names) > MAX_REQUIRED_CHECKS or len(set(names)) != len(names) \
+            or not all(name == name.strip() and re.fullmatch(r"[^\x00-\x1f\x7f]{1,100}", name) for name in names):
+        raise ConfigError(f"{where}.required_checks must be a list of at most {MAX_REQUIRED_CHECKS} distinct check "
+                          "names")
+    if not 10 <= merge.poll_interval_seconds <= 3600:
+        raise ConfigError(f"{where}.poll_interval_seconds must be 10..3600")
 
 
 def _validate_project(project: GitHubProjectConfig) -> None:  # pylint: disable=too-many-branches
@@ -1197,7 +1244,8 @@ def _github_from_mapping(data: Mapping[str, Any]) -> GitHubConfig:
     values: dict[str, Any] = {}
     nested = {"project": _project_from_mapping, "intake": _intake_from_mapping, "publish": _publish_from_mapping,
               "planning": planning_from_mapping, "review": review_from_mapping, "repair": repair_from_mapping,
-              "revision": revision_from_mapping, "integration": integration_from_mapping}
+              "revision": revision_from_mapping, "merge": merge_from_mapping,
+              "integration": integration_from_mapping}
     for key in known & set(data):
         default, raw = getattr(defaults, key), data[key]
         if key in nested:
@@ -1327,6 +1375,26 @@ def revision_from_mapping(data: Mapping[str, Any]) -> GitHubRevisionConfig:
     if isinstance(limit, bool) or not isinstance(limit, int):
         raise ConfigError("github.revision.max_revisions must be an integer")
     return GitHubRevisionConfig(**data)
+
+
+def merge_from_mapping(data: Mapping[str, Any]) -> GitHubMergeConfig:
+    """`github.merge` from YAML: strict, like `github.revision`; absent → off."""
+    unknown = set(data) - set(GitHubMergeConfig.__dataclass_fields__)  # pylint: disable=no-member
+    if unknown:
+        raise ConfigError(f"unknown github.merge keys: {sorted(unknown)} (the target branch is fixed; tokens and keys "
+                          "never belong here)")
+    values = dict(data)
+    if not isinstance(values.get("enabled", False), bool):
+        raise ConfigError("github.merge.enabled must be true or false")
+    interval = values.get("poll_interval_seconds", 60)
+    if isinstance(interval, bool) or not isinstance(interval, int):
+        raise ConfigError("github.merge.poll_interval_seconds must be an integer")
+    if not isinstance(values.get("authorizations", ""), str):
+        raise ConfigError("github.merge.authorizations must be an absolute directory path")
+    names = values.get("required_checks") or ()
+    if not isinstance(names, (list, tuple)) or not all(isinstance(name, str) for name in names):
+        raise ConfigError("github.merge.required_checks must be a list of check names")
+    return GitHubMergeConfig(**{**values, "required_checks": tuple(names)})
 
 
 def _project_from_mapping(data: Mapping[str, Any]) -> GitHubProjectConfig:

@@ -404,3 +404,13 @@ github:
   revision:
     enabled: false
     max_revisions: 3                     # per feature (1..10): every revision that re-opened its task, ever
+  # W4.6.3 (Issue #53): the Worker merges an approved Issue's Draft PR into `dev` by itself (never into another branch).
+  # Off by default. It needs a passing AI review and every gate at the exact PR head, an unmoved `dev`, and a record the
+  # operator signed for that Issue. Needs github.review and github.integration.operators / allowed_signers (integration
+  # jobs can stay off). Only for supervised trials while the Worker and the operator share one GitHub login
+  # (github-intake.md §16.6).
+  merge:
+    enabled: false
+    authorizations: ""                   # absolute directory outside every checkout: issue-<N>.json and issue-<N>.json.sig
+    required_checks: []                  # GitHub checks that must have succeeded, e.g. "GitGuardian Security Checks"
+    poll_interval_seconds: 60

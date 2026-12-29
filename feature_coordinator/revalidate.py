@@ -57,11 +57,10 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Iterable, Mapping, NoReturn
 
 from .errors import CoordinatorError, GitHubNotFoundError, SimulatedCrash, StateDirError, WritersActiveError
-from .gates import DEFAULT_INTEGRATION_GATES
 from .intake import IntakeRecord, issue_problem, known_problem, load_intake
 from .issues import PullRequest
 from .model import Evidence, Feature, FeatureState, PullRequestCandidate, Task, TaskState, utc_now
-from .publish import PullRequestPublisher
+from .publish import PullRequestPublisher, revalidation_gates
 from .redaction import sanitize
 from .review import ReviewRunner, invalidate_superseded, load_review
 from .review_process import attempt_processes
@@ -105,16 +104,6 @@ def load_revalidation(store: Any, feature_id: str) -> RevalidationRecord | None:
     """The revalidation record of a feature (None: never revalidated)."""
     raw = store.load_record("revalidation", feature_id)
     return RevalidationRecord.from_dict(raw) if raw is not None else None
-
-
-def revalidation_gates(feature: Feature, record: IntakeRecord, tasks: Mapping[str, Task]) -> tuple[str, ...]:
-    """The gates a new head must pass — at least what validated the original candidate: the integration gates
-    publication uses (the approved plan's, else the default), the gates of the recorded integration evidence, and
-    every task's required gates (the new commits were never verified by a task)."""
-    planned = tuple(record.integration_gates) if record.planned and record.integration_gates \
-        else DEFAULT_INTEGRATION_GATES
-    previous = tuple(g.gate for g in feature.integration_evidence.gates) if feature.integration_evidence else ()
-    return tuple(dict.fromkeys((*planned, *previous, *(g for t in tasks.values() for g in t.required_gates))))
 
 
 class _Stopped(Exception):

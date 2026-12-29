@@ -423,6 +423,11 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
 
     # -- binding ------------------------------------------------------------------------------------
 
+    def withdrawn(self, intake: IntakeRecord) -> str:
+        """Why the Issue's approval no longer holds, from the records and a fresh read of the Issue ('': it holds)."""
+        return next((p for p in (known_problem(self.store, self.store.load_task(t)) for t in intake.all_task_ids)
+                     if p), None) or issue_problem(self.client, intake)[1]
+
     def _bind(self, feature: Feature, intake: IntakeRecord, pr: Any,
               apply: bool) -> tuple[dict[str, Any], list[str]]:
         """The binding facts (fresh) and the problems that make this head unreviewable."""
@@ -446,9 +451,7 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
             problems.append(f"the merge base {base[:12]} of {feature.base_branch} ({tip[:12]}) and the head is not "
                             f"the feature's base commit {feature.base_sha[:12]}: the PR's diff is not the integrated "
                             "work")
-        withdrawn = next((p for p in (known_problem(self.store, self.store.load_task(t))
-                                      for t in intake.all_task_ids) if p), None) \
-            or issue_problem(self.client, intake)[1]
+        withdrawn = self.withdrawn(intake)
         if withdrawn:
             problems.append(f"the approval no longer holds: {withdrawn}")
         plan = intake.plan or {}
@@ -957,7 +960,8 @@ class ReviewRunner:  # pylint: disable=too-many-instance-attributes,too-few-publ
         entry = self._now(feature_id, key)
         if entry["status"] != "complete":
             return
-        self._post(feature_id, key, "comment", f"review-{key}", render_comment(entry), report)
+        self._post(feature_id, key, "comment", f"review-{key}", render_comment(
+            entry, automatic=self.config.github.merge.enabled), report)
 
     def _notice(self, feature_id: str, key: str, report: ReviewReport) -> None:
         """The invalidation notice: only when the review's comment was (or may have been) posted."""

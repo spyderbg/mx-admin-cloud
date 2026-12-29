@@ -149,10 +149,11 @@ class StateStore:
     def save_record(self, kind: str, record: Any) -> None:
         """Persist a revision-checked record of *kind* ('github', 'outbox', 'project', 'checkpoints',
         'scheduling', 'service', 'intake', — W4.5 — 'plan', — W4.6.1 — 'review' or 'revalidation', — W4.7 —
-        'integration' or — M6 — 'integration-schedule', — W4.8.1 — 'repair', — Issue #104 — 'subscription'; inside a
-        transaction)."""
+        'integration' or — M6 — 'integration-schedule', — W4.8.1 — 'repair', — Issue #104 — 'subscription', — W4.6.3 —
+        'merge'; inside a transaction)."""
         if kind not in ("github", "outbox", "project", "checkpoints", "scheduling", "service", "intake", "plan",
-                        "review", "revalidation", "integration", "integration-schedule", "repair", "subscription"):
+                        "review", "revalidation", "integration", "integration-schedule", "repair", "subscription",
+                        "merge"):
             raise StateDirError(f"unknown record kind {kind!r}")
         self._write(kind, record)
 

@@ -422,7 +422,12 @@ class IntakePoller:
             report.writes.append(f"activate {record.id} (branch {self.config.branch_for(record.id)})")
             return
         try:
-            self.coord.activate(record.id)
+            base = None
+            if self.config.github.merge.enabled:  # W4.6.3: from the remote's current base, not the checkout's own
+                # branch, which nothing moves after a merge: an outdated base would rule out the next automatic merge
+                base = self.coord.git.fetch_branch(self.store.load_feature(record.id).base_branch,
+                                                   timeout=self.config.github.publish.git_timeout_seconds)
+            self.coord.activate(record.id, base_ref=base)
         except CoordinatorError as exc:
             error = sanitize(str(exc), 300)
             report.deferred.append(f"{record.id}: activation deferred: {error}")
