@@ -6,7 +6,13 @@ from typing import List, Optional
 
 import typer
 
-from kiddo_cli.api.client import internal_delete, internal_get, internal_patch, internal_post
+from kiddo_cli.api.client import (
+    internal_delete,
+    internal_get,
+    internal_patch,
+    internal_post,
+    internal_put,
+)
 from kiddo_cli.auth_flow import run_with_auth
 from kiddo_cli.output import print_json
 
@@ -21,6 +27,38 @@ def _load_json(data: str) -> dict:
     if not isinstance(payload, dict):
         raise typer.BadParameter("JSON payload must be an object.")
     return payload
+
+
+def _register_strategy_commands(app: typer.Typer) -> None:
+    """Register the provider selection strategy commands."""
+
+    @app.command("get-strategy")
+    def get_strategy(
+        service: str = typer.Argument(..., help="Service name"),
+        url: str = typer.Option(None, "--url"),
+        token: Optional[str] = typer.Option(None, "--token"),
+    ):
+        """Show the provider selection strategy of one service."""
+
+        def _run(t: str):
+            print_json(internal_get(f"/configurations/{service}/strategy", token=t))
+
+        run_with_auth(url, token, _run)
+
+    @app.command("set-strategy")
+    def set_strategy(
+        service: str = typer.Argument(..., help="Service name"),
+        strategy: str = typer.Argument(..., help="Provider selection strategy"),
+        url: str = typer.Option(None, "--url"),
+        token: Optional[str] = typer.Option(None, "--token"),
+    ):
+        """Set the provider selection strategy of one service."""
+
+        def _run(t: str):
+            body = {"strategy": strategy}
+            print_json(internal_put(f"/configurations/{service}/strategy", token=t, json=body))
+
+        run_with_auth(url, token, _run)
 
 
 def register(app: typer.Typer) -> None:
@@ -64,6 +102,8 @@ def register(app: typer.Typer) -> None:
             print_json(internal_get(f"/configurations/{service}/{name}", token=t))
 
         run_with_auth(url, token, _run)
+
+    _register_strategy_commands(app)
 
     @app.command("set")
     def set_config(
