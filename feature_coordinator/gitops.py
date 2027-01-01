@@ -45,7 +45,9 @@ branch or working-tree file changes.
 
 Issue #155: `create_feature_branch` either ends on the new branch or leaves the checkout, its untracked and ignored
 files and the branches as they were. Git refuses a switch that would overwrite an untracked file, and here an
-ignored one too (by default it overwrites those silently); the branch made for the switch is then removed again.
+ignored one too (by default it overwrites those silently). The branch is created by the switch itself, after the files:
+a refused one has created none, and the coordinator never deletes a branch. Tracked changes that `git status` hides
+(assume-unchanged, skip-worktree) are refused like visible ones; the index flags stay as the operator set them.
 
 Revalidation of a changed PR head (revalidate.py): `fast_forward_branch` moves the checked-out feature branch
 FORWARD to a fetched commit that contains it (`git merge --ff-only`, hooks off, the repository's own execution
@@ -196,9 +198,10 @@ class GitCoordinator:  # pylint: disable=too-many-public-methods
         (GitConfigExecutionError: the command must not run), then `git -C <root>` with the -c overrides."""
         return guarded_argv(self.root, *args)
 
-    def _git(self, *args: str, env: Mapping[str, str] | None = None, check: bool = True) -> str:
+    def _git(self, *args: str, env: Mapping[str, str] | None = None, check: bool = True,
+             stdin: str | None = None) -> str:
         result = subprocess.run(self._argv(*args), capture_output=True, text=True, errors="surrogateescape",
-                                env=self._env(env), check=False)
+                                env=self._env(env), check=False, input=stdin)
         if check and result.returncode != 0:
             detail = result.stderr.strip() or result.stdout.strip()
             raise GitOperationError(f"git {' '.join(args[:2])} failed: {detail}")
@@ -241,6 +244,21 @@ class GitCoordinator:  # pylint: disable=too-many-public-methods
         """Tracked files modified in the working tree or index (untracked files ignored)."""
         out = self._git("status", "--porcelain=v1", "-z", "--untracked-files=no")
         return [entry[3:] for entry in out.split("\0") if entry]
+
+    def hidden_changes(self) -> list[str]:
+        """Tracked files whose change `git status` does not show, because their index entry is marked assume-unchanged
+        or skip-worktree (a missing file counts as changed). Only these entries are copied, without their flags, into
+        a PRIVATE index and compared there by content: the shared index and its flags are not touched."""
+        listed = self._git("ls-files", "-v", "-s", "-z").split("\0")  # "<tag> <mode> <object> <stage>\t<path>"
+        entries = [e for e in listed if e and (e[0].islower() or e[0] == "S")]
+        if not entries:
+            return []
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="git-hidden-", dir=self.tmp_dir) as private:
+            env = {"GIT_INDEX_FILE": str(Path(private) / "index")}
+            self._git("update-index", "-z", "--index-info", env=env, stdin="".join(f"{e[2:]}\0" for e in entries))
+            out = self._git("diff", "--no-ext-diff", "--ignore-submodules=dirty", "--name-only", "-z", env=env)
+        return [p for p in out.split("\0") if p]
 
     def untracked_files(self) -> list[str]:
         """Untracked, not ignored files in the working tree."""
@@ -313,8 +331,8 @@ class GitCoordinator:  # pylint: disable=too-many-public-methods
                                      "to be quiescent; scoped writers are active") from exc
 
     def create_feature_branch(self, branch: str, base_ref: str) -> str:
-        """Create *branch* at *base_ref* and check it out. Returns the base SHA. A refused switch leaves no branch
-        and no changed file (module docstring), so the same call can simply be repeated later."""
+        """Create *branch* at *base_ref* and check it out, in one step. Returns the base SHA. A refused switch leaves
+        no branch and no changed file (module docstring), so the same call can simply be repeated later."""
         project = self._quiescent()
         try:
             with self.locks.git().acquire(timeout=self.lock_timeout):
@@ -322,29 +340,19 @@ class GitCoordinator:  # pylint: disable=too-many-public-methods
                     raise GitOperationError(f"branch {branch!r} already exists; one branch per feature")
                 if self.tracked_changes():
                     raise GitOperationError("the shared checkout has uncommitted tracked changes")
+                hidden = self.hidden_changes()
+                if hidden:
+                    raise GitOperationError("the shared checkout has tracked changes that git status hides "
+                                            f"(assume-unchanged or skip-worktree): {hidden[:5]}")
                 base_sha = self.rev_parse(base_ref)
-                self._git("branch", "--no-track", branch, base_sha)
-                try:
-                    self._git("switch", "--quiet", "--no-overwrite-ignore", branch)
-                except BaseException as exc:
-                    left = self._discard_new_branch(branch, base_sha) or "none is left behind"
-                    if not isinstance(exc, GitOperationError):
-                        raise
-                    raise type(exc)(f"cannot switch to the new branch ({left}): {exc}") from exc
+                # `switch -c` creates the branch AFTER it changed the files: first make sure, in a transaction that is
+                # only prepared, that the name can be created (not with a branch `feature`, or a left-over lock)
+                self._git("update-ref", "--stdin",
+                          stdin=f"start\ncreate refs/heads/{branch} {base_sha}\nprepare\nabort\n")
+                self._git("switch", "--quiet", "--no-overwrite-ignore", "--no-track", "-c", branch, base_sha)
                 return base_sha
         finally:
             project.release()
-
-    def _discard_new_branch(self, branch: str, sha: str) -> str:
-        """(Under git.lock) remove the *branch* just created at *sha*, after the switch to it failed: only while it
-        is still at *sha* (compare-and-swap) and not checked out. Returns what is left instead ("": nothing)."""
-        try:
-            if self.current_branch() == branch:
-                return "the checkout is on it all the same: look at it before the next attempt"
-            self._git("update-ref", "-d", f"refs/heads/{branch}", sha)
-            return ""
-        except GitOperationError as exc:
-            return f"the new branch could not be removed again: {exc}"
 
     def switch_branch(self, branch: str) -> None:
         """Check out an existing branch — refused while any scoped writer is active."""

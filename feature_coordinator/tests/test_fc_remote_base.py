@@ -13,7 +13,7 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 
@@ -138,13 +138,39 @@ def test_a_tracked_change_defers_the_activation(rig: BaseRig, staged: bool) -> N
     rig.activated(rig.merged())  # from the tip of this attempt, not of the deferred one
 
 
+def flags(rig: BaseRig) -> str:
+    return git(rig.repo, "ls-files", "-v")
+
+
 @pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
-def test_a_tracked_change_hidden_from_git_status_is_not_overwritten(rig: BaseRig, flag: str) -> None:
+@pytest.mark.parametrize("merged", [TRACKED, "docs/other.md"], ids=["the-base-changes-it", "the-base-does-not"])
+@pytest.mark.parametrize("text", ["# hidden work\n", None], ids=["modified", "deleted"])
+def test_a_tracked_change_hidden_from_git_status_defers(rig: BaseRig, flag: str, merged: str, text: str | None) -> None:
+    """Review finding R2: also when the new base does not touch that file, so that Git itself would not refuse."""
+    path = rig.repo / TRACKED
+    original = path.read_bytes()
     git(rig.repo, "update-index", flag, TRACKED)
-    (rig.repo / TRACKED).write_text("# hidden work\n", encoding="utf-8")
-    rig.merged({TRACKED: "# merged\n"})
-    rig.deferred()
-    assert (rig.repo / TRACKED).read_text(encoding="utf-8") == "# hidden work\n"
+    if text is None:
+        path.unlink()
+    else:
+        path.write_text(text, encoding="utf-8")
+    assert git(rig.repo, "status", "--porcelain") == ""  # Git shows nothing
+    rig.merged({merged: "# merged\n"})
+    marked = flags(rig)
+    rig.deferred("git status hides", TRACKED)
+    assert flags(rig) == marked and not list(rig.coord.git.tmp_dir.glob("git-hidden-*"))
+    path.write_bytes(original)  # and the person clears the mark: Git itself does not refresh a marked entry
+    git(rig.repo, "update-index", flag.replace("--", "--no-", 1), TRACKED)
+    rig.activated(rig.merged())
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_an_unchanged_file_with_such_a_flag_does_not_matter(rig: BaseRig, flag: str) -> None:
+    git(rig.repo, "update-index", flag, TRACKED)
+    (rig.repo / TRACKED).touch()  # a new time, the same content
+    marked = flags(rig)
+    rig.activated(rig.merged())
+    assert set(marked.splitlines()) < set(flags(rig).splitlines())  # the flag is still set
 
 
 def ignore(rig: BaseRig, *patterns: str) -> None:
@@ -175,7 +201,7 @@ def test_a_colliding_file_defers_the_activation_until_it_is_moved(rig: BaseRig, 
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("mine\n", encoding="utf-8")
     tip = rig.merged({theirs: "theirs\n"})
-    first = rig.deferred("none is left behind", "untracked", theirs)
+    first = rig.deferred("git switch", "untracked", theirs)
     assert rig.deferred() == first  # a repeated attempt: the same reason, never "already exists"
     assert len(rig.events("intake-activation-deferred")) == 1  # recorded once
     path.rename(rig.repo.parent / "moved-away")
@@ -248,38 +274,62 @@ def test_the_activate_command_uses_the_remote_too(repo: Path, tmp_path: Path,
     assert git(repo, "rev-parse", "feature/mine").strip() == tip and git(repo, "rev-parse", "dev").strip() == stale
 
 
-# -- removing the new branch after a failed switch ---------------------------------------------------------------------
+# -- the branch is created by the switch, or not at all ---------------------------------------------------------------
 
-def failing_switch(monkeypatch: pytest.MonkeyPatch, error: BaseException, before: Any = None) -> None:
+def at_the_switch(monkeypatch: pytest.MonkeyPatch, action: Callable[[], Any]) -> None:
+    """Run *action* in the instant before the coordinator's `git switch`."""
     real = GitCoordinator._git  # pylint: disable=protected-access
 
-    def fake(self: GitCoordinator, *args: str, **kwargs: Any) -> str:
+    def spy(self: GitCoordinator, *args: str, **kwargs: Any) -> str:
         if args[0] == "switch":
-            if before is not None:
-                before()
-            raise error
+            action()
         return real(self, *args, **kwargs)
-    monkeypatch.setattr(GitCoordinator, "_git", fake)
+    monkeypatch.setattr(GitCoordinator, "_git", spy)
 
 
-def test_an_interrupted_switch_leaves_no_branch(rig: BaseRig, monkeypatch: pytest.MonkeyPatch) -> None:
-    failing_switch(monkeypatch, KeyboardInterrupt())
+def test_a_branch_checked_out_in_another_worktree_survives_a_refused_switch(
+        rig: BaseRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review finding R1: somebody checks the branch out in a linked worktree before the switch is refused."""
+    (rig.repo / "docs").mkdir(exist_ok=True)
+    (rig.repo / "docs/new.md").write_text("mine\n", encoding="utf-8")
+    tip, other = rig.merged({"docs/new.md": "theirs\n"}), rig.repo.parent / "linked"
+    at_the_switch(monkeypatch, lambda: git(rig.repo, "worktree", "add", "-q", "-B", rig.branch, str(other), tip))
+    assert "activation deferred" in rig.poll().deferred[0]
+    assert git(rig.repo, "rev-parse", rig.branch).strip() == tip == git(other, "rev-parse", "HEAD").strip()
+    assert git(other, "status", "--porcelain") == "" == git(rig.repo, "status", "--porcelain", "--untracked-files=no")
+    assert git(rig.repo, "branch", "--show-current").strip() == "dev"
+    assert (rig.repo / "docs/new.md").read_text(encoding="utf-8") == "mine\n"
+
+
+def test_no_branch_exists_before_the_switch(rig: BaseRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    def interrupted() -> None:
+        assert not rig.coord.git.branch_exists("feature/new")
+        raise KeyboardInterrupt
+    at_the_switch(monkeypatch, interrupted)
+    before = rig.local()
     with pytest.raises(KeyboardInterrupt):
         rig.coord.git.create_feature_branch("feature/new", "dev")
-    assert not rig.coord.git.branch_exists("feature/new")
+    assert rig.local() == before
 
 
-def test_only_the_branch_as_it_was_created_is_removed(rig: BaseRig, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Somebody commits to the new branch, or checks it out, in the instant before the switch fails: it stays."""
-    tip = rig.merged()
-    git(rig.repo, "fetch", "-q", "origin")
-    failing_switch(monkeypatch, GitOperationError("boom"),
-                   lambda: git(rig.repo, "update-ref", "refs/heads/feature/new", tip))
-    with pytest.raises(GitOperationError, match=r"could not be removed again: .*boom"):
-        rig.coord.git.create_feature_branch("feature/new", "dev")
-    assert git(rig.repo, "rev-parse", "feature/new").strip() == tip
-    monkeypatch.undo()
-    failing_switch(monkeypatch, GitOperationError("boom"), lambda: git(rig.repo, "switch", "-q", "feature/other"))
-    with pytest.raises(GitOperationError, match="the checkout is on it all the same"):
-        rig.coord.git.create_feature_branch("feature/other", "dev")
-    assert rig.coord.git.current_branch() == "feature/other"
+@pytest.mark.parametrize("linked", [False, True], ids=["here", "in-a-linked-worktree"])
+def test_an_existing_branch_is_left_alone(rig: BaseRig, linked: bool) -> None:
+    git(rig.repo, "branch", "feature/new")
+    if linked:
+        git(rig.repo, "worktree", "add", "-q", str(rig.repo.parent / "linked"), "feature/new")
+    rig.merged()
+    tip, before = rig.coord.git.fetch_branch("dev"), rig.local()
+    with pytest.raises(GitOperationError, match="already exists"):
+        rig.coord.git.create_feature_branch("feature/new", tip)
+    assert rig.local() == before
+
+
+def test_a_branch_name_that_cannot_be_created_changes_no_file(rig: BaseRig) -> None:
+    """`git switch -c` alone would update the files and the index first, and only then fail to create the branch."""
+    git(rig.repo, "branch", "feature")  # refs/heads/feature is a file: no refs/heads/feature/<name> beside it
+    rig.merged({TRACKED: "# merged\n"})
+    before = rig.local()
+    assert "cannot lock ref" in rig.poll().deferred[0]
+    assert rig.local() == before
+    git(rig.repo, "branch", "-m", "feature", "renamed")
+    rig.activated(rig.merged())

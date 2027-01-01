@@ -297,9 +297,10 @@ Fixed, not configurable: Draft PRs only, the feature's base branch as the target
   | --- | --- |
   | The fetch fails (network, GitHub, no `origin`, no such branch there) | Deferred. Neither the local `dev` nor an earlier fetched one is used instead |
   | A tracked file has an uncommitted change, staged or not | Deferred; commit it elsewhere or undo it |
-  | An untracked or ignored file is in the way of a file of the new base | Deferred; the message names it, the file is unchanged, and the new branch is removed again. Move the file away |
+  | A tracked file marked `assume-unchanged` or `skip-worktree` differs from the index, or is missing | Deferred, although `git status` does not show it; the message names it. The coordinator does not change the mark. A marked file without a change does not matter, unless the new base changes it and Git cannot confirm it is unmodified: then Git refuses the switch, and the mark has to be cleared (`git update-index --no-assume-unchanged` or `--no-skip-worktree`) |
+  | An untracked or ignored file is in the way of a file of the new base | Deferred; the message names it, the file is unchanged, and no branch is created. Move the file away |
   | Other untracked or ignored files | They stay, and the feature is activated. Publication still needs a checkout without untracked files (§10.2) |
-  | The branch `feature/issue-<N>` exists already | Deferred until a person has looked at it: the coordinator never takes over or deletes a branch that it did not create in the same step. This also happens when the process was killed in the middle of an activation |
+  | The branch `feature/issue-<N>` exists already | Deferred until a person has looked at it: the coordinator never takes over or deletes a branch. This also happens when the process was killed in the middle of an activation |
 
   The reason is in the Worker's log at every poll (`intake: deferred: issue-<N>: activation deferred: …`), in `github intake status`, and once per distinct reason in the events (`intake-activation-deferred`).
 - **Detection delay:** a merge is seen at the next pass (up to `poll_interval_seconds`; the service may be idle longer between cycles).
