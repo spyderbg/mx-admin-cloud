@@ -339,6 +339,14 @@ class FeatureCoordinator:  # pylint: disable=too-many-instance-attributes
         self.sync_issues(feature_id)
         return self.store.load_feature(feature_id)
 
+    def activate_from_remote(self, feature_id: str) -> Feature:
+        """Issue #155: activate from the commit `origin` has on the feature's base branch right now. The checkout's own
+        branch of that name is neither used (nothing moves it after a merge, so it may be outdated, ahead or diverged)
+        nor changed. A failed fetch raises and activates nothing: there is no fallback to the local branch."""
+        base = self.git.fetch_branch(self.store.load_feature(feature_id).base_branch,
+                                     timeout=self.config.github.publish.git_timeout_seconds)
+        return self.activate(feature_id, base_ref=base)
+
     # -- running tasks -----------------------------------------------------------
 
     def _head(self, feature: Feature) -> str:

@@ -403,7 +403,7 @@ The demo uses a loopback mock endpoint (`127.0.0.1`, never contacted; the transp
 ## 13. One feature, one branch, one PR — lifecycle and approval points
 
 1. **Plan** (`plan`): feature and task records, the parent issue and one issue per task. *Approval: the operator approves the feature itself (Phase 5).*
-2. **Activate** (`activate`): under exclusive `project.lock`, create `feature/<slug>` from the base (D-4: `dev`; never an existing branch); tasks go `ready` or `blocked`.
+2. **Activate** (`activate`): under exclusive `project.lock`, create `feature/<slug>` from the base (D-4: `dev`, as fetched from `origin` at that moment, Issue #155; never an existing branch); tasks go `ready` or `blocked`.
 3. **Run tasks in parallel by role** (`run_task`): claim → runner edits through `ScopedWorkspace` → serialized manifest commit → required gates at the combined HEAD → `verified`. Every exit leaves a defined state:
    - `failed` — runner failure, failing gates, or a refused commit such as foreign staged content;
    - `needs-human` — a conflicting HEAD;

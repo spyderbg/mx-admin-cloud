@@ -279,14 +279,18 @@ def _coordinator(args: argparse.Namespace, config: ProjectConfig):
 
 
 def cmd_activate(args: argparse.Namespace, config: ProjectConfig) -> int:
-    """Create the feature branch from its base (requires every writer to be quiescent)."""
+    """Create the feature branch from its base (requires every writer to be quiescent): the base branch fetched from
+    `origin` (Issue #155), or the local one in a repository that has no `origin` at all. A failed fetch is an error."""
     coord = _coordinator(args, config)
     feature = coord.store.load_feature(args.feature)
-    _print(f"{feature.id}: create {feature.branch} from {feature.base_branch} in {args.repo}")
+    remote = bool(coord.git.remote_urls()[0])
+    source = f"{feature.base_branch} as fetched from origin" if remote else \
+        f"the local {feature.base_branch} (this repository has no `origin`)"
+    _print(f"{feature.id}: create {feature.branch} from {source} in {args.repo}")
     if not args.apply:
         _print("dry run — pass --apply to create the branch")
         return 0
-    feature = coord.activate(feature.id)
+    feature = coord.activate_from_remote(feature.id) if remote else coord.activate(feature.id)
     _print(f"{feature.id}: {feature.state.value} on {feature.branch} at {feature.base_sha[:12]}")
     return 0
 

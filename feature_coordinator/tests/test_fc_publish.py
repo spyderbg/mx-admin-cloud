@@ -49,7 +49,7 @@ from feature_coordinator.publish import PullRequestPublisher, github_repository_
 from feature_coordinator.statedir import ensure_state_dir
 from feature_coordinator.workflow import FeatureSpec, TaskSpec
 
-from fc_helpers import git
+from fc_helpers import ensure_origin, git
 from test_fc_github_client import Scripted, client_for, ok
 from test_fc_intake import BODY, EDIT, OPERATOR, Rig, approved, intake_config, outside
 from test_fc_project_sync import board_of, protected_snapshot, values
@@ -70,13 +70,9 @@ def remote_sha(bare: Path, branch: str) -> str | None:
 
 
 @pytest.fixture
-def remote(tmp_path: Path, repo: Path) -> Path:
+def remote(repo: Path) -> Path:
     """A bare repository as the checkout's `origin`, holding `dev`."""
-    bare = tmp_path / "origin.git"
-    subprocess.run(["git", "init", "--bare", "-q", "--initial-branch=dev", str(bare)], check=True)
-    git(repo, "remote", "add", "origin", str(bare))
-    git(repo, "push", "-q", "origin", "dev")
-    return bare
+    return ensure_origin(repo)
 
 
 @pytest.fixture

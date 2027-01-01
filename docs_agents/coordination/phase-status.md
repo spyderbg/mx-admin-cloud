@@ -1395,6 +1395,6 @@ Execution remains **sequential and supervised** until Phase 3 proves enforcement
 
 - Read this page, [`github-intake.md`](github-intake.md), [`worker-autonomy.md`](worker-autonomy.md) and [`operations.md`](operations.md).
 - Check `git status --short --branch`, `worker status`, `worker attention` and `github publish status` before any work.
-- The Worker works in the main checkout. Do development in a separate worktree. After each merge, bring the main checkout back to an up-to-date `dev`: the next feature starts from the local `dev`.
+- The Worker works in the main checkout. Do development in a separate worktree. With Issue #155, a feature starts from the `dev` on GitHub and the main checkout needs no update after a merge ([github-intake §10.9](github-intake.md#109-limitations)). Until the Worker runs a build that contains it, bring the main checkout back to an up-to-date `dev` after each merge.
 - Merges, issue closures, deployments and enabling a feature each need the operator's approval. Do not write directly to `dev` without explicit authorization. Never force-push. Never write to GitHub Project #1. Send no source code to the remote Qwen server (D-15, D-16).
 - Run `python scripts/check_docs_agents.py` after a documentation change.
