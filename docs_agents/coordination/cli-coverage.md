@@ -1,21 +1,23 @@
 # CLI Capability Matrix (internal coordination data)
 
-> Owner: **coordination** (maintained by the Coordination agent per v4 §5.5, not by the CLI agent) · Source: runtime route table (91 operations) and static extraction of every CLI HTTP call site, at commit `e2ddd9c` **[V]** · User-facing CLI docs: [`../cli/README.md`](../cli/README.md)
+> Owner: **coordination** (maintained by the Coordination agent per v4 §5.5, not by the CLI agent) · Source: runtime route table (92 operations) and static extraction of every CLI HTTP call site, at commit `5d3a31e` **[V]** · User-facing CLI docs: [`../cli/README.md`](../cli/README.md)
 >
-> Status values: **covered** (a CLI command calls the operation) · **broken** (the CLI calls a path that does not exist) · **gap** (CLI-relevant, no command yet) · **exception** (deliberately not a CLI command; reason given). "Tests" is `none` for every row, because the CLI has no test suite **[V]**. No gap issues have been filed yet; filing them is Phase 4 work (rows marked "issue: —").
+> Status values: **covered** (a CLI command calls the operation) · **broken** (the CLI calls a path that does not exist) · **gap** (CLI-relevant, no command yet) · **exception** (deliberately not a CLI command; reason given). CLI tests exist in `cli/tests/`, among others for the strategy commands (`test_config_strategy.py`) and the CSV export (`test_export_items.py`) **[V]**. No gap issues have been filed yet; filing them is Phase 4 work (rows marked "issue: —").
 
 ## Summary
 
 | Metric | Value |
 | --- | --- |
-| Runtime operations | **91** |
-| **Covered (reachable from the CLI)** | **43** = 41 by commands + 2 indirectly by the authentication flow (`POST /api/v1/login`, `POST /api/v1/cli-login`, called from `cli/src/kiddo_cli/api/auth.py`) |
+| Runtime operations | **92** |
+| **Covered (reachable from the CLI)** | **46** = 44 by commands + 2 indirectly by the authentication flow (`POST /api/v1/login`, `POST /api/v1/cli-login`, called from `cli/src/kiddo_cli/api/auth.py`) |
 | Broken (CLI calls a wrong path for this operation) | 3 (`POST /internal/generate`, `…/translators/translate`, `…/translators/translate-file`) |
-| Gaps (CLI-relevant, no command yet) | 38 |
+| Gaps (CLI-relevant, no command yet) | 36 |
 | Exceptions (deliberately no command) | 7 |
-| **Check** | 43 + 3 + 38 + 7 = **91** |
+| **Check** | 46 + 3 + 36 + 7 = **92** |
 
 > **Reconciliation (2026-10-16):** the Phase 1 report summarized this matrix as "41 covered, 3 broken, 38 gaps, 7 exceptions", which sums to 89. It omitted the 2 operations covered indirectly by the auth flow; the matrix itself always included them. A fresh recount from the generated specs and the CLI call sites confirms 41 + 2 + 3 + 38 + 7 = 91 **[V]**. The CLI makes 44 distinct HTTP calls: 41 match runtime operations and 3 target paths that do not exist.
+>
+> **Update (2027-01-01):** now 92 operations. `config get-strategy` and `config set-strategy` moved 2 operations from gap to covered, and `content export-items` covers 1 new operation (the CSV export).
 
 ## Broken call sites
 
@@ -55,10 +57,10 @@
 | `PUT …/{service_name}/{config_name}` | — | gap (full replace) |
 | `POST …/enable-configurations`, `disable-configurations`, `enable-all-configurations`, `disable-all-configurations` | `config enable`, `disable`, `enable-all`, `disable-all` | covered |
 | `POST /internal/configurations/apply`, `…/upload` | `config apply`, `config upload` | covered |
-| `GET`/`PUT …/{service_name}/strategy` | — | gap (strategy get/set) |
+| `GET`/`PUT …/{service_name}/strategy` | `config get-strategy`, `config set-strategy` | covered (2) |
 | `GET …/{service_name}/providers` | — | gap (provider types) |
 
-### content (37)
+### content (38)
 
 | Operation group | CLI | Status |
 | --- | --- | --- |
@@ -66,6 +68,7 @@
 | `GET`/`PATCH`/`DELETE …/categories/{category_id}` | `content category-details`, `content rename-category` (id change via `new_category_id`), `content remove-category` | covered |
 | `POST …/categories/restore` | `content restore-category` | covered |
 | `POST …/categories/{category_id}/items` | `content create-item` | covered |
+| `GET /api/v1/content/categories/{category_id}/items/export` | `content export-items` | covered |
 | `DELETE …/categories/archive/{archive_name}` | — | gap |
 | Category icon (`POST`/`DELETE …/icon`), images (`GET`/`POST …/images`, `PUT`/`DELETE …/images/{image_id}`), voices (`GET`/`POST …/voices`, `PUT`/`DELETE …/voices/{voice_id}`, `POST …/regenerate`) — 11 operations | — | gap (11) |
 | Items: `GET …/items`, `GET`/`PUT`/`DELETE …/items/{item_id}` — 4 operations | — | gap (4) |
@@ -95,14 +98,14 @@
 | Group | Ops | Covered | Indirect | Broken | Gap | Exception |
 | --- | --- | --- | --- | --- | --- | --- |
 | API layer | 17 | 10 | 2 | 1 | 1 | 3 |
-| configuration | 16 | 12 | — | — | 4 | — |
-| content | 37 | 7 | — | — | 30 | — |
+| configuration | 16 | 14 | — | — | 2 | — |
+| content | 38 | 8 | — | — | 30 | — |
 | evaluation | 2 | — | — | — | 1 | 1 |
 | logging | 8 | 8 | — | — | — | — |
 | text_to_image | 3 | — | — | — | 2 | 1 |
 | text_to_speech | 3 | 2 | — | — | — | 1 |
 | text_translation | 3 | 1 | — | 2 | — | — |
 | voice_optimization | 2 | 1 | — | — | — | 1 |
-| **Total** | **91** | **41** | **2** | **3** | **38** | **7** |
+| **Total** | **92** | **44** | **2** | **3** | **36** | **7** |
 
 > Recount when this file changes. The authoritative inputs are `docs_agents/backend/**/openapi.yaml`, `cli/src/kiddo_cli/commands/*.py` and `cli/src/kiddo_cli/api/auth.py`. Under v4, gap issues are filed as `feature:*` tasks by the feature coordinator (Phase 4), never through the separate `mxissues` workflow. Automating this matrix belongs to the v4 Phase 6 drift/quality gates.
