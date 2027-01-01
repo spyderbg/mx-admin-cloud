@@ -56,6 +56,17 @@ def git(repo: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
 
 
+def ensure_origin(repo: Path) -> Path:
+    """The bare repository that is *repo*'s `origin`; if it has none, a new one beside it, holding its `dev`."""
+    if "origin" in git(repo, "remote").split():
+        return Path(git(repo, "remote", "get-url", "origin").strip())
+    bare = repo.parent / "origin.git"
+    subprocess.run(["git", "init", "--bare", "-q", "--initial-branch=dev", str(bare)], check=True)
+    git(repo, "remote", "add", "origin", str(bare))
+    git(repo, "push", "-q", "origin", "dev")
+    return bare
+
+
 def child_env() -> dict[str, str]:
     """The environment for worker processes: the coordinator package is importable."""
     env = dict(os.environ)

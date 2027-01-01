@@ -51,7 +51,7 @@ Each step is recorded locally before the next one, so an interrupted poll resume
 1. **Record.** The approved title and body, the digest, the role and gates, and the approver and comment go into `intake/issue-<N>.json` in the state directory, before anything else.
 2. **Plan.** The existing `plan` creates feature `issue-<N>` with **one** task `issue-<N>.<role>`, using the existing records, state machine and gates. The task's instructions are the approved Issue text. **No new Issue is created.** The approved Issue is the task's Issue, and the feature has no parent Issue.
 3. **Acknowledge.** One comment (with an operation marker) is posted on the Issue. It says who approved it, the digest, the task, the gates and the branch.
-4. **Activate.** If no other feature is active on the checkout, the oldest planned intake feature is activated: its branch is created from `dev` and the task becomes **Ready**. Otherwise it waits in **Backlog**, because the checkout runs one feature at a time.
+4. **Activate.** If no other feature is active on the checkout, the oldest planned intake feature is activated: its branch is created from the `dev` that is on GitHub at that moment (§10.9) and the task becomes **Ready**. Otherwise it waits in **Backlog**, because the checkout runs one feature at a time.
 5. **Run.** The Worker service runs the Ready task as any other: claim, agent, checkpoint, gates, verification.
 6. **Publish (W4.3.3, only with `github.publish.enabled`; §10).** Once every task is verified: integration, push of the feature branch, ONE Draft PR to `dev`. A person reviews and merges it; the verified merge completes the feature, closes this Issue and moves its card to Done. Nothing merges automatically unless the operator enabled the automatic merge and signed an authorization for this Issue (§16, off by default). With publication off, integration and the PR stay manual, as before.
 
@@ -291,7 +291,17 @@ Fixed, not configurable: Draft PRs only, the feature's base branch as the target
 
 - **Supervised live verification only.** Real adoption (PR #27), automatic integration/push/Draft PR creation (PR #30) and merged-Issue closure (#25, #29) succeeded in W4.3. W4.4 reran 4 transient API/network and 11 publisher recovery test cases, **offline with simulated GitHub failures**, not against a live outage. No unattended 24/7 soak was performed.
 - **Merge commits only.** A squash or rebase merge stops for an operator. There is no command for a manual completion yet, so such a feature stays in review; the operator closes the Issue by hand.
-- **The next feature starts from the local `dev`** unless the automatic merge is enabled (§16.4: then from the `dev` on GitHub). The coordinator fetches `dev` into FETCH_HEAD and the remote-tracking ref only, and never updates the local `dev` branch. Update it before the next feature is activated, or the next branch starts from an older base.
+- **Every feature starts from the `dev` on GitHub, and local work can defer that** (Issue #155). At the activation the coordinator fetches `dev` from `origin` (into FETCH_HEAD and the remote-tracking ref) and creates the feature branch at exactly that commit, the recorded `base_sha`, whether or not the automatic merge is enabled. The checkout's own `dev` may be behind, ahead or diverged: it is neither used nor changed, and nothing has to be pulled after a merge. Local commits stay on it and are not part of the feature. The coordinator never resets, stashes, cleans, rebases or force-updates anything. Instead it defers the activation and tries again at the next poll:
+
+  | Situation | Result |
+  | --- | --- |
+  | The fetch fails (network, GitHub, no `origin`, no such branch there) | Deferred. Neither the local `dev` nor an earlier fetched one is used instead |
+  | A tracked file has an uncommitted change, staged or not | Deferred; commit it elsewhere or undo it |
+  | An untracked or ignored file is in the way of a file of the new base | Deferred; the message names it, the file is unchanged, and the new branch is removed again. Move the file away |
+  | Other untracked or ignored files | They stay, and the feature is activated. Publication still needs a checkout without untracked files (§10.2) |
+  | The branch `feature/issue-<N>` exists already | Deferred until a person has looked at it: the coordinator never takes over or deletes a branch that it did not create in the same step. This also happens when the process was killed in the middle of an activation |
+
+  The reason is in the Worker's log at every poll (`intake: deferred: issue-<N>: activation deferred: …`), in `github intake status`, and once per distinct reason in the events (`intake-activation-deferred`).
 - **Detection delay:** a merge is seen at the next pass (up to `poll_interval_seconds`; the service may be idle longer between cycles).
 - **One shared GitHub identity.** The coordinator pushes, opens the PR and closes the Issue as the same `spyderbg` login an agent can reach under `native-cli`. An agent could therefore also push to the feature branch or edit or merge the PR. A changed head stops completion, and a merge is accepted only with the verified head on `dev`, but nothing stops a merge itself. This is part of the accepted risk in §9.
 - **No CI.** Remote CI is not configured; the PR states it.
@@ -1295,7 +1305,7 @@ GitHub merges a PR once, and only at the pinned head, so a repeated request cann
 
 ### 16.4 Features one after another
 
-While the automatic merge is enabled, a feature starts from the `dev` that is on GitHub at its activation. Otherwise it starts from the checkout's local `dev`, as before; the coordinator never moves that branch, so without this rule every feature after an automatic merge would start from an outdated base and be held.
+A feature starts from the `dev` that is on GitHub at its activation (§10.9). Since Issue #155 this does not depend on the automatic merge. The coordinator never moves the checkout's local `dev`, so without this rule every feature after an automatic merge would start from an outdated base and be held.
 
 ### 16.5 Configuration (`github.merge`)
 

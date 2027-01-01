@@ -49,7 +49,7 @@ from feature_coordinator.runners import FileEdit, RunResult
 from feature_coordinator.service import WorkerService
 from feature_coordinator.statedir import ensure_state_dir
 
-from fc_helpers import git
+from fc_helpers import ensure_origin, git
 from test_fc_autonomy import Clock
 from test_fc_project_sync import CFG, attach, board_of, protected_snapshot, values
 from test_fc_worker_loop import ThreadHandle
@@ -74,6 +74,7 @@ class Rig:  # pylint: disable=too-many-instance-attributes
 
     def __init__(self, repo: Path, state: Path, *, config=None, faults: tuple[str, ...] = ()) -> None:
         self.repo, self.state = repo, state
+        ensure_origin(repo)  # Issue #155: an approved feature always starts from the `dev` on `origin`
         self.config = config or intake_config()
         self.gates = RecordingGates()
         self.runners: dict[str, Any] | None = None  # shared by every coordinator of this rig once set
@@ -599,6 +600,7 @@ def test_a_poll_refuses_to_write_while_the_intake_is_disabled(repo: Path, state_
 
 def test_the_intake_commands(tmp_path: Path, repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
     state = ensure_state_dir(tmp_path / "cli-state")
+    ensure_origin(repo)
     tracker = MockIssueTracker(state / "tracker.json")
     number = tracker.add_foreign_issue(TITLE, (), body=BODY, author="someone").number
     data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))

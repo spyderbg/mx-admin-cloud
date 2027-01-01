@@ -40,8 +40,12 @@ locks, before reading the remote and again right before the push, the remote mus
 configured URL and exactly one effective push URL, both the approved destination: `git push <remote>`
 publishes to EVERY push URL (all `pushurl` values, else all `url` values, after insteadOf/pushInsteadOf
 rewriting). It reads the remote branch first and after, so a repeated or interrupted push is safe.
-`fetch_branch` fetches one branch (merge verification) into FETCH_HEAD; no local branch or working-tree
-file changes.
+`fetch_branch` fetches one branch (merge verification, the base of a new feature) into FETCH_HEAD; no local
+branch or working-tree file changes.
+
+Issue #155: `create_feature_branch` either ends on the new branch or leaves the checkout, its untracked and ignored
+files and the branches as they were. Git refuses a switch that would overwrite an untracked file, and here an
+ignored one too (by default it overwrites those silently); the branch made for the switch is then removed again.
 
 Revalidation of a changed PR head (revalidate.py): `fast_forward_branch` moves the checked-out feature branch
 FORWARD to a fetched commit that contains it (`git merge --ff-only`, hooks off, the repository's own execution
@@ -309,7 +313,8 @@ class GitCoordinator:  # pylint: disable=too-many-public-methods
                                      "to be quiescent; scoped writers are active") from exc
 
     def create_feature_branch(self, branch: str, base_ref: str) -> str:
-        """Create *branch* at *base_ref* and check it out. Returns the base SHA."""
+        """Create *branch* at *base_ref* and check it out. Returns the base SHA. A refused switch leaves no branch
+        and no changed file (module docstring), so the same call can simply be repeated later."""
         project = self._quiescent()
         try:
             with self.locks.git().acquire(timeout=self.lock_timeout):
@@ -319,10 +324,27 @@ class GitCoordinator:  # pylint: disable=too-many-public-methods
                     raise GitOperationError("the shared checkout has uncommitted tracked changes")
                 base_sha = self.rev_parse(base_ref)
                 self._git("branch", "--no-track", branch, base_sha)
-                self._git("switch", "--quiet", branch)
+                try:
+                    self._git("switch", "--quiet", "--no-overwrite-ignore", branch)
+                except BaseException as exc:
+                    left = self._discard_new_branch(branch, base_sha) or "none is left behind"
+                    if not isinstance(exc, GitOperationError):
+                        raise
+                    raise type(exc)(f"cannot switch to the new branch ({left}): {exc}") from exc
                 return base_sha
         finally:
             project.release()
+
+    def _discard_new_branch(self, branch: str, sha: str) -> str:
+        """(Under git.lock) remove the *branch* just created at *sha*, after the switch to it failed: only while it
+        is still at *sha* (compare-and-swap) and not checked out. Returns what is left instead ("": nothing)."""
+        try:
+            if self.current_branch() == branch:
+                return "the checkout is on it all the same: look at it before the next attempt"
+            self._git("update-ref", "-d", f"refs/heads/{branch}", sha)
+            return ""
+        except GitOperationError as exc:
+            return f"the new branch could not be removed again: {exc}"
 
     def switch_branch(self, branch: str) -> None:
         """Check out an existing branch — refused while any scoped writer is active."""
@@ -554,7 +576,8 @@ class GitCoordinator:  # pylint: disable=too-many-public-methods
             project.release()
 
     def fetch_branch(self, branch: str, *, remote: str = "origin", timeout: float = 120.0) -> str:
-        """Fetch *remote*'s refs/heads/<branch> into FETCH_HEAD and return its commit (merge verification)."""
+        """Fetch *remote*'s refs/heads/<branch> into FETCH_HEAD and return its commit (merge verification, the base
+        of a new feature). RemoteUnavailableError when it cannot be fetched: never an older, local commit."""
         if not _BRANCH_RE.fullmatch(branch) or ".." in branch:
             raise GitOperationError(f"invalid branch name {branch!r}")
         with self.locks.git().acquire(timeout=self.lock_timeout):
