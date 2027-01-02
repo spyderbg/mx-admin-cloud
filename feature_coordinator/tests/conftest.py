@@ -9,6 +9,7 @@ remote-Qwen environment variables are removed so nothing can point at a real end
 
 from __future__ import annotations
 
+import shutil
 import sys
 from pathlib import Path
 from typing import Iterator
@@ -84,6 +85,14 @@ def bwrap_ok() -> bool:
 def needs_bwrap(bwrap_ok: bool) -> None:
     if not bwrap_ok:
         pytest.skip("bubblewrap is not usable on this host")
+
+
+@pytest.fixture
+def needs_node() -> None:
+    """The W4 smoke harness (fc_worker_smoke.Harness) needs Node.js: its preflight probes `node`, and its Frontend gate
+    runs the TypeScript utility with it. Without it no session starts, and every check after that would fail."""
+    if not shutil.which("node"):
+        pytest.skip("Node.js is not on PATH: the smoke harness probes it, and its Frontend gate runs with it")
 
 
 @pytest.fixture

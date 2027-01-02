@@ -47,11 +47,9 @@ CLAUDE_ARGS = ["-p", "--output-format", "stream-json", "--verbose", "--restricte
                "--model", "opus"]
 
 
-@pytest.mark.usefixtures("needs_bwrap")  # the tasks' gates run in the existing gate sandbox
+@pytest.mark.usefixtures("needs_bwrap", "needs_node")  # the tasks' gates run in the existing gate sandbox
 def test_rehearsal_runs_the_real_service_path_sequentially_with_a_restart(tmp_path: Path, fake_home: Path) -> None:
     del fake_home
-    if not shutil.which("node"):
-        pytest.skip("the Frontend gate runs the TypeScript utility with node")
     agents = {p: install_fake_agent(tmp_path / "fake-agents", p) for p in ("claude", "codex")}
     for agent in agents.values():
         Path(f"{agent}.json").write_text(json.dumps({"auth": "subscription", "follow_prompt": True, "around": {
@@ -78,7 +76,7 @@ def test_rehearsal_runs_the_real_service_path_sequentially_with_a_restart(tmp_pa
     assert all(g["status"] == "passed" for g in report["gate_probe"].values())  # the gate sandbox works here
 
 
-@pytest.mark.usefixtures("needs_bwrap")
+@pytest.mark.usefixtures("needs_bwrap", "needs_node")
 def test_rehearsal_usage_limit_waits_and_starts_no_further_session(tmp_path: Path, fake_home: Path) -> None:
     """Claude reports a usage limit on Backend's first step: classified as a subscription wait
     (WAITING, no retry), the harness stops the service after the active task, nothing is left.
@@ -121,6 +119,7 @@ def slow_agents(root: Path, seconds: int) -> dict[str, Path]:
     return agents
 
 
+@pytest.mark.usefixtures("needs_node")
 def test_a_harness_error_stops_the_worker_and_still_writes_the_report(tmp_path: Path, fake_home: Path) -> None:
     del fake_home
 
@@ -146,6 +145,7 @@ def test_a_harness_error_stops_the_worker_and_still_writes_the_report(tmp_path: 
     assert cleanup and all(c["ok"] for c in cleanup), cleanup
 
 
+@pytest.mark.usefixtures("needs_node")
 def test_a_dead_service_leaves_its_launch_no_further_session(tmp_path: Path, fake_home: Path) -> None:
     """The service is SIGKILLed while its agent runs (the harness lives): the harness stops supervising
     and closes the session gate, so the orphaned launch cannot start the task's next step."""
@@ -205,6 +205,7 @@ NoHook(Path({workdir!r}), agents, fake=True, die_with_harness=False, session_tim
 """
 
 
+@pytest.mark.usefixtures("needs_node")
 def test_scenario_1_harness_dies_worker_survives_no_new_session(tmp_path: Path, fake_home: Path) -> None:
     """The harness is SIGKILLed while an agent runs; its Worker and launch SURVIVE (the parent-death
     stop is switched off here, so the wrapper's harness check is proven on its own). The running
@@ -249,6 +250,7 @@ def test_scenario_1_harness_dies_worker_survives_no_new_session(tmp_path: Path, 
     assert not StateStore(workdir / "state").list_claims()
 
 
+@pytest.mark.usefixtures("needs_node")
 def test_scenario_2_worker_dies_harness_lives_recovery_needs_authorization(tmp_path: Path, fake_home: Path) -> None:
     """The Worker is SIGKILLed while its agent runs; the harness and the launch SURVIVE. Without any
     revocation by the harness, the wrapper refuses the orphaned launch's next step (its Worker is not
@@ -313,6 +315,7 @@ def test_scenario_2_worker_dies_harness_lives_recovery_needs_authorization(tmp_p
     assert report["tasks"]["states"] == {"backend": "verified", "cli": "verified", "frontend": "verified"}
 
 
+@pytest.mark.usefixtures("needs_node")
 def test_a_killed_harness_never_leaves_a_worker_running(tmp_path: Path, fake_home: Path) -> None:
     """SIGKILL of the harness process while an agent runs: the parent-death signal gives the service
     its graceful stop, the agent is cancelled, no further session starts, nothing is left."""
@@ -406,7 +409,7 @@ def test_preflight_refuses_when_the_gate_sandbox_cannot_run_and_starts_no_sessio
     assert not test_processes(tmp_path)
 
 
-@pytest.mark.usefixtures("needs_bwrap")
+@pytest.mark.usefixtures("needs_bwrap", "needs_node")
 def test_reproduction_gate_sandbox_breaks_after_preflight(tmp_path: Path, fake_home: Path) -> None:
     """The W4.2 Phase B failure path, offline: Backend's two sessions run and are checkpointed, then
     its gate cannot run (bwrap cannot set up its namespace). Recorded with its cause, CRITICAL (no AI
@@ -438,6 +441,48 @@ def test_reproduction_gate_sandbox_breaks_after_preflight(tmp_path: Path, fake_h
     final = [(c["task"], c["step"], c["status"]) for c in report["checkpoints"]]
     assert final == [("backend", "module", "committed"), ("backend", "validation-test", "committed")]
     assert not test_processes(tmp_path)
+
+
+def without_node(folder: Path) -> str:
+    """PATH without Node.js and with every other executable: a directory that has a `node` is replaced by links to all
+    its other files (agent CLIs are often installed beside it)."""
+    path = []
+    for number, entry in enumerate(os.environ["PATH"].split(os.pathsep)):
+        if os.access(Path(entry) / "node", os.X_OK):
+            links = folder / f"path-{number}"
+            links.mkdir(parents=True)
+            for program in Path(entry).iterdir():
+                if program.name != "node":
+                    (links / program.name).symlink_to(program)
+            entry = str(links)
+        path.append(entry)
+    return os.pathsep.join(path)
+
+
+def test_without_node_the_tests_that_need_it_are_skipped_with_that_reason(tmp_path: Path) -> None:
+    """Issue #123: they failed with errors that did not name the cause. Every test that runs the harness's sessions is
+    listed here; the other tests of this module need no Node.js."""
+    need_it = [name for name, test in sorted(globals().items()) if name.startswith("test_") and any(
+        "needs_node" in mark.args for mark in getattr(test, "pytestmark", ()))]
+    assert need_it == sorted([
+        "test_rehearsal_runs_the_real_service_path_sequentially_with_a_restart",
+        "test_rehearsal_usage_limit_waits_and_starts_no_further_session",
+        "test_a_harness_error_stops_the_worker_and_still_writes_the_report",
+        "test_a_dead_service_leaves_its_launch_no_further_session",
+        "test_scenario_1_harness_dies_worker_survives_no_new_session",
+        "test_scenario_2_worker_dies_harness_lives_recovery_needs_authorization",
+        "test_a_killed_harness_never_leaves_a_worker_running",
+        "test_reproduction_gate_sandbox_breaks_after_preflight"])
+    path = without_node(tmp_path)
+    assert shutil.which("node", path=path) is None and shutil.which("git", path=path)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
+    done = subprocess.run([sys.executable, "-B", "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider",
+                           f"--basetemp={tmp_path / 'run'}", *(f"{__file__}::{name}" for name in need_it)],
+                          cwd=REPO_ROOT, env={**env, "PATH": path}, capture_output=True, text=True, timeout=120,
+                          check=False)
+    assert done.returncode == 0 and f"{len(need_it)} skipped" in done.stdout, done.stdout[-3000:] + done.stderr
+    reasons = [line for line in done.stdout.splitlines() if line.startswith("SKIPPED")]
+    assert reasons and all("Node.js is not on PATH" in line for line in reasons), reasons
 
 
 # -- the audit wrapper ---------------------------------------------------------------------------------
