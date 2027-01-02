@@ -910,7 +910,21 @@ def test_the_feature_publisher_rules_are_unchanged_and_there_is_no_other_merge_m
     publisher.authorize_pull_request("feature/x", "dev")
     publisher.create_pull_request("feature/x", "dev", "t", "b")
     assert recorder.calls[-1][2]["draft"] is True and recorder.calls[-1][2]["head"] == "feature/x"
-    assert [name for name in dir(GitHubClient) if "merge" in name.lower()] == ["merge_integration_pull_request"]
+    # Every name of the client that is about merging or marking a PR ready, one by one: another one needs a review.
+    assert [name for name in dir(GitHubClient) if "merg" in name.lower() or "ready" in name.lower()] == [
+        "_feature_merging",                      # W4.6.3 (Issue #53): refuses while github.merge.enabled is false
+        "_send_merge",                           # the one merge request, sent for both merges below
+        "authorize_feature_merge", "mark_feature_pull_request_ready", "merge_feature_pull_request",      # W4.6.3
+        "merge_integration_pull_request",        # W4.7 M5
+    ]
+    assert publisher.settings.publish.enabled and not publisher.settings.merge.enabled
+    sent = list(recorder.calls)
+    for refused in (lambda: publisher.authorize_feature_merge(7, SHA),
+                    lambda: publisher.mark_feature_pull_request_ready(7, "PR_x"),
+                    lambda: publisher.merge_feature_pull_request(7, SHA, permitted=lambda: pytest.fail("asked"))):
+        with pytest.raises(PullRequestPolicyError, match="github.merge.enabled is false"):
+            refused()
+    assert recorder.calls == sent                                  # refused before any request, read or write
     assert not any("merge" in name.lower() for name in dir(publisher) if name.startswith(("pull", "open", "close")))
     assert not stub_boundary["asked"]
 
