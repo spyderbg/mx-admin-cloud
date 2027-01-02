@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -878,8 +879,7 @@ def test_a_failure_right_after_popen_is_settled_before_anything_is_touched(
         else:                                     # its init was found and killed through its verified pidfd
             assert summary["confirmed_terminated"] == 1 and "termination is confirmed" in raised.value.args[0]
             assert sandbox.untouchable() is None
-            pid = pidfile.read_text(encoding="ascii")
-            assert not Path(f"/proc/{pid}").exists() or b"3599.125" not in Path(f"/proc/{pid}/cmdline").read_bytes()
+            assert b"3599.125" not in command_line(int(pidfile.read_text(encoding="ascii")))
     finally:
         kill_launchers(tmp_path)
         kill_synthetic(pidfile, b"3599.125")
@@ -1520,6 +1520,39 @@ def fake_launcher(world: dict[str, Path], mode: str) -> Path:
                                              bwrap=shutil.which("bwrap", path="/usr/bin:/bin")), encoding="utf-8")
     launcher.chmod(0o755)
     return launcher
+
+
+def command_line(pid: int) -> bytes:
+    """The command line of process *pid*, in one read; empty when that process has ended, also during the read. (Asking
+    first whether it exists and reading then fails if it ends in between.)"""
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return b""
+
+
+def test_the_command_line_of_a_process_that_ends_is_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    with subprocess.Popen([sys.executable, "-I", "-S", "-c", "print(flush=True); input()  # 3599.0"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        assert proc.stdout is not None and proc.stdout.readline()      # (right after Popen it may still be empty)
+        assert b"3599.0" in command_line(proc.pid)
+        proc.kill()
+    assert command_line(proc.pid) == b""          # reaped: its entry in /proc is gone
+    gone: list[Path] = []
+
+    def ends_during_the_read(path: Path) -> bytes:
+        gone.append(path)
+        raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH))
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", ends_during_the_read)
+        assert command_line(os.getpid()) == b""
+        assert len(gone) == 1
+
+        def denied(_path: Path) -> bytes:         # any other error says nothing about its end
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+        patch.setattr(Path, "read_bytes", denied)
+        with pytest.raises(PermissionError):
+            command_line(os.getpid())
 
 
 def kill_synthetic(pidfile: Path, marker: bytes) -> None:

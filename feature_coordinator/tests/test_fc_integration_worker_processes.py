@@ -28,14 +28,17 @@ from feature_coordinator.gates import GateContext, GateResult
 from feature_coordinator.integration import JobState
 from feature_coordinator.integration_commands import _resume
 from feature_coordinator.integration_recovery import interruption
+from feature_coordinator.integration_review_process import EMPTY_SCANS, LAUNCHED_MARKER
 from feature_coordinator.integration_slot import execution_owner
 from feature_coordinator.integration_worker import job_lock_busy
 from feature_coordinator.issue_sync import SimulatedCrash
+from feature_coordinator.review_process import REVIEW_TAG_ENV, result_path
+from feature_coordinator.supervisor import tagged_processes
 
 from fc_integration_merge_rig import merge, ready_job
 from fc_integration_rig import OperatorKey, Rig, github_origin, origin
 from fc_integration_worker_rig import Clock, ForkedStages, poll, run_until_quiet, schedule, scheduling, settle, wait_for
-from test_fc_integration_review import X_PY, launchers, rrig, validated_job
+from test_fc_integration_review import X_PY, launchers, of_kind, rrig, validated_job
 from test_fc_integration_validate import FakeGates, inspected, key, rig, seeded, tracker
 from test_fc_integration_worker import approved_job, view_of
 
@@ -231,6 +234,26 @@ def test_a_recovery_killed_before_it_recorded_completion_wrote_nothing_and_is_re
     assert not runner.errors()
 
 
+def reviewing(rig: Rig, job: str) -> None:
+    """Wait until the reviewer process of the job's last attempt has started its CLI (the scripted one: its output file
+    exists). A reviewer that is stopped earlier has made no model request, and its run is `not-started` instead of
+    `cancelled`, which is right, but another case. One that ends by itself before that fails the test."""
+    attempt = of_kind(rig, job, "review-attempt")[-1]
+    started, looks = Path(attempt["run_dir"]) / LAUNCHED_MARKER, 0
+
+    def reached() -> bool:
+        nonlocal looks
+        looks = 0 if tagged_processes(REVIEW_TAG_ENV, attempt["tag"]) else looks + 1
+        assert looks < EMPTY_SCANS, f"the reviewer ended by itself before the test used it: {result_text(attempt)}"
+        return started.exists()
+    wait_for(reached, 60)
+
+
+def result_text(attempt: dict[str, Any]) -> str:
+    path = result_path(attempt["run_dir"])
+    return path.read_text(encoding="utf-8") if path.exists() else "no result"
+
+
 def test_a_reviewer_left_behind_is_stopped_at_its_attempts_deadline_and_the_review_is_repeated_by_m4s_rules(
         rrig: Rig, forked: Any, launchers: Any):
     """The review command that would enforce the attempt's deadline is dead — the Worker enforces it: a hung reviewer
@@ -241,6 +264,7 @@ def test_a_reviewer_left_behind_is_stopped_at_its_attempts_deadline_and_the_revi
     runner.checkpoint["review"] = "after-start"
     assert poll(rrig, runner, clock).started == [job]
     runner.at_checkpoint(job)
+    reviewing(rrig, job)                                            # (the checkpoint comes before the reviewer runs)
     runner.sigkill(job)
     del runner.checkpoint["review"]
     wait_for(lambda: not runner.alive(), 30)

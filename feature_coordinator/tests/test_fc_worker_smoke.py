@@ -33,7 +33,7 @@ from feature_coordinator.launchers import ClaudeCodeLauncher, CodexLauncher
 from feature_coordinator.store import StateStore
 
 from fc_helpers import install_fake_agent
-from fc_worker_smoke import AUDIT_WRAPPER, MAX_SESSIONS, REPO_ROOT, Harness
+from fc_worker_smoke import AUDIT_WRAPPER, FEATURE, MAX_SESSIONS, REPO_ROOT, Harness
 from test_fc_service_process import reap_test_processes  # noqa: F401  pylint: disable=unused-import
 from test_fc_service_process import test_processes
 
@@ -377,6 +377,38 @@ def fake_bwrap(directory: Path, flag: Path | None = None) -> Path:
     return fake
 
 
+HELD_CLI = """#!{python}
+import json, os, sys, time
+if sys.argv[1:] == ["login", "status"]:
+    def read(path):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                return json.load(handle)
+        except (OSError, ValueError):
+            return {{}}
+    deadline = time.monotonic() + 45
+    while read({scheduling!r}).get("attention") and time.monotonic() < deadline \\
+            and not (read({control!r}).get("authorization") or {{}}).get("revoked"):
+        time.sleep(0.02)
+os.execv({real!r}, [{real!r}, *sys.argv[1:]])
+"""
+
+
+def held_cli(real: Path, workdir: Path) -> Path:
+    """*real*, whose login check (the Worker and the audit wrapper ask for it before every session) waits while Backend
+    needs attention and the harness has not withdrawn the Worker's authorization yet. The harness learns of Backend's
+    result from a health report it asks for now and then, and the Worker does not wait for that: without this, a slow
+    look let the next session start first (Issue #136). This keeps that window shut for the test only: the harness
+    itself still has it."""
+    held = workdir.parent / "held-agents" / real.name
+    held.parent.mkdir()
+    held.write_text(HELD_CLI.format(
+        python=sys.executable, real=str(real), control=str(workdir / "audit" / "control.json"),
+        scheduling=str(workdir / "state" / "scheduling" / f"{FEATURE}.backend.json")), encoding="utf-8")
+    held.chmod(0o755)
+    return held
+
+
 class BrokenSandbox(Harness):
     """The services (and the preflight's gate probe) find the fake `bwrap` first on PATH."""
 
@@ -414,9 +446,16 @@ def test_reproduction_gate_sandbox_breaks_after_preflight(tmp_path: Path, fake_h
     """The W4.2 Phase B failure path, offline: Backend's two sessions run and are checkpointed, then
     its gate cannot run (bwrap cannot set up its namespace). Recorded with its cause, CRITICAL (no AI
     redo), the harness stops the Worker, Frontend gets no session (or a visible refusal), CLI never
-    starts; the report names the primary failure and finds NO safety violation."""
+    starts; the report names the primary failure and finds NO safety violation.
+
+    What it proves: the harness notices Backend's critical result and withdraws the authorization, no session starts
+    after that, and the report is right. What it does NOT prove: that no session can start between the result and the
+    withdrawal. `held_cli` holds the next session back for that time; a run of the harness without it, the real-agent
+    smoke test included, has no such hold, and there one more session can start (Issue #165)."""
     del fake_home
-    harness = BrokenSandbox(tmp_path / "w4-smoke", slow_agents(tmp_path, 3), fake=True, echo=lambda _line: None,
+    agents = slow_agents(tmp_path, 3)
+    agents["codex"] = held_cli(agents["codex"], tmp_path / "w4-smoke")  # Frontend's, the next session's
+    harness = BrokenSandbox(tmp_path / "w4-smoke", agents, fake=True, echo=lambda _line: None,
                             session_timeout=120, total_seconds=900, health_interval=0.5)
     harness.fake, harness.flag = fake_bwrap(tmp_path / "fakebin", tmp_path / "broken"), tmp_path / "broken"
     report = harness.run()
