@@ -395,7 +395,8 @@ def held_cli(real: Path, workdir: Path) -> Path:
     """*real*, whose login check (the Worker and the audit wrapper ask for it before every session) waits while Backend
     needs attention and the harness has not withdrawn the Worker's authorization yet. The harness learns of Backend's
     result from a health report it asks for now and then, and the Worker does not wait for that: without this, a slow
-    look let the next session start first (Issue #136)."""
+    look let the next session start first (Issue #136). This keeps that window shut for the test only: the harness
+    itself still has it."""
     held = workdir.parent / "held-agents" / real.name
     held.parent.mkdir()
     held.write_text(HELD_CLI.format(
@@ -442,7 +443,12 @@ def test_reproduction_gate_sandbox_breaks_after_preflight(tmp_path: Path, fake_h
     """The W4.2 Phase B failure path, offline: Backend's two sessions run and are checkpointed, then
     its gate cannot run (bwrap cannot set up its namespace). Recorded with its cause, CRITICAL (no AI
     redo), the harness stops the Worker, Frontend gets no session (or a visible refusal), CLI never
-    starts; the report names the primary failure and finds NO safety violation."""
+    starts; the report names the primary failure and finds NO safety violation.
+
+    What it proves: the harness notices Backend's critical result and withdraws the authorization, no session starts
+    after that, and the report is right. What it does NOT prove: that no session can start between the result and the
+    withdrawal. `held_cli` holds the next session back for that time; a run of the harness without it, the real-agent
+    smoke test included, has no such hold, and there one more session can start (Issue #165)."""
     del fake_home
     agents = slow_agents(tmp_path, 3)
     agents["codex"] = held_cli(agents["codex"], tmp_path / "w4-smoke")  # Frontend's, the next session's

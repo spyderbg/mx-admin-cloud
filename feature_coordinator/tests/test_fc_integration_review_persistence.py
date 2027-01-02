@@ -435,7 +435,11 @@ def test_a_look_of_another_command_does_not_keep_an_attempt_from_being_watched(r
     monkeypatch.setattr(fcntl, "flock", locked)
     command = reviewer(rrig, launcher, stop=within())
     command.process.fault = look
-    assert command.run(job_id, apply=True).outcome == "reviewed" and looks
+    try:
+        assert command.run(job_id, apply=True).outcome == "reviewed" and looks
+    finally:
+        if looks and not refused:                                   # (else the refusal closed it)
+            os.close(looks[0])
     assert refused == [fcntl.LOCK_EX | fcntl.LOCK_NB], "the start never met the look"
 
 
