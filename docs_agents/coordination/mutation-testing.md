@@ -196,7 +196,7 @@ python3 scripts/mutation_strict_compare.py --before RESULTS --after RESULTS --ou
 | Every mutant has the same outcome and the same stable failing tests, compared by identity, not by count | `differences` |
 | No INVALID mutant | `invalid` |
 | No unstable failure in either campaign. Each one is listed with its mutant and its side (`before` or `after`), also when both campaigns have the same one | `unstable` |
-| Every killed mutant's record shows its unstable failures: the list is there, and it agrees with the failed counts of both runs. Missing or contradictory evidence is never read as "none" | `incomplete_evidence` |
+| Every killed mutant's record shows its unstable failures: the list is there, and it agrees with the failed counts of both runs. Every recorded failure is a test of the mutant's baseline. Missing, malformed or contradictory evidence is never read as "none" | `incomplete_evidence` |
 
 An unstable failure does not make the stable sets differ, and it does not change the kill. It means that "the same tests fail" is not established for that mutant. Whether that is acceptable is the reviewer's decision, recorded as an explicit exception; the tool has no option for it.
 

@@ -38,28 +38,89 @@ def _identities(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(v, str) for v in value) and len(set(value)) == len(value)
 
 
-def evidence_gap(mutant: dict[str, Any]) -> str | None:
-    """Why the record of a killed mutant does not show which tests failed in one run only (None: it does). The list
-    alone is not trusted: it has to agree with the failures that were counted in each of the two runs."""
+def _baseline(result: dict[str, Any], mutant: dict[str, Any]) -> frozenset[str] | None:
+    """The tests that the baselines of the mutant's selection executed (None: the results do not show them).
+    `compare` has checked that the baselines of one selection agree, but not what their entries are, and it takes
+    results without selections."""
+    selections, runs = result.get("selections"), result.get("baseline_before")
+    if not isinstance(selections, dict) or not isinstance(runs, list):
+        return None
+    labels = [label for label, suites in selections.items() if set(suites) == set(mutant["suites"])]
+    lists = [run.get("tests") for run in runs if isinstance(run, dict) and run.get("selection") in labels]
+    return frozenset(lists[0]) if len(labels) == 1 and lists and all(_identities(tests) for tests in lists) else None
+
+
+def _failed(mutant: dict[str, Any], kind: str) -> int | None:
+    """The failed tests counted in the mutant's one run *kind* (None: there is no such run, or no valid count)."""
+    runs = mutant.get("runs")
+    if not isinstance(runs, list) or not all(isinstance(run, dict) for run in runs):
+        return None
+    found = [run for run in runs if run.get("kind") == kind]
+    value: Any = found[0] if len(found) == 1 else None
+    for key in ("report", "counts", "failed"):
+        value = value.get(key) if isinstance(value, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def evidence_gap(mutant: dict[str, Any], baseline: frozenset[str] | None) -> str | None:
+    """Why the record of an active mutant is no evidence of which tests failed (None: it is). Its lists have to be
+    lists of tests of its baseline; for a killed mutant they have to agree with its runs too."""
+    killed = mutant.get("outcome") == "KILLED"
     stable, unstable = mutant.get("failing_tests"), mutant.get("unstable_failures")
-    if not _identities(stable) or not _identities(unstable):
-        return "no list of the tests that failed in one run only" if unstable is None else "a malformed list of tests"
+    if killed and unstable is None:
+        return "no list of the tests that failed in one run only"
+    if not all(_identities(tests) or (tests is None and not killed) for tests in (stable, unstable)):
+        return "a malformed list of tests"
+    if baseline is None:
+        return "no valid list of the tests of its baseline"
+    unknown = sorted({*(stable or ()), *(unstable or ())} - baseline)
+    if unknown:
+        return f"failed tests that are not in its baseline: {unknown[:5]} ({len(unknown)})"
+    if killed:
+        return _contradiction(mutant, stable, unstable)
+    return "it is not killed, but has tests that failed in both runs" if stable else None
+
+
+def _contradiction(mutant: dict[str, Any], stable: list[str], unstable: list[str]) -> str | None:
+    """Why the lists of a killed mutant do not agree with the failures counted in each of its two runs (None: they
+    do). The lists alone are not trusted."""
     counts = []
     for kind in REPEATED:
-        runs = [r for r in mutant.get("runs") or () if isinstance(r, dict) and r.get("kind") == kind]
-        failed = ((runs[0].get("report") or {}).get("counts") or {}).get("failed") if len(runs) == 1 else None
-        if not isinstance(failed, int):
-            return f"no count of the failed tests of its run {kind!r}"
+        failed = _failed(mutant, kind)
+        if failed is None:
+            return f"no valid count of the failed tests of its run {kind!r}"
         counts.append(failed)
     if set(stable) & set(unstable) or min(counts) < len(stable) or sum(counts) != 2 * len(stable) + len(unstable):
         return f"its lists ({len(stable)} in both runs, {len(unstable)} in one) contradict its runs' counts {counts}"
     return None
 
 
+def _difference(was: dict[str, Any], now: dict[str, Any]) -> dict[str, Any] | None:
+    """How a mutant's outcome and stable failing tests differ (None: not at all). A malformed list cannot be compared;
+    it is incomplete evidence, and only the outcomes are compared then."""
+    lists = [m.get("failing_tests") or [] for m in (was, now)]
+    old, new = (set(tests) for tests in lists) if all(_identities(tests) for tests in lists) else (set(), set())
+    if was.get("outcome") == now.get("outcome") and old == new:
+        return None
+    return {"id": was["id"], "outcome": [was.get("outcome"), now.get("outcome")],
+            "failing_before_only": sorted(old - new), "failing_after_only": sorted(new - old)}
+
+
+def _compare(before: dict[str, Any], after: dict[str, Any],
+             inventories: tuple[bytes | None, bytes | None]) -> dict[str, Any]:
+    """The harness's `compare`. It expects lists of strings where the results name suites and tests; results in which it
+    meets something else are a problem of the results, not a crash."""
+    try:
+        return mh.compare(before, after, inventories)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        return {"schema": mh.COMPARISON_SCHEMA, "passed": False,
+                "problems": [f"malformed results, `compare` cannot read them: {type(exc).__name__}: {exc}"]}
+
+
 def compare_strict(before: dict[str, Any], after: dict[str, Any],
                    inventories: tuple[bytes | None, bytes | None] = (None, None)) -> dict[str, Any]:
     """The report. It passes only when `compare` passes and nothing at all is found here."""
-    base = mh.compare(before, after, inventories)
+    base = _compare(before, after, inventories)
     report: dict[str, Any] = {"schema": SCHEMA, "passed": False, "comparison": base, "evaluated": not base["problems"],
                               "other_changes": [], "definition_changes": [], "differences": [], "invalid": [],
                               "unstable": [], "incomplete_evidence": []}
@@ -72,20 +133,19 @@ def compare_strict(before: dict[str, Any], after: dict[str, Any],
         changed = [key for key in DEFINITION if was.get(key) != now.get(key)]
         if changed:
             report["definition_changes"].append({"id": mutant_id, "changed": changed})
-        failing = [set(m.get("failing_tests") or ()) for m in (was, now)]
-        if was.get("outcome") != now.get("outcome") or failing[0] != failing[1]:
-            report["differences"].append({"id": mutant_id, "outcome": [was.get("outcome"), now.get("outcome")],
-                                          "failing_before_only": sorted(failing[0] - failing[1]),
-                                          "failing_after_only": sorted(failing[1] - failing[0])})
-    for side, mutants in sides.items():
+        difference = _difference(was, now)
+        if difference:
+            report["differences"].append(difference)
+    for (side, mutants), result in zip(sides.items(), (before, after)):
         for mutant_id, mutant in sorted(mutants.items()):
             if mutant.get("outcome") == "INVALID":
                 report["invalid"].append({"id": mutant_id, "side": side})
-            if mutant.get("outcome") != "KILLED":
+            if mutant["status"] != "active":          # not run: no outcome (`compare` checks that)
                 continue
-            if mutant.get("unstable_failures") and _identities(mutant["unstable_failures"]):
-                report["unstable"].append({"id": mutant_id, "side": side, "tests": mutant["unstable_failures"]})
-            gap = evidence_gap(mutant)
+            unstable = mutant.get("unstable_failures")
+            if mutant["outcome"] == "KILLED" and unstable and _identities(unstable):
+                report["unstable"].append({"id": mutant_id, "side": side, "tests": unstable})
+            gap = evidence_gap(mutant, _baseline(result, mutant))
             if gap:
                 report["incomplete_evidence"].append({"id": mutant_id, "side": side, "reason": gap})
     report["passed"] = base["passed"] and not any(report[key] for key in (
@@ -100,6 +160,7 @@ def _read(value: str, option: str) -> tuple[dict[str, Any], bytes | None]:
         result, sibling = json.loads(path.read_text(encoding="utf-8")), path.parent / "inventory.json"
         if not isinstance(result, dict):
             raise ValueError("not a JSON object")
+        json.dumps(result, ensure_ascii=False).encode("utf-8")       # a lone surrogate could not be reported
         return result, sibling.read_bytes() if sibling.is_file() else None
     except (OSError, ValueError) as exc:
         raise mh.HarnessError(f"unreadable results: {exc}", mh.EXIT_USAGE) from exc
