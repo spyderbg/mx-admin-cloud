@@ -174,6 +174,38 @@ INCONCLUSIVE mutants (skips, errors, failures that do not repeat or that persist
 
 The comparison lists the problems, missing, added, retargeted (with their kind, reason and approval) and unexplained or unapproved changes, status changes, added and removed suites, added and lost tests, added and removed exclusions, the unapproved reductions, the lost kills, and the kills accounted for by supersession or retirement. Its exit status is 0 only when both results are consistent, the inventories are equivalent, coverage is preserved and the kill set is preserved.
 
+`compare` does not look at which tests killed a mutant. When that must not change either, use the strict comparison.
+
+### Strict comparison
+
+For a change that must leave every mutant's result as it was (Issue #129):
+
+```text
+python3 scripts/mutation_strict_compare.py --before RESULTS --after RESULTS --out FILE
+```
+
+**What the harness records.** A kill candidate's tests run twice with the mutation. The summary of a killed mutant states four numbers, on the console and in `report.md`: `14 tests failed in both runs with the mutant (first run 15, second run 14, in one run only 1)`. `results.json` holds the identities: `failing_tests` (*stable*: failed in both runs) and `unstable_failures` (failed in one run only), and the failed count of each run in `runs`. Only stable failures make a kill.
+
+**Policy.** The strict comparison passes (exit 0) only when all of this holds:
+
+| Requirement | Finding in the report |
+| --- | --- |
+| `compare` (above) passes; the strict comparison contains it and does not change it | `comparison` |
+| No change that `compare` accepts and only reports: status, suites, executed tests, exclusions | `other_changes` |
+| Every mutant has the same target, replacement, suites and rationale (the file may change, declared by `retargets.from`) | `definition_changes` |
+| Every mutant has the same outcome and the same stable failing tests, compared by identity, not by count | `differences` |
+| No INVALID mutant | `invalid` |
+| No unstable failure in either campaign. Each one is listed with its mutant and its side (`before` or `after`), also when both campaigns have the same one | `unstable` |
+| Every killed mutant's record shows its unstable failures: the list is there, and it agrees with the failed counts of both runs. Every recorded failure is a test of the mutant's baseline. Missing, malformed or contradictory evidence is never read as "none" | `incomplete_evidence` |
+
+An unstable failure does not make the stable sets differ, and it does not change the kill. It means that "the same tests fail" is not established for that mutant. Whether that is acceptable is the reviewer's decision, recorded as an explicit exception; the tool has no option for it.
+
+**Limits.**
+
+- Two runs show only the instability that happened in them. A test that fails most of the time can fail in both runs, and it then counts as stable. Passing is no proof of determinism.
+- A surviving mutant's tests run once, so nothing is known about their stability.
+- The policy applies to comparisons made with this tool. Earlier campaigns and their comparisons stay as they were recorded. PH-NEG-1 of F6 (Issue #112) did not pass the strict identity comparison; it was accepted by an exception recorded on PR #127, and that stays so. Under this policy it has the unstable failures as a further finding.
+
 ### Evidence (rule 8, MC6)
 
 The evidence directory holds `results.json` (deterministic: sorted keys; configuration, toolchain, host mechanisms, selections and commands, the inventory's hash and text, preflight verdicts, baselines with their test identities, every mutant's runs, outcome, execution and restoration, counts per outcome and per infrastructure class, kill set, survivors, the first failure, the interrupted and not-executed mutants, the launched and confirmed-terminated sandboxes, the copies' restoration), `timing.json`, `report.md`, the inventory, the copy manifest, both fingerprints of the original repository, the preflight details per worker, and per mutant `mutation.diff` plus one directory per run (`1-import`, `2-tests`, `3-repeat-tests`, `4-restored-tests`; `1-collect` and `2-tests` per baseline selection) with the command, the environment, the sandbox command line, stdout, stderr, bubblewrap's status, the confirmation, whether the run was aborted and its termination confirmed, the containment check, the JUnit report or collection record as read, and the file system changes. Keep it with the PR, not in the repository.

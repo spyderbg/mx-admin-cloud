@@ -2125,8 +2125,10 @@ def _repeat(worker: Worker, mutant: Mutant, expected: dict[str, str], where: Pat
     stable = tuple(sorted(set(first.failing) & set(again.failing)))
     if again.outcome != "KILL-CANDIDATE" or not stable:
         return Verdict("INCONCLUSIVE", f"the failure did not repeat with the mutant ({again.outcome}: {again.detail})")
-    result["unstable_failures"] = sorted(set(first.failing) ^ set(again.failing))
-    return Verdict("KILL-CANDIDATE", f"{len(stable)} tests failed in both runs with the mutant", failing=stable)
+    unstable = result["unstable_failures"] = sorted(set(first.failing) ^ set(again.failing))
+    return Verdict("KILL-CANDIDATE", f"{len(stable)} tests failed in both runs with the mutant (first run "
+                                     f"{len(first.failing)}, second run {len(again.failing)}, in one run only "
+                                     f"{len(unstable)})", failing=stable)
 
 
 def _restore(worker: Worker, mutant: Mutant, original: bytes, mutated: dict[str, str]) -> str:
@@ -2542,7 +2544,6 @@ class Campaign:  # pylint: disable=too-many-instance-attributes
             status = EXIT_FAILED
         return status
 
-
     def _quarantine_record(self) -> None:
         """R5: quarantined scratch directories with their reasons in the results and in QUARANTINE.md (in the evidence,
         never the scratch directory); the operator's procedure: mutation-testing.md, "Quarantine"."""
@@ -2607,7 +2608,9 @@ def render_report(record: dict[str, Any]) -> str:
         lines += [f"Survivors: equivalent {record['survivors']['equivalent']}, "
                   f"undispositioned {record['survivors']['undispositioned']}"]
     if record.get("mutants"):
-        lines += ["", "## Mutants", "", "| id | outcome | class | detail |", "|---|---|---|---|"]
+        flaky = [f"{m['id']} ({len(m['unstable_failures'])})" for m in record["mutants"] if m.get("unstable_failures")]
+        lines += ["", "## Mutants", "", f"With tests that failed in one run only: {', '.join(flaky) or 'none'}", "",
+                  "| id | outcome | class | detail |", "|---|---|---|---|"]
         lines += [f"| {m['id']} | {m.get('outcome') or m.get('execution') or m['status']} | "
                   f"{m.get('infrastructure_class') or ''} | "
                   f"{(m.get('detail') or m.get('reason') or '').replace('|', '/')[:200]} |" for m in record["mutants"]]

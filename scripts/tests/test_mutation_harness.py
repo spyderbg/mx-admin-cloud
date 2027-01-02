@@ -505,6 +505,38 @@ def test_classify_needs_the_restored_copy_to_pass_again() -> None:
 # -- test identities (R4) ---------------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("second, stable, unstable, counts", [
+    ({"a", "b"}, ("a", "b"), [],
+     "2 tests failed in both runs with the mutant (first run 2, second run 2, in one run only 0)"),
+    ({"b"}, ("b",), ["a"],
+     "1 tests failed in both runs with the mutant (first run 2, second run 1, in one run only 1)"),
+    ({"b", "c"}, ("b",), ["a", "c"],
+     "1 tests failed in both runs with the mutant (first run 2, second run 2, in one run only 2)"),
+])
+def test_the_summary_of_a_kill_states_both_runs_and_what_differs_between_them(
+        tmp_path: Path, second: set[str], stable: tuple[str, ...], unstable: list[str], counts: str) -> None:
+    """Issue #129: equal totals do not hide that other tests failed."""
+    def run(failed: set[str]) -> mh.RunRecord:
+        return make_run(tmp_path, 1, [(t, "failed" if t in failed else "passed") for t in "abcd"])
+
+    def names(tests: Any) -> list[str]:
+        return [f"tests.test_calc::{t}" for t in tests]
+    expected = frozenset(names("abcd"))
+    worker: Any = SimpleNamespace(execute=lambda *_args: run(second), pytest_argv=list,
+                                  campaign=SimpleNamespace(expected={("tests/test_calc.py",): expected}))
+    mutated: Any = SimpleNamespace(selection=("tests/test_calc.py",))
+    result: dict[str, Any] = {"runs": []}
+    first = mh.judge(run({"a", "b"}), expected)
+    verdict = mh._repeat(worker, mutated, {}, tmp_path, result, first)  # pylint: disable=protected-access
+    assert (verdict.outcome, list(verdict.failing), verdict.detail) == ("KILL-CANDIDATE", names(stable), counts)
+    assert result["unstable_failures"] == names(unstable)
+    outcome, _, detail = mh.classify(verdict, mh.Verdict("SURVIVED", ""))
+    assert outcome == "KILLED" and detail.startswith(counts)           # the first 150 characters reach the console
+    report = mh.render_report({"mutants": [{"id": "M", "outcome": outcome, "detail": detail, **result}]})
+    assert counts in report
+    assert "failed in one run only: " + (f"M ({len(unstable)})" if unstable else "none") + "\n" in report
+
+
 def test_collected_and_executed_tests_must_be_the_same_tests_not_just_as_many() -> None:
     collected = [["tests/test_m.py::test_a", "tests.test_m::test_a"],
                  ["tests/test_m.py::test_c", "tests.test_m::test_c"]]
@@ -1202,6 +1234,9 @@ def test_one_campaign_classifies_every_outcome_that_lets_it_continue(world: dict
     outcomes = {key: (m["outcome"], m.get("infrastructure_class")) for key, m in by_id(found).items()}
     assert outcomes == EXPECTED
     assert status == mh.EXIT_UNRESOLVED and not found["acceptable_as_evidence"] and "first_failure" not in found
+    killed, failed = by_id(found)["KILL"], len(by_id(found)["KILL"]["failing_tests"])
+    assert killed["unstable_failures"] == [] and f"(first run {failed}, second run {failed}, in one run only 0)" in \
+        (evidence / "report.md").read_text(encoding="utf-8")
     assert found["kill_set"] == ["KILL", "KILL-DUP"] and found["not_executed"] == found["interrupted"] == []
     assert found["survivors"] == {"equivalent": ["EQUIV"], "undispositioned": ["DAEMON", "ESCAPE-LINKS", "SURVIVE"]}
     for pid in (name for name in os.listdir("/proc") if name.isdigit()):   # the detached process died with its sandbox
