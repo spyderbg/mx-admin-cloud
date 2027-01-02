@@ -11,6 +11,7 @@ Git ref, object, index or working-tree file changes — in the checkout or in it
 
 from __future__ import annotations
 
+import ast
 import concurrent.futures
 import dataclasses
 import hashlib
@@ -24,7 +25,7 @@ from typing import Any
 import pytest
 import yaml
 
-from feature_coordinator import integration_intake
+from feature_coordinator import integration_intake, integration_objects
 from feature_coordinator.cli import EXAMPLE_CONFIG, build_parser
 from feature_coordinator.cli import main as cli_main
 from feature_coordinator.commands import cmd_integrate
@@ -40,7 +41,7 @@ from feature_coordinator.issue_sync import SimulatedCrash
 from feature_coordinator.issues import MockIssueTracker
 from feature_coordinator.store import StateStore
 
-from fc_helpers import git, run_py
+from fc_helpers import REPO_ROOT, git, run_py
 
 REPOSITORY = default_config().github.repository  # spyderbg/mx-admin-cloud
 KNOWN = DEMO_AUTHOR[1]
@@ -807,6 +808,47 @@ def never_accepted(rig: Rig, request: IntakeRequest) -> Any:
     return report
 
 
+# -- the names of Git objects come from integration_objects (Issue #132) ------------------------------------
+
+OBJECT_NAMES = {"MAX_COMMIT_OBJECT", "CommitObject", "HistoryRefused", "HistoryUnverifiable", "Identity",
+                "ObjectMissing", "_CommitReader", "commit_object_sha", "object_sha", "parse_commit"}
+
+
+def reached_through_the_intake(text: str) -> list[str]:
+    """The names of OBJECT_NAMES (or `*`) that a module takes from integration_intake instead."""
+    found = []
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[-1] == "integration_intake":
+            found += [alias.name for alias in node.names if alias.name in OBJECT_NAMES | {"*"}]
+        elif isinstance(node, ast.Attribute) and node.attr in OBJECT_NAMES \
+                and ast.unparse(node.value).rsplit(".", maxsplit=1)[-1] == "integration_intake":
+            found.append(node.attr)
+    return found
+
+
+def test_the_intake_forwards_no_name_of_the_git_objects():
+    own = {name for name in OBJECT_NAMES if hasattr(integration_intake, name)}
+    assert own == {"CommitObject", "HistoryRefused", "HistoryUnverifiable", "ObjectMissing", "_CommitReader"}  # it uses
+    assert not OBJECT_NAMES & set(integration_intake.__all__)
+    assert all(hasattr(integration_intake, name) for name in integration_intake.__all__)
+    files = sorted((REPO_ROOT / "feature_coordinator").rglob("*.py"))
+    assert len(files) > 200
+    assert {path.name: found for path in files
+            if (found := reached_through_the_intake(path.read_text(encoding="utf-8")))} == {}
+
+
+@pytest.mark.parametrize("text, found", [
+    ("from .integration_intake import MAX_LISTED, HistoryRefused", ["HistoryRefused"]),
+    ("def late():\n    from feature_coordinator.integration_intake import *", ["*"]),
+    ("from feature_coordinator import integration_intake\nintegration_intake.parse_commit", ["parse_commit"]),
+    ("import feature_coordinator.integration_intake\nfeature_coordinator.integration_intake.object_sha",
+     ["object_sha"]),
+    ("from .integration_intake import ReadOnlyGit\nfrom .integration_objects import HistoryRefused", []),
+])
+def test_a_name_taken_from_the_intake_is_found(text: str, found: list[str]):
+    assert reached_through_the_intake(text) == found
+
+
 # -- finding 1: identities are parsed from raw, hash-verified commit objects ---------------------------------
 
 def body(*, author: bytes = KNOWN_IDENT, committer: bytes = KNOWN_IDENT, extra: bytes = b"",
@@ -820,14 +862,14 @@ def body(*, author: bytes = KNOWN_IDENT, committer: bytes = KNOWN_IDENT, extra: 
 def test_parse_commit_reads_the_standard_form_and_its_extra_headers():
     signed = body(extra=b"encoding ISO-8859-1\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP"
                         b" SIGNATURE-----\nmergetag object " + b"c" * 40 + b"\n type commit\n")
-    commit = integration_intake.parse_commit("d" * 40, signed)
+    commit = integration_objects.parse_commit("d" * 40, signed)
     assert commit.parents == ("b" * 40,) and commit.tree == "a" * 40
     assert commit.author.email == KNOWN and commit.author.name == DEMO_AUTHOR[0] and commit.author.time == 1700000000
-    merge = integration_intake.parse_commit("d" * 40, body(parents=("b" * 40, "c" * 40)))
+    merge = integration_objects.parse_commit("d" * 40, body(parents=("b" * 40, "c" * 40)))
     assert merge.parents == ("b" * 40, "c" * 40)
-    root = integration_intake.parse_commit("d" * 40, body(parents=()))
+    root = integration_objects.parse_commit("d" * 40, body(parents=()))
     assert not root.parents
-    printable = integration_intake.parse_commit("d" * 40, body(author=ident("O'Brien | Ünïcødé; \"x\", %x1f", KNOWN)))
+    printable = integration_objects.parse_commit("d" * 40, body(author=ident("O'Brien | Ünïcødé; \"x\", %x1f", KNOWN)))
     assert printable.author.name == "O'Brien | Ünïcødé; \"x\", %x1f"
 
 
@@ -862,21 +904,21 @@ def test_parse_commit_reads_the_standard_form_and_its_extra_headers():
         "bad-extra-key", "duplicate-parent", "parent-before-tree", "bad-parent", "author-after-committer",
         "no-committer", "no-blank-line", "nul-in-header"])
 def test_parse_commit_refuses_every_malformed_record(raw: bytes, match: str):
-    with pytest.raises(integration_intake.HistoryRefused, match=match):
-        integration_intake.parse_commit("d" * 40, raw)
+    with pytest.raises(integration_objects.HistoryRefused, match=match):
+        integration_objects.parse_commit("d" * 40, raw)
 
 
 def test_base_commits_are_read_leniently_but_never_structurally_malformed():
-    odd = integration_intake.parse_commit("d" * 40, body(author=b"svn-import <> 0"), strict=False)
+    odd = integration_objects.parse_commit("d" * 40, body(author=b"svn-import <> 0"), strict=False)
     assert odd.parents == ("b" * 40,)  # identities are not checked on the base side
-    with pytest.raises(integration_intake.HistoryUnverifiable, match="first header line"):
-        integration_intake.parse_commit("d" * 40, body(header=b"parent " + b"b" * 40), strict=False)
+    with pytest.raises(integration_objects.HistoryUnverifiable, match="first header line"):
+        integration_objects.parse_commit("d" * 40, body(header=b"parent " + b"b" * 40), strict=False)
 
 
 def test_kelvin_sign_is_not_folded_into_a_known_ascii_address():
-    commit = integration_intake.parse_commit("d" * 40, body(author=ident("K", "\u212aate@example.invalid")))
+    commit = integration_objects.parse_commit("d" * 40, body(author=ident("K", "\u212aate@example.invalid")))
     assert commit.author.key == "\u212aate@example.invalid" != "kate@example.invalid"
-    assert integration_intake.parse_commit("d" * 40, body(author=ident("K", "Kate@Example.INVALID"))).author.key \
+    assert integration_objects.parse_commit("d" * 40, body(author=ident("K", "Kate@Example.INVALID"))).author.key \
         == "kate@example.invalid"
 
 
@@ -970,8 +1012,8 @@ def test_unexpected_rev_list_output_defers(rig: Rig, repo: Path, monkeypatch: py
     ("exec sleep 30", "did not finish in time"),
 ], ids=["garbage", "truncated", "not-a-commit", "hash-mismatch", "missing", "timeout"])
 def test_the_commit_reader_fails_closed_on_any_unexpected_answer(script: str, match: str):
-    reader = integration_intake._CommitReader(["sh", "-c", script], dict(os.environ), timeout=1.0)
-    with reader, pytest.raises(integration_intake.HistoryUnverifiable, match=match):
+    reader = integration_objects._CommitReader(["sh", "-c", script], dict(os.environ), timeout=1.0)
+    with reader, pytest.raises(integration_objects.HistoryUnverifiable, match=match):
         reader.read("a" * 40, strict=True)
 
 
@@ -1016,14 +1058,14 @@ def test_a_missing_base_side_ancestor_is_never_taken_as_proof(rig: Rig, repo: Pa
     commit_on(repo, "dev", "base-2", push=False)
     git(repo, "push", "-q", "origin", "dev")
     tip = commit_on(repo, BRANCH, "feature", start=fork)
-    real = integration_intake._CommitReader.read
+    real = integration_objects._CommitReader.read
 
     def missing_middle(self: Any, sha: str, *, strict: bool):
         if sha == middle:
-            raise integration_intake.HistoryUnverifiable(f"commit {sha[:12]} is not present in this checkout")
+            raise integration_objects.HistoryUnverifiable(f"commit {sha[:12]} is not present in this checkout")
         return real(self, sha, strict=strict)
 
-    monkeypatch.setattr(integration_intake._CommitReader, "read", missing_middle)
+    monkeypatch.setattr(integration_objects._CommitReader, "read", missing_middle)
     report = never_accepted(rig, req(repo, tip))
     assert report.outcome == "deferred" and middle[:12] in report.deferred
 
@@ -1066,7 +1108,7 @@ def test_a_graft_that_git_honoured_would_be_caught_by_the_parent_check(rig: Rig,
     # query runs in a private repository — so the graft is forced on through GIT_GRAFT_FILE instead.)
     env = {**integration_intake.LOCAL_GIT_ENV, "GIT_GRAFT_FILE": str(repo / ".git" / "info" / "grafts")}
     monkeypatch.setattr(integration_intake, "LOCAL_GIT_ENV", env)
-    with pytest.raises(integration_intake.HistoryUnverifiable, match="Git lists the parents"):
+    with pytest.raises(integration_objects.HistoryUnverifiable, match="Git lists the parents"):
         rig.git.verified_range(head(repo), tip)
 
 

@@ -95,7 +95,8 @@ from .integration_github import (
     fetch_pull,
     recorded_pr_changes,
 )
-from .integration_intake import MAX_LISTED, HistoryRefused, HistoryUnverifiable, ReadOnlyGit, VerifiedRange
+from .integration_intake import MAX_LISTED, ReadOnlyGit, VerifiedRange
+from .integration_objects import HistoryRefused, HistoryUnverifiable
 from .integration_paths import ClassifiedPaths, PathChange, changed_paths, classify_paths
 from .issues import PullRequest
 from .locks import FileLock

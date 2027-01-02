@@ -75,27 +75,15 @@ from .integration_schema import (
     clean_text,
 )
 from .integration_isolation import IsolatedRepository, assert_no_execution_config_strict, isolated_remote_head
-from .integration_objects import (  # re-exported: M1's names stay available here
-    MAX_COMMIT_OBJECT,
-    CommitObject,
-    HistoryRefused,
-    HistoryUnverifiable,
-    Identity,
-    ObjectMissing,
-    _CommitReader,
-    commit_object_sha,
-    object_sha,
-    parse_commit,
-)
+from .integration_objects import CommitObject, HistoryRefused, HistoryUnverifiable, ObjectMissing, _CommitReader
 from .locks import LockSet
 from .model import utc_now
 from .publish import github_repository_of
 
-__all__ = [  # the public names, including those re-exported from integration_objects (M1 imports them from here)
-    "CheckResult", "CommitObject", "HistoryRefused", "HistoryUnverifiable", "Identity", "IntakeReport",
-    "IntegrationIntake", "LOCAL_GIT_ARGS", "LOCAL_GIT_ENV", "MAX_BASE_WALK", "MAX_COMMIT_OBJECT", "MAX_INTAKE_COMMITS",
-    "MAX_LISTED", "NO_GRAFT_FILE", "ObjectMissing", "READ_ONLY_SUBCOMMANDS", "ReadOnlyGit", "VerifiedRange",
-    "check_actor", "commit_object_sha", "lazy_fetch_switch_supported", "object_sha", "parse_commit",
+__all__ = [  # this module's public names (the names of Git objects: integration_objects.py)
+    "CheckResult", "IntakeReport", "IntegrationIntake", "LOCAL_GIT_ARGS", "LOCAL_GIT_ENV", "MAX_BASE_WALK",
+    "MAX_INTAKE_COMMITS", "MAX_LISTED", "NO_GRAFT_FILE", "READ_ONLY_SUBCOMMANDS", "ReadOnlyGit", "VerifiedRange",
+    "check_actor", "lazy_fetch_switch_supported",
 ]
 
 MAX_INTAKE_COMMITS = 2000      # a larger range is refused (split the source), never truncated (design §6.3)

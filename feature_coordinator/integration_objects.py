@@ -2,9 +2,9 @@
 `git cat-file --batch` reader that recomputes every object's SHA-1 (Codex review of M1, findings 1–2).
 
 Moved out of integration_intake.py unchanged (M2 only added ObjectMissing and the generic read_object, which trees and
-blobs use exactly like commits, integration_paths.py); integration_intake re-exports every name, so existing imports
-and the M1 tests are unaffected. The reader is started by ReadOnlyGit in its private repository
-(integration_isolation.py), never with the checkout as the repository.
+blobs use exactly like commits, integration_paths.py). Every consumer imports these names from here (Issue #132). The
+reader is started by ReadOnlyGit in its private repository (integration_isolation.py), never with the checkout as the
+repository.
 """
 
 from __future__ import annotations
