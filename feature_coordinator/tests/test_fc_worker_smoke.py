@@ -47,7 +47,7 @@ CLAUDE_ARGS = ["-p", "--output-format", "stream-json", "--verbose", "--restricte
                "--model", "opus"]
 
 
-@pytest.mark.usefixtures("needs_bwrap", "needs_node")  # the tasks' gates run in the existing gate sandbox
+@pytest.mark.usefixtures("needs_node", "needs_bwrap")  # the tasks' gates run in the existing gate sandbox
 def test_rehearsal_runs_the_real_service_path_sequentially_with_a_restart(tmp_path: Path, fake_home: Path) -> None:
     del fake_home
     agents = {p: install_fake_agent(tmp_path / "fake-agents", p) for p in ("claude", "codex")}
@@ -76,7 +76,7 @@ def test_rehearsal_runs_the_real_service_path_sequentially_with_a_restart(tmp_pa
     assert all(g["status"] == "passed" for g in report["gate_probe"].values())  # the gate sandbox works here
 
 
-@pytest.mark.usefixtures("needs_bwrap", "needs_node")
+@pytest.mark.usefixtures("needs_node", "needs_bwrap")
 def test_rehearsal_usage_limit_waits_and_starts_no_further_session(tmp_path: Path, fake_home: Path) -> None:
     """Claude reports a usage limit on Backend's first step: classified as a subscription wait
     (WAITING, no retry), the harness stops the service after the active task, nothing is left.
@@ -409,7 +409,7 @@ def test_preflight_refuses_when_the_gate_sandbox_cannot_run_and_starts_no_sessio
     assert not test_processes(tmp_path)
 
 
-@pytest.mark.usefixtures("needs_bwrap", "needs_node")
+@pytest.mark.usefixtures("needs_node", "needs_bwrap")
 def test_reproduction_gate_sandbox_breaks_after_preflight(tmp_path: Path, fake_home: Path) -> None:
     """The W4.2 Phase B failure path, offline: Backend's two sessions run and are checkpointed, then
     its gate cannot run (bwrap cannot set up its namespace). Recorded with its cause, CRITICAL (no AI
@@ -459,9 +459,11 @@ def without_node(folder: Path) -> str:
     return os.pathsep.join(path)
 
 
-def test_without_node_the_tests_that_need_it_are_skipped_with_that_reason(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sandbox", ["as-on-this-host", "unusable"])
+def test_without_node_the_tests_that_need_it_are_skipped_with_that_reason(tmp_path: Path, sandbox: str) -> None:
     """Issue #123: they failed with errors that did not name the cause. Every test that runs the harness's sessions is
-    listed here; the other tests of this module need no Node.js."""
+    listed here; the other tests of this module need no Node.js. Some also need bubblewrap: without both, Node.js is
+    the reason they give (`needs_node` comes first in their marks)."""
     need_it = [name for name, test in sorted(globals().items()) if name.startswith("test_") and any(
         "needs_node" in mark.args for mark in getattr(test, "pytestmark", ()))]
     assert need_it == sorted([
@@ -474,6 +476,8 @@ def test_without_node_the_tests_that_need_it_are_skipped_with_that_reason(tmp_pa
         "test_a_killed_harness_never_leaves_a_worker_running",
         "test_reproduction_gate_sandbox_breaks_after_preflight"])
     path = without_node(tmp_path)
+    if sandbox == "unusable":
+        path = os.pathsep.join([str(fake_bwrap(tmp_path / "fakebin").parent), path])
     assert shutil.which("node", path=path) is None and shutil.which("git", path=path)
     env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
     done = subprocess.run([sys.executable, "-B", "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider",
