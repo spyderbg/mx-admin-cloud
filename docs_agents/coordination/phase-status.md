@@ -5,11 +5,11 @@
 
 | Field | Value |
 | --- | --- |
-| Current phase | **Everything needed for supervised use is implemented and merged into `dev` (`fa00236`, 2026-12-29).** Next: deploy it, accept one live task, then use the coordinator for real tasks with merges by a person: [reconciliation](#phases-57-reconciliation-with-the-implementation-2026-12-29). |
-| State | The Worker runs as a systemd user service on the desktop and is paused; it runs `b8e2555` (Phase F), without the later work (Issues #53, #55, #65, #67, #104). Automatic merging, integration jobs and revisions are off. The laptop is the operator workstation. The agents use the `native-cli` backend with the operator's logins; its hardening is off. |
+| Current phase | **Phase G (follow-ups of Phase F) is complete on `dev` (`1f74a1e`, 2027-01-02) and waits for its final review:** [record](#phase-g--follow-ups-of-phase-f-record-2027-01-02). The coordinator is in supervised daily use, one Issue at a time; a person merges. Next: the review, the closing of the Issues and the decision about the deployment. |
+| State | The Worker runs as a systemd user service on the desktop, active and idle. It runs `de67116` (deployed 2027-01-01), which contains everything up to Issue #155, without Phase G. So "not deployed" in the rows W4.6.1 to W4.8.x and W4.6.3 below describes the date of those records, and so does "enabled in production" in the row W4.8.1. Automatic merging, automatic repair, integration jobs and revisions are off. The laptop is the operator workstation. The agents use the `native-cli` backend with the operator's logins; its hardening is off. |
 | Execution policy | Supervised, phase by phase. No autonomous phased execution. Phases 0–3 approved (Phase 3 on 2026-10-17). **Phase 4 and the Phase 4 extension approved 2026-10-17** by the finalization instruction ("Phase 4 and the GitHub Projects V2 extension are approved. This is a Phase 4 finalization task. Do not start Phase 5."), which also approved D-10 (a reviewed commit plan; no commit or push yet), D-22, D-28 and D-29. The plan's execution was approved the same day ("The commit plan is approved, run it"); the mode correction was approved on 2026-10-19 as new commits instead of a history rewrite ("fix it with new commits instead of rewriting"), because `agents` had been pushed by then. Earlier: Phase 4 authorized 2026-10-17 ("Proceed with Phase 4 ONLY"), including **real** GitHub Issue operations on `spyderbg/mx-admin-cloud` for coordinator-owned test Issues and their `feature:*` labels — no PRs, no commit or push. The **Phase 4 extension** (GitHub Projects V2 Kanban integration, before Phase 5) was authorized the same day: configure the existing Project #2, never modify Project #1 or Issues #1–#14, up to two test Issues — no PRs, no commit or push. The operator's instruction for the extension did not state an approval of Phase 4 itself (approved later with the finalization) |
-| Code base | `dev` at `fa00236ba147f944b3e1e383ddfd3bfd208d8eca` (PR #151). The Phase 0–4 `agents` records below are historical. |
-| Last updated | 2026-12-29 (PR #151 merged; Phases 5–7 reconciled; rows W1, W4.5, W4.5.2, W4.6.3, W4.8.1 and F corrected). Earlier: 2026-12-28 (Issue #53 implemented, off by default; Issues #55, #65, #102 and #104 completed; B-2 corrected). The other rows keep the date of their own records. Earlier: 2026-12-26 (Phase F completed; [record](#phase-f--coordinator-module-cohesion-record-2026-12-26)). Earlier: 2026-10-30 (feature coordinator moved from `scripts/feature_coordinator/` to the root-level `feature_coordinator/`, CLI `python -m feature_coordinator`, on branch `refactor/feature-coordinator-separation`, uncommitted; [record](#feature-coordinator-relocation-2026-10-30)). Earlier: 2026-10-30 (test environment moved from `scripts/` into `test_environment/` on branch `refactor/test-environment-separation`, committed as `8b7dfc1` plus a Desktop migration commit, Draft PR into `dev`, not merged; [record](#test-environment-relocation-2026-10-30)). Earlier: 2026-10-29 (W4.5.2: `worker systemd-unit` keeps explicit global `--state-dir`, `--project-config` and `--tracker` in `ExecStart` (merged, PR #33) and adds the discovered `gh` directory, such as Snap's `/snap/bin`, to the unit's `PATH` (offline-tested, PR into `dev` pending review); nothing installed. Earlier: W4.5 handoff clarified: Ubuntu 24.04 on all machines; reuse existing Worker monitoring webpage through secure remote access; desktop host validation pending). |
+| Code base | `dev` at `1f74a1ec98427a563f24703129789b6dc0bda472` (PR #168). The Phase 0–4 `agents` records below are historical. |
+| Last updated | 2027-01-02 (Phase G recorded; header, next action and resume checklist brought up to date). Earlier: 2026-12-29 (PR #151 merged; Phases 5–7 reconciled; rows W1, W4.5, W4.5.2, W4.6.3, W4.8.1 and F corrected). Earlier: 2026-12-28 (Issue #53 implemented, off by default; Issues #55, #65, #102 and #104 completed; B-2 corrected). The other rows keep the date of their own records. Earlier: 2026-12-26 (Phase F completed; [record](#phase-f--coordinator-module-cohesion-record-2026-12-26)). Earlier: 2026-10-30 (feature coordinator moved from `scripts/feature_coordinator/` to the root-level `feature_coordinator/`, CLI `python -m feature_coordinator`, on branch `refactor/feature-coordinator-separation`, uncommitted; [record](#feature-coordinator-relocation-2026-10-30)). Earlier: 2026-10-30 (test environment moved from `scripts/` into `test_environment/` on branch `refactor/test-environment-separation`, committed as `8b7dfc1` plus a Desktop migration commit, Draft PR into `dev`, not merged; [record](#test-environment-relocation-2026-10-30)). Earlier: 2026-10-29 (W4.5.2: `worker systemd-unit` keeps explicit global `--state-dir`, `--project-config` and `--tracker` in `ExecStart` (merged, PR #33) and adds the discovered `gh` directory, such as Snap's `/snap/bin`, to the unit's `PATH` (offline-tested, PR into `dev` pending review); nothing installed. Earlier: W4.5 handoff clarified: Ubuntu 24.04 on all machines; reuse existing Worker monitoring webpage through secure remote access; desktop host validation pending). |
 | Active writers / locks | Operator's last **main Coordinator** inspection before W4.4 tests: Worker `OFFLINE`, no attention. The separate W4.4.5-B disposable Worker ended `OFFLINE` with no claims, agent processes or locks in its test state. These are **historical observations, not a live process/lock check**; recheck `worker status`, `worker attention` and `git status` before future work. |
 
 ## Phase overview
@@ -44,6 +44,7 @@
 | W4.8.x | **Subscription recovery of tasks, planning and review** (Issues #102, #104) | **completed; Issues closed 2026-12-28; PRs #103 and #105 deployed; PR #149 merged into `dev` but not deployed** | #102: a task has its own bounded recovery budget. #104: one shared cooldown and one probe for all Claude Code components. PR #149: a review that is switched off while its reviewer is the probe no longer holds back the other components. Not verified: a real limit with sharing on. [subscription-availability.md](subscription-availability.md) |
 | W4.6.3 | **Autonomous merge into `dev`** (Issue #53) | **implementation complete: merged into `dev` 2026-12-29 (PR #151); not deployed; `github.merge.enabled` off by default; Issue #53 stays open until the supervised live trial** | The Worker merges an approved Issue's reviewed Draft PR with one signed authorization per Issue. Every gate and the review must be at the exact head, `dev` unmoved, and nothing withheld from the reviewer. Unattended use needs a separate GitHub identity, credential isolation and a branch rule on `dev` first. [github-intake.md §16](github-intake.md#16-automatic-merge-into-dev-w463-issue-53) |
 | F | **Coordinator module cohesion** (audit Issue #106, tasks F1–F13 with F8.1) | **completed; merged into `dev`; deployed 2026-12-26 (Worker paused since)** | All tasks merged by 2026-12-26; F12 was decided as KEEP (`capabilities.py` stays a module). The final validation (F13, Issue #119) passed on `dev` `b8e2555` with an approved reduced scope: 4,714 passed, 26 skipped, 0 failed; no import cycle is left. [Record](#phase-f--coordinator-module-cohesion-record-2026-12-26). |
+| G | **Follow-ups of Phase F** (#123, #128, #129, #132, #133, #136, #137, #142, #143, #145) | **implemented or measured; merged into `dev` by 2027-01-02; final review pending; not deployed** | Nine pull requests (#159–#164, #166–#168) and one measurement (#142). Final validation on `1f74a1e`: 4,978 passed, 26 skipped, 1 failed (a test that Issue #53 left out of date, not from Phase G); `scripts/tests` 471 passed. [Record](#phase-g--follow-ups-of-phase-f-record-2027-01-02). |
 | W2 | **Functional multi-agent Worker** (native subscription execution, role → agent → model, Worker loop) | **verified with real agents; merged** | Subscription smoke passed 2026-10-22; merged via PR #21 (`7161978`). Original evidence retained below. |
 
 > **Superseded by v4 (historical v3 phase titles):** v3 Phase 2 was "Existing Automation Audit and Minimal Extensions" of `mxfix`/`mxissues`; v3 Phase 3 was "Agent Profiles and Scope Enforcement" with per-task worktrees; v3 Phase 4 was "GitHub Issue Coordination" extending `mxissues`; v3 Phases 5–7 assumed per-task PRs. All of these are replaced by the v4 titles above.
@@ -65,6 +66,86 @@ Most of Phases 5–7 was delivered under the W4 milestones, so the overview stil
 **Conclusion:** no further implementation is needed before supervised use with merges by a person. What remains is the deployment, the two test gates and one accepted live task.
 
 Deferred, not blocking: the Phase G follow-ups (#123, #128, #129, #132, #133, #136, #137, #142, #143, #145), the documentation Issue #121, the TypeScript drift check, and the PR text that still says branch protection is unavailable.
+
+## Phase G — follow-ups of Phase F: record (2027-01-02)
+
+**State:** the work on all ten Issues (G1–G4) is merged or measured; the final validation (G5) is done and waits for the independent review. **Not deployed:** the Worker runs `de67116`. The operator closes the Issues.
+
+- **Validated implementation:** `dev` `1f74a1ec98427a563f24703129789b6dc0bda472`, tree `fc0914fe2b1319e904c973fb43fc5d8740c64c90`. Baseline: `de67116950810d5cbb5f3fb1df2937e7e6f0b871` (the deployed version). This record is a later, documentation-only change.
+- **Between them:** nine merges, one per pull request, and nothing else. Production code changed in four modules: `commands.py` (#145) and the imports of `integration_inspect.py`, `integration_intake.py` and `integration_objects.py` (#132). No configuration format and no durable format changed.
+
+| Batch | Issue | PR | Merge | Result | Validated in G5 | Recommended disposition |
+| --- | --- | --- | --- | --- | --- | --- |
+| G1 | #137 import-cycle guard | #159 | `8549582` | `test_fc_import_graph.py` fails when imports at module level or inside functions form a cycle, and names them. No cycle exists | guard: 31 passed | Close, once the operator has explicitly deferred the historical mutation validation (below) |
+| G1 | #133 tracker isolation | #160 | `e675804` | `fc_helpers.patch_tracker` replaces the CLI tracker in every module that holds it, and restores it. The failing order is a test | 4 passed; no failure of this kind in the one-process run | Close |
+| G2 | #123 Node.js preconditions | #161 | `41a1b56` | The eight smoke tests that need Node.js skip with that reason when it is missing; they failed before | smoke module: 40 passed, none skipped. Without Node.js: checked in the PR only | Close |
+| G2 | #128 reviewer lifecycle | #162 | `1baeb5a` | The fake reviewer is held until the test has used it; an early end fails the test with its reason | review Worker module: 49 passed | Close |
+| G2 | #136 test reliability, with M4 | #163 | `4beab72` | Four races in tests replaced by explicit synchronization. M4 was a race of the test; production recorded the right result | M4 passed, with its module (9); the other three tests passed | Close, once the operator has explicitly deferred the historical validation of #134 (below) |
+| G2 | #143 test hygiene | #164 | `0bed9f1` | No bytecode is written into the checkout; the review command of the tests starts as a new process instead of `os.fork()` | 59 passed in the changed modules; no bytecode, no fork warning | Close |
+| G3 | #129 mutation harness | #166 | `27baf15` | The summary states both runs' failures. New `scripts/mutation_strict_compare.py`: unstable failures and incomplete evidence are findings ([policy](mutation-testing.md)) | harness 130 passed, strict comparison 173 passed; no campaign | Close |
+| G3 | #132 forwarding facade | #167 | `d074f80` | `integration_intake` no longer forwards the ten names of `integration_objects`; every consumer imports them from there | intake and inspection: 284 passed | Close |
+| G3 | #145 `runners` command | #168 | `1f74a1e` | The command creates each role's directory when it is missing (mode 0700) | 6 passed | Close |
+| G4 | #142 event-log reads | none | none | [Measured](https://github.com/spyderbg/mx-admin-cloud/issues/142#issuecomment-8315344102): one read takes 5 to 6 ms at the production size (1,696 events), two reads per idle minute. No code change | measured only; no code, so nothing to test | Close as "Measured — no optimization currently justified"; reconsider at 10 MB, about 50,000 events |
+
+Each pull request had targeted tests and an independent review before its merge.
+
+### Final validation (G5) on `1f74a1e`
+
+**Verdict: passed with notes.** No regression of Phase G and no production defect was found. One older test is out of date and fails; it needs a small correction (below).
+
+| Check | Result |
+| --- | --- |
+| Coordinator suite, once, all modules in one process in their normal order | 5,005 tests: **4,978 passed, 26 skipped, 1 failed**, 55:31 |
+| `scripts/tests`, once | 471 tests: **471 passed**, 2:12 |
+| Collection | 5,476 tests, each ran exactly once |
+| Warnings | None in the test reports. At start-up pytest-asyncio notes an unset option, as before. The `os.fork()` warnings of earlier runs are gone |
+| Import graph, also inside functions | No cycle |
+| Pylint (hash seeds 0, 1, 2) | 14 messages, all in tests. `de67116` has the same 14, so Phase G adds none; no cyclic import |
+| `check_docs_agents.py` | 6 of 6 |
+| Module sizes | 128 production modules, the largest `config.py` with 1,434 lines; `scripts/mutation_harness.py` 3,000 of 3,000. No suppression of the size or cycle checks |
+| Checkouts after the runs | Unchanged, no bytecode |
+| Old and new code on copies of the production state and configuration, offline | 21 read-only commands: same output apart from two generated times, same exit status, nothing written |
+
+Environment: disposable copies of the commit, an empty home directory, no credentials and no opt-in variables; Python 3.12.3, pytest 9.2.0, Pylint 4.1.3, Node.js 22.24.0. The commands were `python -m pytest -p no:cacheprovider feature_coordinator/tests` and the same for `scripts/tests`. The tests started no AI session and wrote nothing to GitHub.
+
+**The 26 skips are the same tests as in Phase F:** 14 live GitHub and Projects tests (opt-in), 4 checks of real agent logins or paid runs (opt-in), 4 tests that need nested sandboxes, which AppArmor denies on this host (B1), 3 that need a systemd user manager, 1 that needs the checkout on another file system.
+
+**Compared with the final validation of Phase F** (`b8e2555`: 4,714 passed, 26 skipped, 0 failed; `scripts/tests` 294 passed): 442 more tests, 227 of them from Phase G. One test is now two cases under the same name; no other is missing. Phase F ran the suite in 13 separate groups; this run used one process, so that defects of the test order can show. None did.
+
+**The failure:** `test_fc_integration_merge.py::test_the_feature_publisher_rules_are_unchanged_and_there_is_no_other_merge_method`.
+
+- **Cause:** the test lists the merge methods of the GitHub client and expects one. Issue #53 (PR #151, 2026-12-28) added the automatic merge, with three more, and the test was not updated. PR #151 had targeted tests, not the full suite.
+- **Not from Phase G:** the test passes on `11a5788`, before #53, and fails on `fa00236` and on the deployed `de67116`.
+- **Not a production defect:** the new methods refuse while `github.merge.enabled` is off, as it is. The 84 tests of the automatic merge pass.
+- **Correction, not made here:** name the approved methods in the test and check that they refuse while the feature is off. Test code only; it needs its own pull request and review.
+
+**One lint message is newer than Phase F's record of 13:** a comment line of 126 characters in `test_fc_integration_worker.py`, line 111, also from #53. It was not recorded before. It can be shortened in the same correction.
+
+### Accepted limitations
+
+None of these is completed work, and none is represented as such.
+
+| Issue | Limitation |
+| --- | --- |
+| #137 | The historical mutation validation of F8.1 stays incomplete: **50 of the 76 approved mutants were not executed** on its final commit. The guard covers `feature_coordinator/` only |
+| #136 | The historical validation of #134 stays incomplete: **109 of the 143 approved mutants were not executed** on its final commit, 19 of them never had a counted run, and the 20 stability repetitions were not executed. Nobody states that all 143 mutants are killed |
+| #128 | The other 13 tests that fail under PH-NEG-1 were not analysed. The historical `stop_signals` trend is unexplained |
+| #129 | The PH-NEG-1 exception recorded on PR #127 stays valid, and no historical evidence was rewritten. A passed strict comparison is no proof that tests are deterministic. `mutation_harness.py` is exactly at its limit of 3,000 lines: the next addition has to move something out |
+| #132 | `integration_intake` still imports the five names it uses itself; the operator accepted this on PR #167. The public facade is gone |
+| #133 | Other names patched in tests are also bound by imports in several modules. Observed in the code, not demonstrated as a defect |
+| #143 | Four other test files still call `os.fork()` |
+| #142 | Not measured: subscription rebuild, recovery of an interrupted launch, the foreground `work` command, the merge policy |
+| #165 | Follow-up outside Phase G, **not implemented, not blocking**: in the smoke harness a session can start between a critical result and the withdrawal of the authorization. Test tooling, no evidence of a production defect |
+
+**Needs an explicit operator decision:** to defer the two historical mutation validations (#137, #136). Without it, these two Issues should stay open for that point.
+
+### Open work outside Phase G
+
+- #121: a gap in `operations.md` about the state directory.
+- #53: the supervised trial of the automatic merge. It is off.
+- Before any unattended use: a separate GitHub identity, credential isolation (D-20, D-21) and a branch rule on `dev`. `dev` is not protected today.
+- Live acceptance not done yet: the first activation of a feature from the `dev` on GitHub (#155), a real subscription limit with the shared cooldown, an automatic repair, an operator revision, a plan with several roles from one Issue.
+- #165, as above.
 
 ## Phase F — Coordinator module cohesion: record (2026-12-26)
 
@@ -1385,16 +1466,17 @@ Execution remains **sequential and supervised** until Phase 3 proves enforcement
 | `docs_agents/README.md` | Governing assignment → v4; planned pages per the v4 tree |
 | `docs_agents/backend/README.md`, `docs_agents/cli/README.md`, `docs_agents/frontend/README.md`, `docs_agents/backend/services/content/README.md` | Header metadata only: v4 owned paths / default runner, D-1 approved, v4 references. Made by the bootstrap docs owner; no technical content changed |
 
-## Exact next action (updated 2026-12-29)
+## Exact next action (updated 2027-01-02)
 
-1. The operator approves the deployment of `fa00236` and its configuration change.
-2. One supervised live task; a person merges its PR.
-3. Resume normal use, one Issue at a time ([reconciliation](#phases-57-reconciliation-with-the-implementation-2026-12-29)).
+1. Independent review of the [Phase G record](#phase-g--follow-ups-of-phase-f-record-2027-01-02).
+2. The operator decides: the deferral of the two historical mutation validations (#137, #136), the closing of the Phase G Issues, and the correction of the outdated test and the long comment line.
+3. The operator approves or declines the deployment of `1f74a1e`. It needs no configuration change; the rollback target is `de67116`.
+4. Continue supervised daily use, one Issue at a time.
 
-## Resume checklist (updated 2026-12-29)
+## Resume checklist (updated 2027-01-02)
 
 - Read this page, [`github-intake.md`](github-intake.md), [`worker-autonomy.md`](worker-autonomy.md) and [`operations.md`](operations.md).
 - Check `git status --short --branch`, `worker status`, `worker attention` and `github publish status` before any work.
-- The Worker works in the main checkout. Do development in a separate worktree. With Issue #155, a feature starts from the `dev` on GitHub and the main checkout needs no update after a merge ([github-intake §10.9](github-intake.md#109-limitations)). Until the Worker runs a build that contains it, bring the main checkout back to an up-to-date `dev` after each merge.
+- The Worker works in the main checkout. Do development in a separate worktree. With Issue #155, a feature starts from the `dev` on GitHub and the main checkout needs no update after a merge ([github-intake §10.9](github-intake.md#109-limitations)). The Worker has run a build that contains this since 2027-01-01.
 - Merges, issue closures, deployments and enabling a feature each need the operator's approval. Do not write directly to `dev` without explicit authorization. Never force-push. Never write to GitHub Project #1. Send no source code to the remote Qwen server (D-15, D-16).
 - Run `python scripts/check_docs_agents.py` after a documentation change.
