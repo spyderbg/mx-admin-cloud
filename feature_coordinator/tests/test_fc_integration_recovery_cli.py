@@ -15,13 +15,13 @@ from typing import Any
 import pytest
 import yaml
 
-from feature_coordinator import github_commands
 from feature_coordinator.cli import main as cli_main
 from feature_coordinator.config import load_config
 from feature_coordinator.integration import JobState
 from feature_coordinator.integration_schedule import STAGES, stage_argv
 from feature_coordinator.issue_sync import SimulatedCrash
 
+from fc_helpers import patch_tracker
 from fc_integration_merge_rig import approve_merge, github_for, merge
 from fc_integration_rig import BRANCH, OperatorKey, Rig, change_on, github_origin, live_client, origin, request_for
 from fc_integration_worker_rig import Clock, Stages, run_until_quiet, schedule
@@ -44,8 +44,8 @@ def cli(seeded: Path, state_dir: Path, key: OperatorKey, tmp_path: Path, github_
     config = dataclasses.replace(config, runtime=dataclasses.replace(config.runtime, terminate_grace_seconds=2))
     rig = Rig(seeded, state_dir, key, config=config)
     fake = github_for(rig, github_origin)
-    monkeypatch.setattr(github_commands, "_tracker",
-                        lambda _args, _config, _state: live_client(fake, integration=rig.config.github.integration))
+    patch_tracker(monkeypatch,
+                  lambda _args, _config, _state: live_client(fake, integration=rig.config.github.integration))
     base = ["--tracker", "github", "--repo", str(rig.repo), "--state-dir", str(rig.state), "--project-config",
             str(path)]
 

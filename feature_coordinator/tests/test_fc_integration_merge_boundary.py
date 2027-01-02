@@ -56,6 +56,7 @@ from feature_coordinator.integration_intake import IntegrationIntake
 from feature_coordinator.integration_merge_schema import attempt_state, creation_history_problems, merge_attempts
 from feature_coordinator.store import StateStore
 
+from fc_helpers import patch_tracker
 from fc_integration_merge_rig import (
     FakeMergeGitHub, anchors_for, approve_merge, bare, bind, github_for, merge, merge_record_for, ready_job,
 )
@@ -324,7 +325,7 @@ def test_f2_the_cli_refuses_when_the_file_changes_during_the_boundarys_signature
     config_path = _cli_config(tmp_path, rrig.key)
     rrig.config = load_config(config_path)
     job, fake = ready_job(rrig, launchers, github_origin)
-    monkeypatch.setattr(github_commands, "_tracker", lambda *args: rrig.client)
+    patch_tracker(monkeypatch, lambda *args: rrig.client)
 
     def empty_the_operators() -> None:
         data = yaml.safe_load(config_path.read_text())
@@ -346,7 +347,7 @@ def test_f2_the_cli_without_a_configuration_file_sends_nothing(rrig: Rig, launch
     """No --project-config: no anchors are bound (and the built-in default configuration does not enable integration),
     so the command fails before anything is written."""
     job, fake = prepared(rrig, launchers, github_origin, "merge")
-    monkeypatch.setattr(github_commands, "_tracker", lambda *args: rrig.client)
+    patch_tracker(monkeypatch, lambda *args: rrig.client)
     args = ["--repo", str(rrig.repo), "--state-dir", str(rrig.state), "--tracker", "github", "integration", "merge",
             "--job", job.job_id, "--apply"]
     before = rrig.jobs.load(job.job_id).to_dict()
@@ -802,7 +803,7 @@ def test_review_r2_the_merge_command_refuses_a_client_that_already_carries_ancho
     job, fake = prepared(rrig, launchers, github_origin, "merge")
     rrig.client._bind_integration(IntegrationAnchors(tmp_path / "elsewhere", rrig.repo,
                                                      configuration=lambda: rrig.config))
-    monkeypatch.setattr(github_commands, "_tracker", lambda *args: rrig.client)
+    patch_tracker(monkeypatch, lambda *args: rrig.client)
     args = ["--repo", str(rrig.repo), "--state-dir", str(rrig.state), "--project-config", str(config_path),
             "--tracker", "github", "integration", "merge", "--job", job.job_id, "--apply"]
     assert cli_main(args) == 1
