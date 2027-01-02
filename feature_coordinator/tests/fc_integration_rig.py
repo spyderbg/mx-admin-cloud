@@ -40,6 +40,7 @@ from feature_coordinator.integration_inspect import IntegrationInspector
 from feature_coordinator.integration_intake import IntegrationIntake, ReadOnlyGit
 from feature_coordinator.integration_validate import IntegrationValidator
 from feature_coordinator.paths import PathPolicy
+from feature_coordinator.publish import github_repository_of
 from feature_coordinator.store import StateStore
 
 from fc_helpers import git
@@ -62,12 +63,16 @@ def origin(tmp_path: Path, repo: Path) -> Path:
     return bare
 
 
+def as_github(origin: str) -> Callable[[str, str], str | None]:
+    """`github_repository_of`, for which the repository at *origin* is github.com/<github.repository>."""
+    real = github_repository_of
+    return lambda url, host: REPOSITORY if url == origin else real(url, host)
+
+
 @pytest.fixture
 def github_origin(monkeypatch: pytest.MonkeyPatch, origin: Path) -> Path:
     """The bare remote counts as github.com/<github.repository> (its URL is a path in the tests)."""
-    real = integration_intake.github_repository_of
-    monkeypatch.setattr(integration_intake, "github_repository_of",
-                        lambda url, host: REPOSITORY if url == str(origin) else real(url, host))
+    monkeypatch.setattr(integration_intake, "github_repository_of", as_github(str(origin)))
     return origin
 
 

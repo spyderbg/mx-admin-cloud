@@ -36,22 +36,15 @@ from fc_integration_worker_rig import wait_for
 from test_fc_integration_review import launchers, of_kind, review, reviewer, rrig, validated_job
 from test_fc_integration_review_process import SLEEPS, bounded_stop, children, tag, waiter, within
 from test_fc_integration_review_termination import RECORD, UNRESOLVED, attempt_in, ready, record_of, run_dir_of, \
-    runs_of, second_job, signals, with_grace
+    runs_of, second_job, with_grace
 from test_fc_integration_validate import key, rig, seeded, tracker
 
 
-def left_alone(rig, launchers, commands, signals, writable, *, abort=False):
+def left_alone(rig, launchers, commands, writable, *, abort=False):
     """(job, its run directory) after its command was killed at its first signal; the reviewer lives."""
-    job_id, test = validated_job(rig).job_id, os.getpid()
-    marks = rig.state.parent / f"command-{job_id}"
-
-    def at_the_first_signal():
-        if os.getpid() != test:                   # (in the command)
-            (marks / "stopping").touch()
-            time.sleep(600)
-    signals.before = at_the_first_signal
-    started = commands(job_id, launchers("lingers:pass"))
-    wait_for(lambda: of_kind(rig, job_id, "review-attempt") and ready("lingers:pass", run_dir_of(rig, job_id)), 60)
+    job_id = validated_job(rig).job_id
+    started = commands(job_id, launchers("lingers:pass"), stopping="hang")
+    started.reviewing(ready, "lingers:pass")
     run_dir = run_dir_of(rig, job_id)
     if not writable:
         run_dir.chmod(0o555)
@@ -62,14 +55,13 @@ def left_alone(rig, launchers, commands, signals, writable, *, abort=False):
     started.until("stopping")
     started.signal(signal.SIGKILL)
     assert started.wait() == -signal.SIGKILL and len(started.reviewers()) == 1
-    signals.before = lambda: None
     return job_id, run_dir, started
 
 
 @pytest.mark.parametrize("abort", [False, True], ids=["cancelled", "aborted"])
 @pytest.mark.parametrize("writable", [True, False], ids=["control", "not-recorded"])
-def test_no_other_job_starts_a_reviewer_after_the_command_died(rrig, launchers, commands, signals, writable, abort):
-    job_id, run_dir, first = left_alone(rrig, launchers, commands, signals, writable, abort=abort)
+def test_no_other_job_starts_a_reviewer_after_the_command_died(rrig, launchers, commands, writable, abort):
+    job_id, run_dir, first = left_alone(rrig, launchers, commands, writable, abort=abort)
     other, launcher = second_job(rrig), launchers("pass")
     report = review(rrig, other, launcher, stop=within())
     alive = len(first.reviewers())
@@ -79,8 +71,8 @@ def test_no_other_job_starts_a_reviewer_after_the_command_died(rrig, launchers, 
 
 
 @pytest.mark.parametrize("writable", [True, False], ids=["control", "not-recorded"])
-def test_the_next_command_of_the_job_finishes_the_stop(rrig, launchers, commands, signals, writable):
-    job_id, run_dir, first = left_alone(rrig, launchers, commands, signals, writable)
+def test_the_next_command_of_the_job_finishes_the_stop(rrig, launchers, commands, writable):
+    job_id, run_dir, first = left_alone(rrig, launchers, commands, writable)
     run_dir.chmod(0o755)                          # the directory can be written again
     with_grace(rrig, 6)
     try:
@@ -91,16 +83,12 @@ def test_the_next_command_of_the_job_finishes_the_stop(rrig, launchers, commands
 
 
 @pytest.mark.parametrize("writable", [True, False], ids=["control", "not-recorded"])
-def test_no_other_job_starts_a_reviewer_while_the_stop_goes_on(rrig, launchers, commands, signals, writable):
+def test_no_other_job_starts_a_reviewer_while_the_stop_goes_on(rrig, launchers, commands, writable):
     """The command lives and is in its stop; its signals are lost."""
-    job_id, other, launcher, test = validated_job(rrig).job_id, second_job(rrig), launchers("pass"), os.getpid()
-    marks = rrig.state.parent / f"command-{job_id}"
-    signals.before = lambda: (marks / "stopping").touch() if os.getpid() != test else None
-    signals.lost = None
+    job_id, other, launcher = validated_job(rrig).job_id, second_job(rrig), launchers("pass")
     with_grace(rrig, 10)
-    first = commands(job_id, launchers("lingers:pass"))
-    signals.before, signals.lost = (lambda: None), set()        # (only what the command sends is lost)
-    wait_for(lambda: of_kind(rrig, job_id, "review-attempt") and ready("lingers:pass", run_dir_of(rrig, job_id)), 60)
+    first = commands(job_id, launchers("lingers:pass"), stopping="mark", lost=True)
+    first.reviewing(ready, "lingers:pass")
     if not writable:
         run_dir_of(rrig, job_id).chmod(0o555)
     first.signal(signal.SIGTERM)
@@ -337,32 +325,18 @@ def test_an_admitted_start_whose_command_died_blocks_until_its_job_settles_it(rr
     assert review(rrig, second, launcher, stop=within()).outcome == "reviewed"
 
 
-def test_a_cause_that_was_lost_stays_unknown(rrig, launchers, commands, signals, monkeypatch):
+def test_a_cause_that_was_lost_stays_unknown(rrig, launchers, commands):
     """The stop can be recorded in no way and its command is killed. The next one does not know that a stop had begun,
     nor why; when the reviewer has ended without a result it says so, and guesses no cause."""
-    write, test, marks = Path.write_text, os.getpid(), rrig.state.parent
-
-    def broken(path):
-        return os.getpid() != test and RECORD in str(path) and (marks / "broken").exists()
-
-    def write_text(path, *args, **kwargs):
-        if broken(path):
-            raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
-        return write(path, *args, **kwargs)
-    monkeypatch.setattr(Path, "write_text", write_text)
-    overwrite = Termination._overwrite
-    monkeypatch.setattr(Termination, "_overwrite", lambda record, text: not broken(RECORD) and overwrite(record, text))
     job_id = validated_job(rrig).job_id
-    signals.before = lambda: ((marks / f"command-{job_id}" / "stopping").touch(), time.sleep(600)) \
-        if os.getpid() != test else None
-    first = commands(job_id, launchers("deaf"))
-    wait_for(lambda: of_kind(rrig, job_id, "review-attempt") and ready("deaf", run_dir_of(rrig, job_id)), 60)
-    (marks / "broken").touch()
+    first = commands(job_id, launchers("deaf"), stopping="hang", breakable=True)
+    first.reviewing(ready, "deaf")
+    first.break_record()
     first.signal(signal.SIGTERM)
     first.until("stopping")
     first.signal(signal.SIGKILL)
     first.wait()
-    signals.before, run_dir = (lambda: None), run_dir_of(rrig, job_id)
+    run_dir = run_dir_of(rrig, job_id)
     assert (record_of(run_dir)["state"], record_of(run_dir)["cause"]) == ("running", "")
     assert first.reviewers() and "no command waits for it" in unresolved_stop(rrig.jobs)
     seen = []

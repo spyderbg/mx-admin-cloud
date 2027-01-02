@@ -14,6 +14,7 @@ import os
 import signal
 import threading
 import time
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,14 +34,12 @@ from test_fc_integration_validate import key, rig, seeded, tracker
 
 
 @pytest.mark.parametrize("held", ["before-the-check", "after-attempt", "after-request"])
-def test_no_reviewer_starts_after_another_job_recorded_an_unresolved_stop(rrig, launchers, commands, signals, held):
+def test_no_reviewer_starts_after_another_job_recorded_an_unresolved_stop(rrig, launchers, commands, held):
     """held: `after-attempt` between _begin and _launch, `after-request` before the last look. Control: the first one
     begins only when the record is there, so its first check finds it."""
     first, second, test = validated_job(rrig).job_id, second_job(rrig), os.getpid()
-    signals.lost = None                           # the second command cannot stop its reviewer: its signals are lost
-    stopping = commands(second, launchers("lingers:pass"))
-    signals.lost = set()                          # (only what that command sends)
-    wait_for(lambda: of_kind(rrig, second, "review-attempt") and ready("lingers:pass", run_dir_of(rrig, second)), 60)
+    stopping = commands(second, launchers("lingers:pass"), lost=True)     # it cannot stop its reviewer
+    stopping.reviewing(ready, "lingers:pass")
     starting = None
     if held != "before-the-check":
         starting = commands(first, launchers("slow:3"), hold=held)
@@ -91,16 +90,13 @@ def test_in_no_order_is_a_start_admitted_after_a_stop_was_registered(tag, childr
 
 
 @pytest.mark.parametrize("held", ["before-admission", "after-admission"])
-def test_a_stop_that_could_not_wait_for_a_start_revokes_it_unless_it_is_admitted(rrig, launchers, commands, signals,
-                                                                                  held):
+def test_a_stop_that_could_not_wait_for_a_start_revokes_it_unless_it_is_admitted(rrig, launchers, commands, held):
     """The start is held after its last look, with the lock, for longer than the stop waits. Not admitted yet: it never
     is. Admitted: it is in flight, and its reviewer starts."""
     with_grace(rrig, 4)
     first, second = validated_job(rrig).job_id, second_job(rrig)
-    signals.lost = None                           # the second command cannot stop its reviewer
-    stopping = commands(second, launchers("lingers:pass"))
-    signals.lost = set()
-    wait_for(lambda: of_kind(rrig, second, "review-attempt") and ready("lingers:pass", run_dir_of(rrig, second)), 60)
+    stopping = commands(second, launchers("lingers:pass"), lost=True)     # it cannot stop its reviewer
+    stopping.reviewing(ready, "lingers:pass")
     starting = commands(first, launchers("slow:1"), hold=held)
     starting.until("held")
     assert Admission(rrig.store.locks.dir).token.exists() is (held == "before-admission")
@@ -221,3 +217,19 @@ def test_two_jobs_are_still_reviewed_at_the_same_time(rrig, launchers, commands)
     for job in (first, second):
         (run_dir_of(rrig, job) / "gate").touch()
     assert [one.report()["outcome"], two.report()["outcome"]] == ["reviewed", "reviewed"]
+
+
+def test_a_command_starts_safely_while_another_thread_of_the_test_process_runs(rrig, launchers, commands):
+    """Issue #143: it was a fork of the test process, which may deadlock then; Python warns of that."""
+    job_id, done = validated_job(rrig).job_id, threading.Event()
+    thread = threading.Thread(target=done.wait, daemon=True)
+    thread.start()
+    try:
+        with warnings.catch_warnings(record=True) as warned:      # (os.fork swallows one that is an error)
+            warnings.simplefilter("always")
+            command = commands(job_id, launchers("pass"))
+        assert not [str(warning.message) for warning in warned if "fork" in str(warning.message)]
+        assert command.report()["outcome"] == "reviewed" and command.wait() == 0 and thread.is_alive()
+    finally:
+        done.set()
+        thread.join()

@@ -305,12 +305,14 @@ def test_installed_codex_ignores_a_hostile_project_config(config, target, tmp_pa
 
 
 def selftest(codex: str, profile_args: list[str], workdir: Path, env: dict) -> str:
-    """codex_enforcement_error() in a child process under Landlock with NO TCP port at all."""
-    code = ("import json, sys; sys.path.insert(0, sys.argv[1]); from pathlib import Path\n"
+    """codex_enforcement_error() in a child process under Landlock with NO TCP port at all. (-I ignores
+    PYTHONDONTWRITEBYTECODE, and the child imports the checkout: only -B keeps it from writing bytecode there.)"""
+    code = ("import json, sys; assert sys.dont_write_bytecode\n"
+            "sys.path.insert(0, sys.argv[1]); from pathlib import Path\n"
             "from feature_coordinator.native_hardening import codex_enforcement_error\n"
             "print(json.dumps(codex_enforcement_error(sys.argv[2], json.loads(sys.argv[3]), Path(sys.argv[4]),"
             " json.loads(sys.argv[5]))))")
-    proc = subprocess.run(fc_landlock.command([], [sys.executable, "-I", "-c", code, str(REPO_ROOT), codex,
+    proc = subprocess.run(fc_landlock.command([], [sys.executable, "-I", "-B", "-c", code, str(REPO_ROOT), codex,
                                                    json.dumps(profile_args), str(workdir), json.dumps(env)]),
                           capture_output=True, text=True, timeout=120, check=True)
     return json.loads(proc.stdout.strip().splitlines()[-1])
