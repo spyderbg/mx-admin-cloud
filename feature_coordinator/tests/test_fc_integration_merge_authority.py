@@ -31,6 +31,7 @@ from feature_coordinator.integration_approval import SshSignatureVerifier
 from feature_coordinator.integration_merge import IntegrationMerger
 from feature_coordinator.issue_sync import SimulatedCrash
 
+from fc_helpers import patch_tracker
 from fc_integration_merge_rig import (
     FakeMergeGitHub, anchors_for, approve_merge, bind, merge, merge_record_for, ready_job,
 )
@@ -476,14 +477,13 @@ def test_f2_the_cli_rereads_the_project_configuration_file_at_the_write_boundary
     write boundary reads it again."""
     import json  # pylint: disable=import-outside-toplevel
     import yaml  # pylint: disable=import-outside-toplevel
-    from feature_coordinator import github_commands  # pylint: disable=import-outside-toplevel
     from feature_coordinator.cli import main as cli_main  # pylint: disable=import-outside-toplevel
     from feature_coordinator.config import load_config  # pylint: disable=import-outside-toplevel
     from test_fc_integration_validate import _cli_config  # pylint: disable=import-outside-toplevel
     config_path = _cli_config(tmp_path, rrig.key)
     rrig.config = load_config(config_path)
     job, fake = ready_job(rrig, launchers, github_origin)
-    monkeypatch.setattr(github_commands, "_tracker", lambda *args: rrig.client)
+    patch_tracker(monkeypatch, lambda *args: rrig.client)
     changed: list[int] = []
 
     def empty_the_operators() -> None:

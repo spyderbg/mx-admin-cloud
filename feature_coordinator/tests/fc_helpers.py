@@ -10,6 +10,10 @@ import textwrap
 import uuid
 from pathlib import Path
 from types import ModuleType
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -65,6 +69,23 @@ def ensure_origin(repo: Path) -> Path:
     git(repo, "remote", "add", "origin", str(bare))
     git(repo, "push", "-q", "origin", "dev")
     return bare
+
+
+def patch_tracker(monkeypatch: pytest.MonkeyPatch, factory: Callable[..., Any]) -> None:
+    """Replace `github_commands._tracker` by *factory* in EVERY module that holds it, until *monkeypatch* is undone.
+
+    The CLI imports its command modules when it is first used, and some of them bind `_tracker` under their own name
+    (`from .github_commands import _tracker`). Patching `github_commands` alone misses those that are imported already,
+    and one that is imported while the patch is active keeps the fake for the rest of the process (Issue #133). So every
+    command module is imported first, with the real function, and then each name bound to it is replaced."""
+    from feature_coordinator import github_commands  # pylint: disable=import-outside-toplevel
+    from feature_coordinator.cli import build_parser  # pylint: disable=import-outside-toplevel
+    build_parser()  # imports every command module
+    original = github_commands._tracker  # pylint: disable=protected-access
+    for name, module in list(sys.modules.items()):
+        if name.partition(".")[0] == "feature_coordinator":
+            for attribute in [key for key, value in vars(module).items() if value is original]:
+                monkeypatch.setattr(module, attribute, factory)
 
 
 def child_env() -> dict[str, str]:

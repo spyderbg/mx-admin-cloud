@@ -19,13 +19,13 @@ from typing import Any
 
 import pytest
 
-from feature_coordinator import github_api, github_commands
+from feature_coordinator import github_api
 from feature_coordinator.cli import main as cli_main
 from feature_coordinator.config import load_config
 from feature_coordinator.integration import JobState
 from feature_coordinator.issue_sync import SimulatedCrash
 
-from fc_helpers import git
+from fc_helpers import git, patch_tracker
 from fc_integration_merge_rig import FakeMergeGitHub, approve_merge, bare, github_for, merge, merge_record_for
 from fc_integration_rig import (  # pylint: disable=unused-import
     BRANCH, OPERATOR, REPOSITORY, OperatorKey, Rig, change_on, github_origin, head, integration_config, live_client,
@@ -180,7 +180,7 @@ def test_end_to_end_through_the_cli(crig: Rig, launchers: Any, github_origin: Pa
                                     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     rig = crig
     fake = github_for(rig, github_origin)
-    monkeypatch.setattr(github_commands, "_tracker", lambda _args, _config, _state: fresh_client(rig, fake))
+    patch_tracker(monkeypatch, lambda _args, _config, _state: fresh_client(rig, fake))
     sha = change_on(rig.repo, BRANCH, {"backend/src/x.py": X_PY})
     checkout_dev = head(rig.repo)
     job_id = drive_m1_to_m4(rig, launchers, sha)
@@ -246,7 +246,7 @@ def test_cli_merge_pending_verification_exits_nonzero_and_the_repeat_completes(
     integration = dataclasses.replace(rig.config.github.integration, post_merge_checks=("ci",))
     rig.config = dataclasses.replace(rig.config, github=dataclasses.replace(rig.config.github, integration=integration))
     fake = github_for(rig, github_origin)
-    monkeypatch.setattr(github_commands, "_tracker", lambda _args, _config, _state: fresh_client(rig, fake))
+    patch_tracker(monkeypatch, lambda _args, _config, _state: fresh_client(rig, fake))
     job_id = drive_m1_to_m4(rig, launchers, change_on(rig.repo, BRANCH, {"backend/src/x.py": X_PY}))
     assert approve_merge(rig, job_id)["outcome"] == "recorded"
     config_path = tmp_path / "project.yaml"
