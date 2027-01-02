@@ -212,6 +212,45 @@ def fake_started(entry: dict[str, Any]) -> bool:
     return (Path(entry["running"]["run_dir"]) / "fake-pid").exists()
 
 
+class Held:
+    """The reviewer of a feature's running attempt, held for the test (Issue #128; fc_fake_reviewer_process.py,
+    FAKE_HOLD): only a signal can end it, so what the test does next meets a live reviewer, however long that takes.
+    A reviewer that ended in any other way fails the test, with what it recorded: before it was held, before the test
+    used it (`check`), or instead of being stopped by what the test did (`stopped`)."""
+
+    def __init__(self, rig: PubRig, launcher: Launcher, feature_id: str) -> None:
+        self.handle, self.run_dir = launcher.handles[-1], Path(current(rig, feature_id)["running"]["run_dir"])
+        deadline = time.monotonic() + 30.0
+        while not (self.run_dir / "fake-held").exists():
+            self.check("before it was held")
+            assert time.monotonic() < deadline, "the reviewer was not held in time"
+            time.sleep(0.02)
+        self.check("when it was held")
+
+    def check(self, when: str = "before the test used it") -> None:
+        """It still runs. (Once it is held that stays so until a signal comes.)"""
+        assert self.handle.poll() is None, f"the reviewer ended by itself {when}: {self.ended()}"
+
+    def stopped(self) -> None:
+        """What the test did has ended it: its own stop after a SIGTERM, or a SIGKILL."""
+        code = self.handle.wait(timeout=30)
+        assert (self.run_dir / "fake-end").exists() or code == -signal.SIGKILL, \
+            f"the reviewer was not stopped by a signal: {self.ended()}"
+
+    def ended(self) -> str:
+        """How it ended, as far as it is on record."""
+        path = result_path(self.run_dir)
+        result = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        return f"exit code {self.handle.poll()}, recorded {result.get('status', 'no result')}: {result.get('error')}"
+
+
+def held_reviewer(rig: PubRig, launcher: Launcher, feature_id: str, mode: str = "hang") -> Held:
+    """Start the feature's reviewer and hold it."""
+    launcher.modes, launcher.extra = [mode], {"FAKE_HOLD": "1"}
+    step(rig, launcher).poll()
+    return Held(rig, launcher, feature_id)
+
+
 # -- the happy path: started, watched, collected, published once ----------------------------------------------------
 
 def test_a_verified_draft_pr_gets_one_reviewer_process_and_one_comment(wrig: PubRig, launcher: Launcher) -> None:  # pylint: disable=too-many-locals
@@ -448,16 +487,16 @@ def test_a_crash_before_the_reviewer_started_counts_the_attempt(repo: Path, stat
 
 def test_only_the_tag_makes_a_process_ours(wrig: PubRig, launcher: Launcher) -> None:
     _number, _task_id, feature_id, _pr = draft_open(wrig)
-    launcher.modes = ["hang"]
-    step(wrig, launcher).poll()
-    running_until(wrig, feature_id, fake_started)
+    reviewer = held_reviewer(wrig, launcher, feature_id)
     other = untagged_sleeper()
     try:
         tampered = {**current(wrig, feature_id)["running"],
                     "process": ProcessIdentity.of_pid(other.pid).to_dict()}  # type: ignore[union-attr]
+        reviewer.check()
         assert attempt_processes(tampered)[0] == "orphaned"  # the recorded process is not tagged: not ours
         assert stop_attempt(tampered, 1.0) == []
         assert alive(other.pid) and launcher.handles[0].wait(timeout=10) is not None  # only the tagged one stopped
+        reviewer.stopped()
         assert attempt_processes(tampered)[0] == "gone"  # an untagged live identity never blocks
         stale = {**tampered, "process": {**tampered["process"], "start_ticks": tampered["process"]["start_ticks"] + 1}}
         assert attempt_processes(stale) == ("gone", [])  # a reused PID: the start time differs
@@ -469,9 +508,7 @@ def test_only_the_tag_makes_a_process_ours(wrig: PubRig, launcher: Launcher) -> 
 
 def test_the_service_stop_signals_only_the_tagged_reviewer(wrig: PubRig, launcher: Launcher) -> None:
     _number, _task_id, feature_id, _pr = draft_open(wrig)
-    launcher.modes = ["hang"]
-    step(wrig, launcher).poll()
-    running_until(wrig, feature_id, fake_started)
+    reviewer = held_reviewer(wrig, launcher, feature_id)
     other = untagged_sleeper()
     try:
         with wrig.store.transaction():  # a tampered (or reused) record names an unrelated live process
@@ -480,8 +517,10 @@ def test_the_service_stop_signals_only_the_tagged_reviewer(wrig: PubRig, launche
             record.entries[0]["running"]["process"] = ProcessIdentity.of_pid(other.pid).to_dict()  # type: ignore[union-attr]
             wrig.store.save_record("review", record)
         logs: list[str] = []
+        reviewer.check()
         stop_reviews(wrig.coord, logs.append)
         assert alive(other.pid) and launcher.handles[0].wait(timeout=30) is not None
+        reviewer.stopped()
         assert len(logs) == 1 and "stopped the reviewer process" in logs[0]
         stop_reviews(wrig.coord, logs.append)  # nothing left to stop: nothing happens, nothing raises
         assert len(logs) == 1
@@ -520,12 +559,12 @@ def test_an_orphaned_cli_is_stopped_and_the_attempt_counts(wrig: PubRig, launche
 def test_a_reviewer_past_its_deadline_is_stopped_and_its_attempt_used(wrig: PubRig, launcher: Launcher, mode: str,
                                                                      status: str) -> None:
     _number, _task_id, feature_id, pr = draft_open(wrig)
-    launcher.modes = [mode]
-    step(wrig, launcher).poll()
-    running_until(wrig, feature_id, fake_started)
+    reviewer = held_reviewer(wrig, launcher, feature_id, mode)
     assert not step(wrig, launcher).poll().lines()  # within its deadline: left alone
+    reviewer.check()
     late = step(wrig, launcher, wall=lambda: time.time() + 10_000).poll()
     assert launcher.handles[0].poll() is not None and not tagged_processes(REVIEW_TAG_ENV, launcher.tags[0])
+    reviewer.stopped()
     entry = current(wrig, feature_id)
     log = entry["attempt_log"][0]
     assert log["status"] == status and ("stopped at its deadline" in log["error"] if status == "timeout" else

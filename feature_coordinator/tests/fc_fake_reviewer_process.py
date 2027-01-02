@@ -14,6 +14,9 @@ reviewer keeps ClaudeCodeReviewer's contract — its Gate admits the attempt aft
 verified account), a deferral returns `cancelled` with `details["shared_deferral"]` before anything runs;
 limit-crash:<epoch> — the CLI writes PR #97's envelope to the attempt's stdout.jsonl, then the process dies before
 anything is recorded; FAKE_UNRECORDED=1 — the shared record cannot be written (busy) while the process runs.
+Issue #128: with FAKE_HOLD=1, `hang` and `hang-hard` are held for the test. The reviewer looks once whether it is
+cancelled, as always; then it writes `fake-held` and from there on only a signal ends it: nothing that it reads can make
+it go away before the test uses it. What ended a held reviewer is in `fake-end`, written before its result.
 """
 
 # pylint: disable=missing-function-docstring
@@ -79,8 +82,15 @@ class ScriptedReviewer:  # pylint: disable=too-few-public-methods
         if mode in ("hang", "hang-hard"):
             if mode == "hang-hard":
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            while not (mode == "hang" and (stop_requested() or (request.cancelled and request.cancelled()))):
+            held = False
+            while not (mode == "hang" and (stop_requested()
+                                           or not held and request.cancelled and request.cancelled())):
+                if not held and os.environ.get("FAKE_HOLD") == "1":
+                    held = True
+                    (request.run_dir / "fake-held").write_text(str(os.getpid()), encoding="utf-8")
                 time.sleep(0.05)
+            if held:
+                (request.run_dir / "fake-end").write_text("signal", encoding="utf-8")
             return ReviewResult("failed", error="Claude Code exited with -15", details=details)
         if mode.startswith("limit:"):
             notice = "You've hit your 5-hour limit · resets 10:50am (Europe/Sofia)"
