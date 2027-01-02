@@ -16,7 +16,6 @@ import fcntl
 import json
 import os
 import signal
-import threading
 import time
 from pathlib import Path
 
@@ -415,18 +414,29 @@ def test_an_attempt_is_watched_by_one_command_only(tag, tmp_path):
     two.unwatch()
 
 
-def test_a_look_of_another_command_does_not_keep_an_attempt_from_being_watched(rrig, launchers):
-    """is_watched locks the run directory for a moment; a start waits for that."""
-    job_id, launcher, looks = validated_job(rrig).job_id, launchers("pass"), []
+def test_a_look_of_another_command_does_not_keep_an_attempt_from_being_watched(rrig, launchers, monkeypatch):
+    """is_watched locks the run directory for a moment; a start waits for that. The look ends when the start was refused
+    the lock because of it, so the start has certainly met it, and no time decides (Issue #136)."""
+    job_id, launcher, looks, refused, flock = validated_job(rrig).job_id, launchers("pass"), [], [], fcntl.flock
 
     def look(name):
         if name == "after-request":
             looks.append(os.open(run_dir_of(rrig, job_id), os.O_RDONLY))
-            fcntl.flock(looks[0], fcntl.LOCK_SH)
-            threading.Timer(0.3, os.close, looks).start()
+            flock(looks[0], fcntl.LOCK_SH)
+
+    def locked(descriptor, operation):
+        try:
+            flock(descriptor, operation)
+        except BlockingIOError:
+            if looks and not refused and os.path.sameopenfile(descriptor, looks[0]):
+                refused.append(operation)
+                os.close(looks[0])
+            raise
+    monkeypatch.setattr(fcntl, "flock", locked)
     command = reviewer(rrig, launcher, stop=within())
     command.process.fault = look
     assert command.run(job_id, apply=True).outcome == "reviewed" and looks
+    assert refused == [fcntl.LOCK_EX | fcntl.LOCK_NB], "the start never met the look"
 
 
 def test_the_end_on_record_is_no_lost_cause(rrig, launchers):
