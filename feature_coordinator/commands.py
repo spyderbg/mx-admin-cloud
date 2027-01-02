@@ -42,6 +42,16 @@ def _git(repo: Path, *args: str) -> str:
 
 # -- inspection -----------------------------------------------------------------------
 
+def _plan_dir(args: argparse.Namespace, config: ProjectConfig, role: str) -> Path:
+    """Where `runners` writes the role's example files: --scratch (the operator's, used as it is), or the role's private
+    directory in the state directory, created when it is missing (Issue #145)."""
+    if args.scratch:
+        return Path(args.scratch)
+    path = _state(args, config) / "tmp" / f"plan-{role}"
+    path.mkdir(mode=0o700, exist_ok=True)
+    return path
+
+
 def cmd_runners(args: argparse.Namespace, config: ProjectConfig) -> int:
     """Probe the installed runner CLIs and bwrap; show the planned invocation per role (no model call)."""
     ok = True
@@ -83,7 +93,7 @@ def cmd_runners(args: argparse.Namespace, config: ProjectConfig) -> int:
             launcher = LAUNCHERS[profile.kind](profile, config, probe.resolved, native=native)
             roots = SandboxBuilder(repo, config, policy).writable_roots(role)
             request = RunRequest(f"example.{role}", role, "(task prompt)", ScopedWorkspace(policy, role))
-            spec = launcher.prepare(request, Path(args.scratch or _state(args, config) / "tmp" / f"plan-{role}"), roots)
+            spec = launcher.prepare(request, _plan_dir(args, config, role), roots)
             _print(f"{'':15s}argv: {' '.join(spec.argv)}")
     if native and config.runtime.native_hardening.enabled:
         _print(f"native hardening: ON ({HARDENING_SCOPE}); checked again before every run, fail closed")
